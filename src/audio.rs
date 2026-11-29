@@ -28,7 +28,8 @@ use crate::limits;
 const TARGET_RATE: u32 = 48_000;
 /// Samples per channel in one 20 ms frame at 48 kHz.
 const FRAME_SAMPLES_PER_CH: usize = 960;
-/// Granule position increment per packet (one 20 ms frame at 48 kHz).
+/// Granule position increment per packet (one 20 ms frame at 48 kHz). The
+/// absolute position also carries OpusHead's pre_skip; see encode_one_deferred.
 const GRANULE_STEP: u64 = 960;
 const MAX_PACKET_BYTES: usize = 4000;
 const COMPLEXITY: u8 = 10;
@@ -220,10 +221,7 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         .as_ref()
         .map(|r| r.output_frames_next())
         .unwrap_or(0);
-    let output_delay_frames = resampler
-        .as_ref()
-        .map(|r| r.output_delay())
-        .unwrap_or(0);
+    let output_delay_frames = resampler.as_ref().map(|r| r.output_delay()).unwrap_or(0);
 
     let mut rs_in_buf = vec![0f32; chunk_in * enc_channels];
     let mut rs_out_buf = vec![0f32; chunk_out * enc_channels];
@@ -243,9 +241,22 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     let mut total_frames_seen: usize = 0;
     let mut has_nonzero = false;
     let mut skip_output_frames = output_delay_frames;
-    let mut total_raw_output: usize = 0; // all resampler output frames produced (before delay trim)
+    // Interleaved 48 kHz samples handed to the encoder so far.
+    let mut fed_samples: usize = 0;
+    // 48 kHz frames appended to encode_accum from resampler output. Unlike
+    // encode_accum.len() this is not reduced by encoding, so it can be compared
+    // against the length the resampled stream should end up having (CAI-12).
+    let mut appended_out_frames: usize = 0;
     let mut tmp_buf: Vec<i16> = Vec::new();
     let mut stereo_buf: Vec<i16> = Vec::new();
+
+    // How much PCM the encoder is fed in total: the real audio plus pre_skip
+    // silent samples per channel, rounded up to whole frames. The silence drains
+    // ropus's lookahead delay into the stream -- without it the last 312 samples
+    // never come out of the encoder (CAI-12) -- and the round-up is the same
+    // zero-pad a final partial frame has always gotten. probe_ogg_opus subtracts
+    // pre_skip again, which leaves the real length.
+    let lookahead = pre_skip as usize;
 
     // --- Main streaming decode loop ---
     loop {
@@ -313,23 +324,31 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
                                 .map_err(|_| Error::Unexpected("resampling failed".into()))?;
                         }
 
-                        // Append output to encode_accum, skipping initial delay frames.
-                        total_raw_output += chunk_out;
+                        // Append the output frames the real input accounts for,
+                        // dropping the resampler's initial delay. The buffer comes
+                        // back full every call, so anything past ceil(fed * ratio) is
+                        // filter tail rather than audio (CAI-12).
                         let skip = skip_output_frames.min(chunk_out);
                         skip_output_frames -= skip;
-                        for &x in &rs_out_buf[skip * enc_channels..] {
+                        let want = scaled_frames_up(total_frames_seen, sample_rate)
+                            .saturating_sub(appended_out_frames)
+                            .min(chunk_out - skip);
+                        for &x in &rs_out_buf[skip * enc_channels..(skip + want) * enc_channels] {
                             encode_accum.push(clamp_f32_to_i16(x));
                         }
+                        appended_out_frames += want;
 
                         // Encode complete frames.
                         while encode_accum.len() >= frame_len {
                             pcm_frame.copy_from_slice(&encode_accum[..frame_len]);
                             encode_accum.drain(..frame_len);
+                            fed_samples += frame_len;
                             encode_one_deferred(
                                 &mut encoder,
                                 &pcm_frame,
                                 &mut pkt_buf,
                                 &mut granule,
+                                pre_skip,
                                 &mut last_packet,
                                 &mut writer,
                             )?;
@@ -340,11 +359,13 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
                     while encode_accum.len() >= frame_len {
                         pcm_frame.copy_from_slice(&encode_accum[..frame_len]);
                         encode_accum.drain(..frame_len);
+                        fed_samples += frame_len;
                         encode_one_deferred(
                             &mut encoder,
                             &pcm_frame,
                             &mut pkt_buf,
                             &mut granule,
+                            pre_skip,
                             &mut last_packet,
                             &mut writer,
                         )?;
@@ -353,111 +374,6 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
             }
             Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
             Err(_) => break,
-        }
-    }
-
-    // --- Flush resampler ---
-    if needs_resample {
-        // Process remaining partial input.
-        if !rs_pending.is_empty() {
-            let remaining_frames = rs_pending.len() / enc_channels;
-            rs_in_buf.fill(0.0f32);
-            rs_in_buf[..rs_pending.len()].copy_from_slice(&rs_pending);
-            rs_pending.clear();
-
-            {
-                let in_ad =
-                    rubato::audioadapter_buffers::direct::InterleavedSlice::<&[f32]>::new(
-                        &rs_in_buf,
-                        enc_channels,
-                        chunk_in,
-                    )
-                    .map_err(|_| Error::Unexpected("resampler input setup failed".into()))?;
-                let mut out_ad =
-                    rubato::audioadapter_buffers::direct::InterleavedSlice::<&mut [f32]>::new_mut(
-                        &mut rs_out_buf,
-                        enc_channels,
-                        chunk_out,
-                    )
-                    .map_err(|_| Error::Unexpected("resampler output setup failed".into()))?;
-                let idx = Indexing {
-                    input_offset: 0,
-                    output_offset: 0,
-                    partial_len: Some(remaining_frames),
-                    active_channels_mask: None,
-                };
-                resampler
-                    .as_mut()
-                    .unwrap()
-                    .process_into_buffer(&in_ad, &mut out_ad, Some(&idx))
-                    .map_err(|_| Error::Unexpected("resampling failed".into()))?;
-            }
-
-            total_raw_output += chunk_out;
-            let skip = skip_output_frames.min(chunk_out);
-            skip_output_frames -= skip;
-            for &x in &rs_out_buf[skip * enc_channels..] {
-                encode_accum.push(clamp_f32_to_i16(x));
-            }
-        }
-
-        // Pump zeros until expected output is fully produced.
-        let ratio = TARGET_RATE as f64 / sample_rate as f64;
-        let expected_total_out = (total_frames_seen as f64 * ratio).ceil() as usize;
-        let needed_raw = expected_total_out + output_delay_frames;
-        let max_pumps = 200;
-        let mut pumps = 0;
-        while pumps < max_pumps && total_raw_output < needed_raw {
-            rs_in_buf.fill(0.0f32);
-            {
-                let in_ad =
-                    rubato::audioadapter_buffers::direct::InterleavedSlice::<&[f32]>::new(
-                        &rs_in_buf,
-                        enc_channels,
-                        chunk_in,
-                    )
-                    .map_err(|_| Error::Unexpected("resampler input setup failed".into()))?;
-                let mut out_ad =
-                    rubato::audioadapter_buffers::direct::InterleavedSlice::<&mut [f32]>::new_mut(
-                        &mut rs_out_buf,
-                        enc_channels,
-                        chunk_out,
-                    )
-                    .map_err(|_| Error::Unexpected("resampler output setup failed".into()))?;
-                let idx = Indexing {
-                    input_offset: 0,
-                    output_offset: 0,
-                    partial_len: Some(0),
-                    active_channels_mask: None,
-                };
-                resampler
-                    .as_mut()
-                    .unwrap()
-                    .process_into_buffer(&in_ad, &mut out_ad, Some(&idx))
-                    .map_err(|_| Error::Unexpected("resampling flush failed".into()))?;
-            }
-
-            total_raw_output += chunk_out;
-            let skip = skip_output_frames.min(chunk_out);
-            skip_output_frames -= skip;
-            for &x in &rs_out_buf[skip * enc_channels..] {
-                encode_accum.push(clamp_f32_to_i16(x));
-            }
-            pumps += 1;
-        }
-
-        // Encode all accumulated frames from the flush.
-        while encode_accum.len() >= frame_len {
-            pcm_frame.copy_from_slice(&encode_accum[..frame_len]);
-            encode_accum.drain(..frame_len);
-            encode_one_deferred(
-                &mut encoder,
-                &pcm_frame,
-                &mut pkt_buf,
-                &mut granule,
-                &mut last_packet,
-                &mut writer,
-            )?;
         }
     }
 
@@ -476,51 +392,158 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         ));
     }
 
-    // Silence check.
+    // Silence check. The checks run before any flushing or padding so a rejected
+    // input costs nothing extra.
     if !has_nonzero {
         return Err(Error::Rejected("input contains only silence".into()));
     }
 
-    // Encode remaining frames (last may be partial, padded with zeros).
+    // --- Flush resampler ---
+    // Real 48 kHz frames per channel in the stream, once the filter tail is gone.
+    let real_frames = if needs_resample {
+        scaled_frames_up(total_frames_seen, sample_rate)
+    } else {
+        total_frames_seen
+    };
+    let padded_total = (real_frames + lookahead).div_ceil(FRAME_SAMPLES_PER_CH) * frame_len;
+
+    if needs_resample {
+        // Process remaining partial input, then pump zeros until the real output
+        // length is reached. Each pump yields a full chunk regardless of how much
+        // input it was given, so the same gate the main loop uses drops the rest
+        // (CAI-12).
+        let max_pumps = 200;
+        let mut pumps = 0;
+        while pumps < max_pumps && appended_out_frames < real_frames {
+            let partial = if rs_pending.is_empty() {
+                0
+            } else {
+                let n = rs_pending.len();
+                rs_in_buf.fill(0.0f32);
+                rs_in_buf[..n].copy_from_slice(&rs_pending);
+                n / enc_channels
+            };
+            rs_pending.clear();
+
+            rs_out_buf.fill(0.0f32);
+            {
+                let in_ad = rubato::audioadapter_buffers::direct::InterleavedSlice::<&[f32]>::new(
+                    &rs_in_buf,
+                    enc_channels,
+                    chunk_in,
+                )
+                .map_err(|_| Error::Unexpected("resampler input setup failed".into()))?;
+                let mut out_ad =
+                    rubato::audioadapter_buffers::direct::InterleavedSlice::<&mut [f32]>::new_mut(
+                        &mut rs_out_buf,
+                        enc_channels,
+                        chunk_out,
+                    )
+                    .map_err(|_| Error::Unexpected("resampler output setup failed".into()))?;
+                let idx = Indexing {
+                    input_offset: 0,
+                    output_offset: 0,
+                    partial_len: Some(partial),
+                    active_channels_mask: None,
+                };
+                resampler
+                    .as_mut()
+                    .unwrap()
+                    .process_into_buffer(&in_ad, &mut out_ad, Some(&idx))
+                    .map_err(|_| {
+                        Error::Unexpected(if partial == 0 {
+                            "resampling flush failed".into()
+                        } else {
+                            "resampling failed".into()
+                        })
+                    })?;
+            }
+
+            let skip = skip_output_frames.min(chunk_out);
+            skip_output_frames -= skip;
+            let want = real_frames
+                .saturating_sub(appended_out_frames)
+                .min(chunk_out - skip);
+            for &x in &rs_out_buf[skip * enc_channels..(skip + want) * enc_channels] {
+                encode_accum.push(clamp_f32_to_i16(x));
+            }
+            appended_out_frames += want;
+            pumps += 1;
+
+            // Encode complete frames as they arrive; peak RSS stays bounded.
+            while encode_accum.len() >= frame_len {
+                pcm_frame.copy_from_slice(&encode_accum[..frame_len]);
+                encode_accum.drain(..frame_len);
+                fed_samples += frame_len;
+                encode_one_deferred(
+                    &mut encoder,
+                    &pcm_frame,
+                    &mut pkt_buf,
+                    &mut granule,
+                    pre_skip,
+                    &mut last_packet,
+                    &mut writer,
+                )?;
+            }
+        }
+        if appended_out_frames < real_frames {
+            // Unreachable with rubato's fixed-size chunks; guards against shipping
+            // a stream whose granule promises more than it holds.
+            return Err(Error::Unexpected(format!(
+                "resampler stalled at {appended_out_frames} of {real_frames} frames"
+            )));
+        }
+    }
+
+    // Drain the encoder delay: pad the buffer with the silence that carries the
+    // last real samples out of ropus, then encode everything still held.
+    // padded_total is a whole number of frames, so this leaves no remainder.
+    debug_assert!(padded_total >= fed_samples + encode_accum.len());
+    let pad = padded_total.saturating_sub(fed_samples + encode_accum.len());
+    encode_accum.resize(encode_accum.len() + pad, 0i16);
     while encode_accum.len() >= frame_len {
         pcm_frame.copy_from_slice(&encode_accum[..frame_len]);
         encode_accum.drain(..frame_len);
+        fed_samples += frame_len;
         encode_one_deferred(
             &mut encoder,
             &pcm_frame,
             &mut pkt_buf,
             &mut granule,
+            pre_skip,
             &mut last_packet,
             &mut writer,
         )?;
     }
-    if !encode_accum.is_empty() {
-        pcm_frame.fill(0i16);
-        let take = encode_accum.len().min(frame_len);
-        pcm_frame[..take].copy_from_slice(&encode_accum[..take]);
-        encode_accum.clear();
-        encode_one_deferred(
-            &mut encoder,
-            &pcm_frame,
-            &mut pkt_buf,
-            &mut granule,
-            &mut last_packet,
-            &mut writer,
-        )?;
-    }
+    debug_assert!(encode_accum.is_empty(), "trailing samples dropped");
+    debug_assert_eq!(fed_samples, padded_total);
 
-    // Write the final held packet as EndStream.
-    if let Some((data, g)) = last_packet.take() {
+    // Write the final held packet as EndStream. Its granule position declares the
+    // exact content length -- pre_skip plus the real samples -- rather than the end
+    // of the last whole frame, so a reader that trims to the granule gets back
+    // precisely what went in (RFC 7845 section 4; ffmpeg's opus encoder writes the
+    // same arithmetic). The silence appended to drain the encoder delay falls off
+    // the end again here, and the padding is what keeps this value inside the
+    // packets actually written.
+    if let Some((data, _g)) = last_packet.take() {
+        let final_granule = pre_skip as u64 + real_frames as u64;
         writer
-            .write_packet(data, OGG_SERIAL, PacketWriteEndInfo::EndStream, g)
+            .write_packet(
+                data,
+                OGG_SERIAL,
+                PacketWriteEndInfo::EndStream,
+                final_granule,
+            )
             .map_err(|_| Error::Unexpected("ogg write packet failed".into()))?;
         let current_len = writer.inner().get_ref().len() as u64;
         if current_len > limits::MAX_FILE_BYTES {
-            let seconds_encoded = g as f64 / TARGET_RATE as f64;
+            let seconds_encoded =
+                final_granule.saturating_sub(pre_skip as u64) as f64 / TARGET_RATE as f64;
             return Err(Error::Rejected(format!(
                 "encoded output exceeded the per-file limit of 10 MiB \
                  ({}) after {:.1} seconds",
-                limits::MAX_FILE_BYTES, seconds_encoded
+                limits::MAX_FILE_BYTES,
+                seconds_encoded
             )));
         }
     }
@@ -551,11 +574,16 @@ pub fn duration(bytes: &[u8]) -> Option<f64> {
 /// Encode one Opus frame and defer its Ogg write. The previously held packet
 /// (if any) is written as NormalPacket; this one is held for later. This
 /// ensures the very last packet gets EndStream without lookahead.
+///
+/// `pre_skip` is the encoder lookahead, counted in every granule position:
+/// RFC 7845 section 4 requires the page counts to include the samples of the
+/// pre-skip, which cairn appends as silence at the end of the stream.
 fn encode_one_deferred(
     encoder: &mut Encoder,
     pcm_frame: &[i16],
     pkt_buf: &mut [u8],
     granule: &mut u64,
+    pre_skip: u32,
     last_packet: &mut Option<(Vec<u8>, u64)>,
     writer: &mut PacketWriter<'_, Cursor<Vec<u8>>>,
 ) -> Result<(), Error> {
@@ -567,6 +595,7 @@ fn encode_one_deferred(
         Err(e) => return Err(Error::Unexpected(format!("encoder error: {e}"))),
     };
     *granule += GRANULE_STEP;
+    let absgp = pre_skip as u64 + *granule;
 
     // Write the previously held packet as NormalPacket.
     if let Some((data, g)) = last_packet.take() {
@@ -576,17 +605,18 @@ fn encode_one_deferred(
         // Size check (#11): stop early if encoded output crosses the cap.
         let current_len = writer.inner().get_ref().len() as u64;
         if current_len > limits::MAX_FILE_BYTES {
-            let seconds_encoded = g as f64 / TARGET_RATE as f64;
+            let seconds_encoded = g.saturating_sub(pre_skip as u64) as f64 / TARGET_RATE as f64;
             return Err(Error::Rejected(format!(
                 "encoded output exceeded the per-file limit of 10 MiB \
                  ({}) after {:.1} seconds",
-                limits::MAX_FILE_BYTES, seconds_encoded
+                limits::MAX_FILE_BYTES,
+                seconds_encoded
             )));
         }
     }
 
     // Hold this packet.
-    *last_packet = Some((pkt_buf[..n].to_vec(), *granule));
+    *last_packet = Some((pkt_buf[..n].to_vec(), absgp));
     Ok(())
 }
 
@@ -689,6 +719,14 @@ fn clamp_f32_to_i16(x: f32) -> i16 {
     (x.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
 
+/// Frames per channel at TARGET_RATE that `frames` frames at `rate_in` produce,
+/// rounded up. Integer arithmetic on purpose: `frames * 48000 / rate_in` in f64
+/// drifts by an ulp for ratios like 48000/44100 and would make the stream one
+/// sample longer than the same length computed from the source's own duration.
+fn scaled_frames_up(frames: usize, rate_in: u32) -> usize {
+    (frames * TARGET_RATE as usize).div_ceil(rate_in as usize)
+}
+
 // ---------------------------------------------------------------------------
 // Probe implementations
 // ---------------------------------------------------------------------------
@@ -740,6 +778,9 @@ fn probe_ogg_opus(bytes: &[u8]) -> Option<Meta> {
         return None;
     }
 
+    // The granule positions count the pre-skip (RFC 7845 section 4), and cairn
+    // appends that much silence when it encodes, so subtracting it here leaves the
+    // length of the audio actually converted.
     let duration_secs = if last_granule > pre_skip {
         (last_granule - pre_skip) as f64 / TARGET_RATE as f64
     } else {
@@ -795,17 +836,12 @@ fn probe_symphonia(bytes: &[u8]) -> Option<Meta> {
 mod tests {
     use super::*;
 
-    /// Generate a sine wave WAV file (RIFF/WAVE s16le).
-    fn sine_wav(rate: u32, channels: usize, secs: f64) -> Vec<u8> {
-        let samples_per_channel = (rate as f64 * secs) as usize;
-        let total_samples = samples_per_channel * channels;
-        let data_size = total_samples * 2; // 16-bit
-        let file_size = 36 + data_size;
-
-        let mut w = Vec::with_capacity(44 + data_size);
+    /// RIFF/WAVE header for a PCM s16le stream of `data_bytes` bytes.
+    fn wav_header(data_bytes: usize, channels: usize, rate: u32) -> Vec<u8> {
+        let mut w = Vec::with_capacity(44 + data_bytes);
         // RIFF header
         w.extend_from_slice(b"RIFF");
-        w.extend_from_slice(&(file_size as u32).to_le_bytes());
+        w.extend_from_slice(&(36 + data_bytes as u32).to_le_bytes());
         w.extend_from_slice(b"WAVE");
         // fmt chunk
         w.extend_from_slice(b"fmt ");
@@ -820,13 +856,48 @@ mod tests {
         w.extend_from_slice(&16u16.to_le_bytes());
         // data chunk
         w.extend_from_slice(b"data");
-        w.extend_from_slice(&(data_size as u32).to_le_bytes());
+        w.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+        w
+    }
+
+    /// Generate a sine wave WAV file (RIFF/WAVE s16le).
+    fn sine_wav(rate: u32, channels: usize, secs: f64) -> Vec<u8> {
+        let samples_per_channel = (rate as f64 * secs) as usize;
+        let total_samples = samples_per_channel * channels;
+        let data_size = total_samples * 2; // 16-bit
+
+        let mut w = wav_header(data_size, channels, rate);
 
         for i in 0..samples_per_channel {
             let t = i as f64 / rate as f64;
             let val = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.5 * 32767.0) as i16;
             for _ch in 0..channels {
                 w.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        w
+    }
+
+    /// A quiet sine WAV carrying one 20 ms 3 kHz pip whose LAST sample is the
+    /// clip's last sample, shifted back `shift_back` frames. Content landing in
+    /// the encoder's lookahead delay is what CAI-12 lost, so this is the shape
+    /// that shows it.
+    fn pip_wav(rate: u32, channels: usize, secs: f64, shift_back: usize) -> Vec<u8> {
+        let frames = (rate as f64 * secs) as usize;
+        let pip_len = rate as usize / 50; // one 20 ms window
+        let end = frames - shift_back;
+        let start = end - pip_len;
+        let mut w = wav_header(frames * channels * 2, channels, rate);
+        for i in 0..frames {
+            let t = i as f64 / rate as f64;
+            let mut v = (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.05;
+            if i >= start && i < end {
+                let tp = (i - start) as f64 / rate as f64;
+                v += (2.0 * std::f64::consts::PI * 3000.0 * tp).sin() * 0.9;
+            }
+            let s = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+            for _ch in 0..channels {
+                w.extend_from_slice(&s.to_le_bytes());
             }
         }
         w
@@ -1072,6 +1143,167 @@ mod tests {
         assert_eq!(meta.channels, 2);
         let d = duration(&ogg_bytes).unwrap();
         assert!((d - 2.0).abs() < 0.025);
+    }
+
+    // --- CAI-12: end-of-stream length, encoder delay and granule arithmetic ---
+
+    /// Decode cairn's own Ogg Opus output back to interleaved PCM with the two
+    /// crates that made it. Reading Opus means `ogg::PacketReader` plus
+    /// `ropus::Decoder`, which no module other than this one may name (#7), so the
+    /// helper lives here rather than in a shared test module.
+    ///
+    /// The pre-skip is dropped from the front, as RFC 7845 requires of any reader.
+    /// The tail is NOT trimmed to the final granule position, so what comes back is
+    /// up to one frame longer than the source.
+    fn decode_ogg(bytes: &[u8]) -> Option<Vec<i16>> {
+        use ogg::reading::PacketReader;
+        use ropus::DecodeMode;
+
+        let mut rdr = PacketReader::new(Cursor::new(bytes));
+        let mut decoder: Option<ropus::Decoder> = None;
+        let mut channels = 0usize;
+        let mut pre_skip = 0usize;
+        let mut pcm: Vec<i16> = Vec::new();
+        // Room for the largest single frame: 120 ms, stereo.
+        let mut buf = vec![0i16; FRAME_SAMPLES_PER_CH * 6 * 2];
+        loop {
+            let pkt = match rdr.read_packet() {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                Err(_) => return None,
+            };
+            if pkt.data.starts_with(b"OpusHead") {
+                if pkt.data.len() < 19 {
+                    return None;
+                }
+                channels = pkt.data[9] as usize;
+                pre_skip = u16::from_le_bytes([pkt.data[10], pkt.data[11]]) as usize;
+                let ch = match channels {
+                    1 => OpusChannels::Mono,
+                    2 => OpusChannels::Stereo,
+                    _ => return None,
+                };
+                decoder = Some(ropus::Decoder::new(TARGET_RATE, ch).ok()?);
+                continue;
+            }
+            if pkt.data.starts_with(b"OpusTags") {
+                continue;
+            }
+            let n = decoder
+                .as_mut()?
+                .decode(&pkt.data, &mut buf, DecodeMode::Normal)
+                .ok()?;
+            pcm.extend_from_slice(&buf[..n * channels]);
+        }
+        if channels == 0 || pcm.len() < pre_skip * channels {
+            return None;
+        }
+        Some(pcm[pre_skip * channels..].to_vec())
+    }
+
+    /// Highest total energy found in any window of `window_frames` frames, summed
+    /// across channels. Position-independent, so it measures a transient wherever
+    /// it lands in the decoded stream.
+    fn best_window_energy(pcm: &[i16], channels: usize, window_frames: usize) -> f64 {
+        let win = window_frames * channels;
+        let mut cur = 0f64;
+        let mut best = 0f64;
+        for (i, s) in pcm.iter().enumerate() {
+            cur += f64::from(*s) * f64::from(*s);
+            if i >= win {
+                let old = f64::from(pcm[i - win]);
+                cur -= old * old;
+                best = best.max(cur);
+            }
+        }
+        best
+    }
+
+    /// The last audio packet's page granule position and the stream's pre_skip,
+    /// read with the same packet walk `probe_ogg_opus` does.
+    fn last_granule_and_pre_skip(bytes: &[u8]) -> Option<(u64, u64)> {
+        use ogg::reading::PacketReader;
+
+        let mut rdr = PacketReader::new(Cursor::new(bytes));
+        let mut pre_skip: Option<u64> = None;
+        let mut last_granule = 0u64;
+        loop {
+            let pkt = match rdr.read_packet() {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                Err(_) => return None,
+            };
+            if pkt.data.starts_with(b"OpusHead") && pkt.data.len() >= 19 {
+                pre_skip = Some(u16::from_le_bytes([pkt.data[10], pkt.data[11]]) as u64);
+            } else if !pkt.data.starts_with(b"OpusTags") {
+                last_granule = pkt.absgp_page();
+            }
+        }
+        Some((last_granule, pre_skip?))
+    }
+
+    #[test]
+    fn round_trip_length_matches_source() {
+        for (rate, channels) in [(48_000u32, 2usize), (44_100, 1)] {
+            let secs = 2.0;
+            let input_frames = (rate as f64 * secs) as usize;
+            // The output is 48 kHz whatever went in, so compare lengths in the
+            // source's own time, not its sample count.
+            let want = (input_frames * TARGET_RATE as usize).div_ceil(rate as usize);
+            let wav = sine_wav(rate, channels, secs);
+            let ogg = convert(&wav, &Options::default()).expect("convert");
+            let pcm = decode_ogg(&ogg).expect("decode");
+            let decoded = pcm.len() / channels;
+            assert!(
+                decoded.abs_diff(want) <= FRAME_SAMPLES_PER_CH,
+                "{rate} Hz {channels} ch: decoded {decoded} frames per channel, \
+                 source had {input_frames} ({want} at 48 kHz)"
+            );
+        }
+    }
+
+    #[test]
+    fn tail_transient_survives() {
+        let rate = 48_000u32;
+        let channels = 2usize;
+        // Same pip at the very end of the clip, and one packet earlier as the
+        // control that never touches the encoder delay.
+        let ogg_tail = convert(&pip_wav(rate, channels, 2.0, 0), &Options::default()).unwrap();
+        let ogg_ctl = convert(
+            &pip_wav(rate, channels, 2.0, FRAME_SAMPLES_PER_CH),
+            &Options::default(),
+        )
+        .unwrap();
+        let pcm_tail = decode_ogg(&ogg_tail).expect("decode tail");
+        let pcm_ctl = decode_ogg(&ogg_ctl).expect("decode control");
+        let e_tail = best_window_energy(&pcm_tail, channels, FRAME_SAMPLES_PER_CH);
+        let e_ctl = best_window_energy(&pcm_ctl, channels, FRAME_SAMPLES_PER_CH);
+        assert!(
+            e_tail >= 0.95 * e_ctl,
+            "end-of-file transient lost energy: {e_tail} vs control {e_ctl}"
+        );
+    }
+
+    #[test]
+    fn granule_includes_pre_skip() {
+        for (rate, channels) in [(48_000u32, 2usize), (44_100, 1)] {
+            let input_frames = (rate as f64 * 2.0) as usize;
+            let want = (input_frames * TARGET_RATE as usize).div_ceil(rate as usize) as u64;
+            let ogg = convert(&sine_wav(rate, channels, 2.0), &Options::default()).unwrap();
+            let (last_absgp, pre_skip) = last_granule_and_pre_skip(&ogg).expect("walk packets");
+            assert!(pre_skip > 0, "OpusHead should carry the encoder lookahead");
+            let counted = last_absgp - pre_skip;
+            assert_eq!(
+                counted, want,
+                "{rate} Hz: the granule positions count {counted} samples past the \
+                 pre-skip, the input had {want} at 48 kHz"
+            );
+            let d = duration(&ogg).unwrap();
+            assert!(
+                (d - counted as f64 / TARGET_RATE as f64).abs() < 1e-9,
+                "duration {d} disagrees with the container arithmetic {counted}"
+            );
+        }
     }
 
     #[test]
