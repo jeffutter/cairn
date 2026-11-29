@@ -607,6 +607,13 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     let mut has_nonzero = false;
     let mut audio_packets = 0usize;
 
+    // Per-segment granule arithmetic (RFC 7845 section 4.5). `base` learns where
+    // the stream's clock starts from the first completed audio page; before that
+    // observation we accumulate the decoded sample count landing on that page.
+    let mut base = GranuleBase::new(in_pre_skip);
+    let mut first_page_done = false;
+    let mut samples_on_first_page: u64 = 0;
+
     while let Some(p) = next_packet(&mut rdr, &mut walk)? {
         if p.stream_serial() != serial {
             // A foreign serial is one of two things: the start of the next
@@ -620,7 +627,7 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
                     "ogg stream interleaves more than one logical bitstream".into(),
                 ));
             }
-            close_opus_segment(segment_appended, segment_granule, in_pre_skip)?;
+            close_opus_segment(segment_appended, segment_granule, &base)?;
             let head = parse_opus_head(&p)?;
             if head.channels != channels {
                 return Err(Error::Rejected(
@@ -648,6 +655,9 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
             dropped = 0;
             segment_appended = 0;
             segment_granule = 0;
+            base = GranuleBase::new(in_pre_skip);
+            first_page_done = false;
+            samples_on_first_page = 0;
             continue;
         }
         if p.data.is_empty() {
@@ -668,16 +678,31 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         check_decode_bound(decoded_total)?;
         segment_granule = p.absgp_page();
 
+        // Observe the first completed audio page once per segment to learn the
+        // stream's initial granule offset (section 4.5). Skip observation when
+        // the page is also the end of the stream: a single-page stream cannot
+        // distinguish a crop from an over-declaration without a later page to
+        // compare against, so treat it as starting at zero (the old behavior).
+        if !first_page_done && p.last_in_page() && !p.last_in_stream() {
+            base.observe(p.absgp_page(), samples_on_first_page + n as u64)?;
+            first_page_done = true;
+        } else if !first_page_done {
+            samples_on_first_page += n as u64;
+        }
+
         // Discard the pre-skip once, from the front of each segment's decoded
         // stream, as every reader is required to do.
         let skip = (in_pre_skip - dropped).min(n);
         dropped += skip;
         // The page's granule position counts how much real audio the segment
-        // declares up to and including this packet, from its own zero; earlier
-        // segments' samples ride along as the base. Anything the decoder gives
-        // back past the declaration is trailing padding rather than content.
-        let allowed = appended.saturating_sub(segment_appended)
-            + segment_granule.saturating_sub(in_pre_skip as u64) as usize;
+        // declares up to and including this packet, relative to the stream's own
+        // starting point (section 4.5). Earlier segments' samples ride along as
+        // the file-level base. Anything the decoder gives back past the
+        // declaration is trailing padding rather than content.
+        let seg_allowed =
+            base.content_through(segment_granule)
+                .unwrap_or(appended.saturating_sub(segment_appended) as u64) as usize;
+        let allowed = appended.saturating_sub(segment_appended) + seg_allowed;
         let want = allowed.saturating_sub(appended).min(n - skip);
         let from = skip * channels;
         let to = (skip + want) * channels;
@@ -708,7 +733,7 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         return Err(Error::Rejected("no audio samples decoded".into()));
     }
 
-    close_opus_segment(segment_appended, segment_granule, in_pre_skip)?;
+    close_opus_segment(segment_appended, segment_granule, &base)?;
     if !has_nonzero {
         return Err(Error::Rejected("input contains only silence".into()));
     }
@@ -832,15 +857,75 @@ fn new_segment_decoder(ch_param: OpusChannels, gain: i16) -> Result<ropus::Decod
     Ok(decoder)
 }
 
+/// Ogg Opus length arithmetic for one sequential segment (RFC 7845 section 4.5).
+///
+/// The granule position of the first audio page with a completed packet MAY
+/// exceed the number of samples contained in packets that complete on that page,
+/// which allows the beginning of a stream to be cropped or a live stream joined
+/// without rewriting all remaining granule positions. `initial` captures where
+/// the stream's clock starts; cairn stores the audio that is present, without
+/// padding the hole before the crop point.
+pub struct GranuleBase {
+    pre_skip: usize,
+    initial: u64,
+}
+
+impl GranuleBase {
+    fn new(head_pre_skip: usize) -> Self {
+        GranuleBase {
+            pre_skip: head_pre_skip,
+            initial: 0,
+        }
+    }
+
+    /// Observe the first audio page's granule position and the samples completing
+    /// on it, to determine where this segment's clock started. Must be called at
+    /// most once per segment, on the first page with a completed audio packet.
+    ///
+    /// RFC 7845 section 4.5: a granule position smaller than the samples that
+    /// complete on the same page MUST be treated as invalid.
+    fn observe(&mut self, gp_page: u64, samples_completing_here: u64) -> Result<(), Error> {
+        if samples_completing_here > gp_page {
+            return Err(Error::Rejected(
+                "ogg opus initial granule position is smaller than its samples".into(),
+            ));
+        }
+        self.initial = gp_page.saturating_sub(samples_completing_here + self.pre_skip as u64);
+        Ok(())
+    }
+
+    /// How many samples of content the segment declares up to and including a
+    /// page whose absolute granule position is `gp_page`. Returns `None` when
+    /// `gp_page` is the unset sentinel (-1 cast to u64::MAX), meaning the page
+    /// declares nothing usable.
+    fn content_through(&self, gp_page: u64) -> Option<u64> {
+        if gp_page == u64::MAX {
+            return None;
+        }
+        Some(
+            gp_page
+                .saturating_sub(self.initial)
+                .saturating_sub(self.pre_skip as u64),
+        )
+    }
+}
+
 /// Close one sequential segment: its pages declared a length, and the samples
 /// actually appended must not fall short of it by more than the one-frame
 /// tolerance the whole-file check has always allowed.
 fn close_opus_segment(
     segment_appended: usize,
     segment_granule: u64,
-    in_pre_skip: usize,
+    base: &GranuleBase,
 ) -> Result<(), Error> {
-    let declared = segment_granule.saturating_sub(in_pre_skip as u64) as usize;
+    let declared = match base.content_through(segment_granule) {
+        Some(c) => c as usize,
+        None => {
+            return Err(Error::Rejected(
+                "input is unreadable: no usable end granule position".into(),
+            ));
+        }
+    };
     if segment_appended.saturating_add(FRAME_SAMPLES_PER_CH) < declared {
         return Err(Error::Rejected(
             "input is truncated: fewer samples than declared".into(),
@@ -1166,6 +1251,13 @@ fn probe_ogg_opus(bytes: &[u8]) -> Option<Meta> {
     // The granule positions count the pre-skip (RFC 7845 section 4), and cairn
     // appends that much silence when it encodes, so subtracting it here leaves
     // the length of the audio actually converted.
+    //
+    // For a cropped or joined stream (section 4.5), this reports the container
+    // span rather than the decoded content length: probe reads granule positions
+    // without decoding, so it has no sample counts to work backwards from. A
+    // stream with an initial granule offset above zero will report a duration
+    // longer than the audio it holds. CAI-8 can decide whether the UI shows this
+    // number or the honest one from convert.
     let duration_secs = total as f64 / TARGET_RATE as f64;
 
     Some(Meta {
@@ -1810,8 +1902,23 @@ mod tests {
     fn opus_reserial(stream: &[u8], serial: u32) -> Vec<u8> {
         let mut rdr = PacketReader::new(Cursor::new(stream));
         let mut pkts = Vec::new();
+        let mut pre_skip_from_head: u64 = 0;
+        let mut audio_count: u64 = 0;
         while let Ok(Some(p)) = rdr.read_packet() {
-            pkts.push((p.data.clone(), p.absgp_page()));
+            if p.data.starts_with(b"OpusHead") && p.data.len() >= 12 {
+                pre_skip_from_head = u16::from_le_bytes([p.data[10], p.data[11]]) as u64;
+            }
+            // Compute per-packet granule positions: head/tags stay at 0,
+            // audio packets get incremental granules (pre_skip + k * frame_step).
+            // Using absgp_page directly would give every audio packet the same
+            // value when they share a page.
+            let gp = if p.data.starts_with(b"OpusHead") || p.data.starts_with(b"OpusTags") {
+                0
+            } else {
+                audio_count += 1;
+                pre_skip_from_head + audio_count * GRANULE_STEP
+            };
+            pkts.push((p.data.clone(), gp));
         }
         let mut w = PacketWriter::new(Cursor::new(Vec::new()));
         let last = pkts.len() - 1;
@@ -2217,6 +2324,164 @@ mod tests {
         let cut = chained[..chained.len() - 20].to_vec();
         let e = convert(&cut, &Options::default()).unwrap_err();
         assert_eq!(e.exit_code(), 4, "{e}");
+    }
+
+    /// Build an Ogg Opus stream from cairn's own audio packets but shifted so
+    /// that every granule position is raised by `offset`, simulating a stream
+    /// whose first page was cropped without rewriting remaining granules
+    /// (RFC 7845 section 4.5).
+    fn opus_cropped_start(secs: f64, offset: u64) -> Vec<u8> {
+        let pkts = audio_packets_of(&cairn_opus(secs));
+        let mut w = PacketWriter::new(Cursor::new(Vec::new()));
+        w.write_packet(opus_head(2, 0), SERIAL_A, PacketWriteEndInfo::EndPage, 0)
+            .unwrap();
+        w.write_packet(
+            build_opus_tags("cropper"),
+            SERIAL_A,
+            PacketWriteEndInfo::EndPage,
+            0,
+        )
+        .unwrap();
+        for (i, p) in pkts.iter().enumerate() {
+            let end = if i + 1 == pkts.len() {
+                PacketWriteEndInfo::EndStream
+            } else {
+                PacketWriteEndInfo::EndPage
+            };
+            // Normal cairn granule for packet k is pre_skip + (k+1)*960; add the
+            // offset to simulate cropping the front without rewriting.
+            let gp = 312 + (i as u64 + 1) * 960 + offset;
+            w.write_packet(p.clone(), SERIAL_A, end, gp).unwrap();
+        }
+        w.into_inner().into_inner()
+    }
+
+    #[test]
+    fn cropped_start_opus_keeps_its_audio() {
+        // RFC 7845 section 4.5: a stream whose first audio page declares a
+        // granule position above the samples completing on it (a lossless crop
+        // or live join) converts successfully, storing the audio that is present.
+        let opts = Options::default();
+        let stream = opus_cropped_start(1.0, 48_000);
+        let out = convert(&stream, &opts).expect("cropped-start stream should convert");
+        let one_frame = FRAME_SAMPLES_PER_CH as f64 / TARGET_RATE as f64;
+        let d = duration(&out).unwrap();
+        assert!(
+            (d - 1.0).abs() <= one_frame + 1e-9,
+            "duration should be ~1.0 s, got {d}"
+        );
+        // Verify no leading silence: decode the output and check energy starts
+        // immediately.
+        let pcm = decode_ogg(&out).expect("decode output");
+        let early = &pcm[..FRAME_SAMPLES_PER_CH * 2 * 5]; // first 5 frames
+        assert!(early.iter().any(|&s| s != 0), "output has silent lead-in");
+    }
+
+    #[test]
+    fn cropped_start_probe_reports_container_span_not_content() {
+        // probe_ogg_opus reads granule positions without decoding, so it cannot
+        // subtract the initial offset. On a cropped stream it reports a longer
+        // duration than what convert stores.
+        let stream = opus_cropped_start(1.0, 48_000);
+        let opts = Options::default();
+        let out = convert(&stream, &opts).expect("convert succeeds");
+        let d_convert = duration(&out).unwrap();
+        let d_probe = duration(&stream).unwrap();
+        assert!(
+            d_probe > d_convert + 0.5,
+            "probe ({d_probe}) should exceed convert ({d_convert}) by the container offset"
+        );
+    }
+
+    #[test]
+    fn granule_smaller_than_its_samples_is_invalid() {
+        // RFC 7845 section 4.5: a stream whose first audio page's granule
+        // position is smaller than the number of samples contained in packets
+        // completing on that page MUST be treated as invalid.
+        let pkt = good_audio_packet_of(&cairn_opus(0.5));
+        // Two packets on separate pages. The first page has one packet yielding
+        // 960 samples/ch. With pre_skip=312, the minimum valid granule for that
+        // page is 960 (samples_completing_here > gp_page triggers the error).
+        // Use gp=500 which is less than 960.
+        let mut w = PacketWriter::new(Cursor::new(Vec::new()));
+        w.write_packet(opus_head(2, 0), SERIAL_A, PacketWriteEndInfo::EndPage, 0)
+            .unwrap();
+        w.write_packet(
+            build_opus_tags("someone-else"),
+            SERIAL_A,
+            PacketWriteEndInfo::EndPage,
+            0,
+        )
+        .unwrap();
+        // First audio page: gp=500 < 960 samples completing on it → invalid.
+        w.write_packet(pkt.clone(), SERIAL_A, PacketWriteEndInfo::EndPage, 500)
+            .unwrap();
+        // Second audio page (so the first isn't also last_in_stream).
+        w.write_packet(pkt, SERIAL_A, PacketWriteEndInfo::EndStream, 1500)
+            .unwrap();
+        let stream = w.into_inner().into_inner();
+        let e = convert(&stream, &Options::default()).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
+        assert!(
+            e.to_string().contains("smaller than its samples"),
+            "should name the section 4.5 violation: {e}"
+        );
+    }
+
+    #[test]
+    fn final_page_with_unset_granule_is_not_reported_as_truncated() {
+        // When the last page's granule position is -1 (u64::MAX, meaning unset),
+        // the reader should report an unreadable container rather than claiming
+        // truncation (which would be a wrapping subtraction artifact).
+        let pkts = audio_packets_of(&cairn_opus(0.5));
+        let mut w = PacketWriter::new(Cursor::new(Vec::new()));
+        w.write_packet(opus_head(2, 0), SERIAL_A, PacketWriteEndInfo::EndPage, 0)
+            .unwrap();
+        w.write_packet(
+            build_opus_tags("someone-else"),
+            SERIAL_A,
+            PacketWriteEndInfo::EndPage,
+            0,
+        )
+        .unwrap();
+        for (i, p) in pkts.iter().enumerate() {
+            let end = if i + 1 == pkts.len() {
+                PacketWriteEndInfo::EndStream
+            } else {
+                PacketWriteEndInfo::EndPage
+            };
+            let gp = if i + 1 == pkts.len() {
+                u64::MAX // -1 cast: unset granule on the final page
+            } else {
+                312 + (i as u64 + 1) * 960
+            };
+            w.write_packet(p.clone(), SERIAL_A, end, gp).unwrap();
+        }
+        let stream = w.into_inner().into_inner();
+        let e = convert(&stream, &Options::default()).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
+        assert!(
+            !e.to_string().contains("truncated"),
+            "should not claim truncation for an unset granule: {e}"
+        );
+        assert!(
+            e.to_string().contains("unreadable") || e.to_string().contains("no usable end granule"),
+            "should name the unreadable-container condition: {e}"
+        );
+    }
+
+    #[test]
+    fn normal_stream_initial_is_zero() {
+        // Regression guard: for cairn's own streams (and ffmpeg's), the computed
+        // initial granule offset is zero, proving the arithmetic is unchanged
+        // for ordinary input. opus_round_trip_preserves_duration covers this
+        // indirectly; here we assert it structurally via GranuleBase.
+        let base = GranuleBase::new(312);
+        assert_eq!(base.initial, 0, "fresh base starts at zero");
+        // Simulate observing a normal first page: gp = pre_skip + 960, samples = 960.
+        let mut b = GranuleBase::new(312);
+        b.observe(312 + 960, 960).unwrap();
+        assert_eq!(b.initial, 0, "normal stream computes initial = 0");
     }
 
     #[test]
