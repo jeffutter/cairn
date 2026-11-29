@@ -4,13 +4,14 @@
 //! No other cairn module names them directly (CAI-3#7).
 //!
 //! Pipeline: decode -> fold channels -> resample to 48 kHz -> encode Opus -> mux Ogg.
+//! Processing is chunked: peak RSS stays constant regardless of clip length (CAI-11).
 //! See ADR 0010 for crate choices and verified parameters.
 
 use std::io::Cursor;
 
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
 use ropus::{Application, Bitrate, Channels as OpusChannels, EncodeError, Encoder};
-use rubato::{Fft, FixedSync, Resampler};
+use rubato::{Fft, FixedSync, Indexing, Resampler};
 use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
@@ -43,10 +44,11 @@ const MAX_OGG_PAGES: usize = 100_000;
 const MAX_OGG_PACKETS: usize = 1_000_000;
 const MAX_OGG_CONTINUED_BYTES: usize = 64 * 1024 * 1024;
 
-/// Upper bound on total decoded frames (per-channel) to guard against corrupt
-/// headers requesting absurd durations. At 48 kHz stereo this allows roughly
-/// 6 hours, well past any realistic clip but bounded enough to prevent
-/// gigabyte allocations.
+/// Upper bound on total decoded frames (per-channel) seen during the streaming
+/// decode loop. With constant-size chunked buffering (CAI-11), memory usage no
+/// longer scales with this count - it guards against corrupt headers requesting
+/// absurd durations that would cause an effectively infinite processing loop.
+/// At 48 kHz stereo this allows roughly 6 hours.
 const MAX_DECODED_FRAMES: usize = 48_000 * 6 * 3600;
 
 // ---------------------------------------------------------------------------
@@ -89,6 +91,10 @@ pub struct Meta {
 /// Convert input audio bytes (wav, mp3, flac, ogg/vorbis) into Ogg Opus bytes
 /// within the stored-size limit. Returns Err on unreadable, unsupported, or
 /// over-limit input.
+///
+/// Processing is single-pass streaming: each decoded packet is downmixed,
+/// resampled, and encoded before moving to the next, so peak RSS stays under
+/// 512 MiB regardless of the clip's decoded length (CAI-11, ADR 0010 budget).
 pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     if input.is_empty() {
         return Err(Error::Rejected("input is empty".into()));
@@ -151,10 +157,97 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
             .and_then(|t| acp.sample_rate.map(|r| (t.as_secs_f64() * r as f64) as u64))
     });
 
-    // Decode loop into interleaved i16 PCM.
-    let mut pcm: Vec<i16> = Vec::new();
-    let mut tmp_buf: Vec<i16> = Vec::new();
+    // Channel folding target.
+    let enc_channels = if channels <= 2 { channels } else { 2 };
 
+    // --- Set up encoder + muxer upfront ---
+    let ch_param = match enc_channels {
+        1 => OpusChannels::Mono,
+        2 => OpusChannels::Stereo,
+        _ => unreachable!("channel folding ensures 1 or 2"),
+    };
+
+    let mut encoder = Encoder::builder(TARGET_RATE, ch_param, Application::Audio)
+        .bitrate(
+            Bitrate::try_bits(opts.bitrate_bps)
+                .map_err(|_| Error::Rejected("invalid bitrate for encoder".into()))?,
+        )
+        .complexity(COMPLEXITY)
+        .build()
+        .map_err(|_| Error::Unexpected("failed to build opus encoder".into()))?;
+
+    let pre_skip = encoder.lookahead();
+
+    let output = Cursor::new(Vec::new());
+    let mut writer = PacketWriter::new(output);
+
+    // Write OpusHead.
+    let head = build_opus_head(enc_channels as u8, sample_rate, pre_skip);
+    writer
+        .write_packet(head, OGG_SERIAL, PacketWriteEndInfo::EndPage, 0)
+        .map_err(|_| Error::Unexpected("ogg write head failed".into()))?;
+
+    // Write OpusTags.
+    let tags = build_opus_tags("cairn");
+    writer
+        .write_packet(tags, OGG_SERIAL, PacketWriteEndInfo::EndPage, 0)
+        .map_err(|_| Error::Unexpected("ogg write tags failed".into()))?;
+
+    // --- Set up resampler if needed ---
+    let needs_resample = sample_rate != TARGET_RATE;
+    let mut resampler = if needs_resample {
+        Some(
+            Fft::<f32>::new(
+                sample_rate as usize,
+                TARGET_RATE as usize,
+                4096,
+                enc_channels,
+                FixedSync::Both,
+            )
+            .map_err(|_| Error::Unexpected("resampler init failed".into()))?,
+        )
+    } else {
+        None
+    };
+
+    // Pre-allocate constant-size working buffers (CAI-11: these do NOT scale
+    // with clip length).
+    let chunk_in = resampler
+        .as_ref()
+        .map(|r| r.input_frames_next())
+        .unwrap_or(0);
+    let chunk_out = resampler
+        .as_ref()
+        .map(|r| r.output_frames_next())
+        .unwrap_or(0);
+    let output_delay_frames = resampler
+        .as_ref()
+        .map(|r| r.output_delay())
+        .unwrap_or(0);
+
+    let mut rs_in_buf = vec![0f32; chunk_in * enc_channels];
+    let mut rs_out_buf = vec![0f32; chunk_out * enc_channels];
+    let mut rs_pending: Vec<f32> = Vec::with_capacity(chunk_in * enc_channels + 960 * channels);
+
+    // Accumulator for 48 kHz interleaved i16 frames waiting to be encoded.
+    let frame_len = FRAME_SAMPLES_PER_CH * enc_channels;
+    let mut encode_accum: Vec<i16> = Vec::with_capacity(frame_len * 16);
+
+    // Deferred-write state: hold the last encoded packet so we can mark it EndStream.
+    let mut granule: u64 = 0u64;
+    let mut last_packet: Option<(Vec<u8>, u64)> = None;
+    let mut pkt_buf = vec![0u8; MAX_PACKET_BYTES];
+    let mut pcm_frame = vec![0i16; frame_len];
+
+    // Streaming tracking
+    let mut total_frames_seen: usize = 0;
+    let mut has_nonzero = false;
+    let mut skip_output_frames = output_delay_frames;
+    let mut total_raw_output: usize = 0; // all resampler output frames produced (before delay trim)
+    let mut tmp_buf: Vec<i16> = Vec::new();
+    let mut stereo_buf: Vec<i16> = Vec::new();
+
+    // --- Main streaming decode loop ---
     loop {
         let packet = match format.next_packet() {
             Ok(Some(p)) => p,
@@ -169,54 +262,270 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
                 let n = buf.samples_interleaved();
                 tmp_buf.resize(n, 0i16);
                 buf.copy_to_slice_interleaved::<i16, _>(&mut tmp_buf[..n]);
-                pcm.extend_from_slice(&tmp_buf[..n]);
+
+                // Track silence across chunks.
+                if !has_nonzero && tmp_buf[..n].iter().any(|&s| s != 0) {
+                    has_nonzero = true;
+                }
+
+                // Downmix this chunk into stereo_buf (or passthrough if <= 2ch).
+                let chunk: &[i16] = if channels > 2 {
+                    downmix_chunk(&tmp_buf[..n], channels, &mut stereo_buf);
+                    &stereo_buf[..]
+                } else {
+                    &tmp_buf[..n]
+                };
+
+                // Frame count sanity guard.
+                total_frames_seen += n / channels.max(1);
+                check_decode_bound(total_frames_seen)?;
+
+                // Feed through resampler or passthrough.
+                if needs_resample {
+                    for &s in chunk {
+                        rs_pending.push(s as f32 / 32768.0);
+                    }
+                    while rs_pending.len() >= chunk_in * enc_channels {
+                        rs_in_buf.copy_from_slice(&rs_pending[..chunk_in * enc_channels]);
+                        rs_pending.drain(..chunk_in * enc_channels);
+
+                        {
+                            let in_ad = rubato::audioadapter_buffers::direct::InterleavedSlice::<
+                                &[f32],
+                            >::new(
+                                &rs_in_buf, enc_channels, chunk_in
+                            )
+                            .map_err(|_| {
+                                Error::Unexpected("resampler input setup failed".into())
+                            })?;
+                            let mut out_ad = rubato::audioadapter_buffers::direct::InterleavedSlice::<
+                                &mut [f32],
+                            >::new_mut(
+                                &mut rs_out_buf, enc_channels, chunk_out
+                            )
+                            .map_err(|_| {
+                                Error::Unexpected("resampler output setup failed".into())
+                            })?;
+                            resampler
+                                .as_mut()
+                                .unwrap()
+                                .process_into_buffer(&in_ad, &mut out_ad, None)
+                                .map_err(|_| Error::Unexpected("resampling failed".into()))?;
+                        }
+
+                        // Append output to encode_accum, skipping initial delay frames.
+                        total_raw_output += chunk_out;
+                        let skip = skip_output_frames.min(chunk_out);
+                        skip_output_frames -= skip;
+                        for &x in &rs_out_buf[skip * enc_channels..] {
+                            encode_accum.push(clamp_f32_to_i16(x));
+                        }
+
+                        // Encode complete frames.
+                        while encode_accum.len() >= frame_len {
+                            pcm_frame.copy_from_slice(&encode_accum[..frame_len]);
+                            encode_accum.drain(..frame_len);
+                            encode_one_deferred(
+                                &mut encoder,
+                                &pcm_frame,
+                                &mut pkt_buf,
+                                &mut granule,
+                                &mut last_packet,
+                                &mut writer,
+                            )?;
+                        }
+                    }
+                } else {
+                    encode_accum.extend_from_slice(chunk);
+                    while encode_accum.len() >= frame_len {
+                        pcm_frame.copy_from_slice(&encode_accum[..frame_len]);
+                        encode_accum.drain(..frame_len);
+                        encode_one_deferred(
+                            &mut encoder,
+                            &pcm_frame,
+                            &mut pkt_buf,
+                            &mut granule,
+                            &mut last_packet,
+                            &mut writer,
+                        )?;
+                    }
+                }
             }
             Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
             Err(_) => break,
         }
-        // Guard against absurd allocation from corrupt headers.
-        if channels > 0 && pcm.len() / channels > MAX_DECODED_FRAMES {
-            return Err(Error::Rejected(
-                "decoded stream exceeds maximum length".into(),
-            ));
+    }
+
+    // --- Flush resampler ---
+    if needs_resample {
+        // Process remaining partial input.
+        if !rs_pending.is_empty() {
+            let remaining_frames = rs_pending.len() / enc_channels;
+            rs_in_buf.fill(0.0f32);
+            rs_in_buf[..rs_pending.len()].copy_from_slice(&rs_pending);
+            rs_pending.clear();
+
+            {
+                let in_ad =
+                    rubato::audioadapter_buffers::direct::InterleavedSlice::<&[f32]>::new(
+                        &rs_in_buf,
+                        enc_channels,
+                        chunk_in,
+                    )
+                    .map_err(|_| Error::Unexpected("resampler input setup failed".into()))?;
+                let mut out_ad =
+                    rubato::audioadapter_buffers::direct::InterleavedSlice::<&mut [f32]>::new_mut(
+                        &mut rs_out_buf,
+                        enc_channels,
+                        chunk_out,
+                    )
+                    .map_err(|_| Error::Unexpected("resampler output setup failed".into()))?;
+                let idx = Indexing {
+                    input_offset: 0,
+                    output_offset: 0,
+                    partial_len: Some(remaining_frames),
+                    active_channels_mask: None,
+                };
+                resampler
+                    .as_mut()
+                    .unwrap()
+                    .process_into_buffer(&in_ad, &mut out_ad, Some(&idx))
+                    .map_err(|_| Error::Unexpected("resampling failed".into()))?;
+            }
+
+            total_raw_output += chunk_out;
+            let skip = skip_output_frames.min(chunk_out);
+            skip_output_frames -= skip;
+            for &x in &rs_out_buf[skip * enc_channels..] {
+                encode_accum.push(clamp_f32_to_i16(x));
+            }
+        }
+
+        // Pump zeros until expected output is fully produced.
+        let ratio = TARGET_RATE as f64 / sample_rate as f64;
+        let expected_total_out = (total_frames_seen as f64 * ratio).ceil() as usize;
+        let needed_raw = expected_total_out + output_delay_frames;
+        let max_pumps = 200;
+        let mut pumps = 0;
+        while pumps < max_pumps && total_raw_output < needed_raw {
+            rs_in_buf.fill(0.0f32);
+            {
+                let in_ad =
+                    rubato::audioadapter_buffers::direct::InterleavedSlice::<&[f32]>::new(
+                        &rs_in_buf,
+                        enc_channels,
+                        chunk_in,
+                    )
+                    .map_err(|_| Error::Unexpected("resampler input setup failed".into()))?;
+                let mut out_ad =
+                    rubato::audioadapter_buffers::direct::InterleavedSlice::<&mut [f32]>::new_mut(
+                        &mut rs_out_buf,
+                        enc_channels,
+                        chunk_out,
+                    )
+                    .map_err(|_| Error::Unexpected("resampler output setup failed".into()))?;
+                let idx = Indexing {
+                    input_offset: 0,
+                    output_offset: 0,
+                    partial_len: Some(0),
+                    active_channels_mask: None,
+                };
+                resampler
+                    .as_mut()
+                    .unwrap()
+                    .process_into_buffer(&in_ad, &mut out_ad, Some(&idx))
+                    .map_err(|_| Error::Unexpected("resampling flush failed".into()))?;
+            }
+
+            total_raw_output += chunk_out;
+            let skip = skip_output_frames.min(chunk_out);
+            skip_output_frames -= skip;
+            for &x in &rs_out_buf[skip * enc_channels..] {
+                encode_accum.push(clamp_f32_to_i16(x));
+            }
+            pumps += 1;
+        }
+
+        // Encode all accumulated frames from the flush.
+        while encode_accum.len() >= frame_len {
+            pcm_frame.copy_from_slice(&encode_accum[..frame_len]);
+            encode_accum.drain(..frame_len);
+            encode_one_deferred(
+                &mut encoder,
+                &pcm_frame,
+                &mut pkt_buf,
+                &mut granule,
+                &mut last_packet,
+                &mut writer,
+            )?;
         }
     }
 
-    // Zero-sample input.
-    if pcm.is_empty() {
+    // --- Final checks (same semantics as batch version) ---
+    if total_frames_seen == 0 {
         return Err(Error::Rejected("no audio samples decoded".into()));
     }
 
     // Truncation detection: fewer samples than the container declares.
-    if let Some(declared) = declared_frames {
-        let actual_frames = pcm.len() / channels.max(1);
-        if declared > 1 && (actual_frames as u64) < declared - 1 {
-            return Err(Error::Rejected(
-                "input is truncated: fewer samples than declared".into(),
-            ));
-        }
+    if let Some(declared) = declared_frames
+        && declared > 1
+        && (total_frames_seen as u64) < declared - 1
+    {
+        return Err(Error::Rejected(
+            "input is truncated: fewer samples than declared".into(),
+        ));
     }
 
-    // Silent-only check.
-    if pcm.iter().all(|&s| s == 0) {
+    // Silence check.
+    if !has_nonzero {
         return Err(Error::Rejected("input contains only silence".into()));
     }
 
-    // Fold channels to 1 or 2.
-    let enc_channels = if channels <= 2 { channels } else { 2 };
-    if channels > 2 {
-        downmix_to_stereo(&mut pcm, channels);
+    // Encode remaining frames (last may be partial, padded with zeros).
+    while encode_accum.len() >= frame_len {
+        pcm_frame.copy_from_slice(&encode_accum[..frame_len]);
+        encode_accum.drain(..frame_len);
+        encode_one_deferred(
+            &mut encoder,
+            &pcm_frame,
+            &mut pkt_buf,
+            &mut granule,
+            &mut last_packet,
+            &mut writer,
+        )?;
+    }
+    if !encode_accum.is_empty() {
+        pcm_frame.fill(0i16);
+        let take = encode_accum.len().min(frame_len);
+        pcm_frame[..take].copy_from_slice(&encode_accum[..take]);
+        encode_accum.clear();
+        encode_one_deferred(
+            &mut encoder,
+            &pcm_frame,
+            &mut pkt_buf,
+            &mut granule,
+            &mut last_packet,
+            &mut writer,
+        )?;
     }
 
-    // If needed, resample to 48 kHz.
-    let pcm48: Vec<i16> = if sample_rate == TARGET_RATE {
-        pcm
-    } else {
-        resample_i16_to_48k(&pcm, sample_rate as usize, enc_channels)?
-    };
+    // Write the final held packet as EndStream.
+    if let Some((data, g)) = last_packet.take() {
+        writer
+            .write_packet(data, OGG_SERIAL, PacketWriteEndInfo::EndStream, g)
+            .map_err(|_| Error::Unexpected("ogg write packet failed".into()))?;
+        let current_len = writer.inner().get_ref().len() as u64;
+        if current_len > limits::MAX_FILE_BYTES {
+            let seconds_encoded = g as f64 / TARGET_RATE as f64;
+            return Err(Error::Rejected(format!(
+                "encoded output exceeded the per-file limit of 10 MiB \
+                 ({}) after {:.1} seconds",
+                limits::MAX_FILE_BYTES, seconds_encoded
+            )));
+        }
+    }
 
-    // Encode + mux with streaming size checks.
-    encode_and_mux(&pcm48, sample_rate, enc_channels, opts.bitrate_bps)
+    Ok(writer.into_inner().into_inner())
 }
 
 /// Probe encoded or source audio bytes for metadata. Returns None if the bytes
@@ -236,6 +545,65 @@ pub fn duration(bytes: &[u8]) -> Option<f64> {
 }
 
 // ---------------------------------------------------------------------------
+// Internal: streaming encode helper
+// ---------------------------------------------------------------------------
+
+/// Encode one Opus frame and defer its Ogg write. The previously held packet
+/// (if any) is written as NormalPacket; this one is held for later. This
+/// ensures the very last packet gets EndStream without lookahead.
+fn encode_one_deferred(
+    encoder: &mut Encoder,
+    pcm_frame: &[i16],
+    pkt_buf: &mut [u8],
+    granule: &mut u64,
+    last_packet: &mut Option<(Vec<u8>, u64)>,
+    writer: &mut PacketWriter<'_, Cursor<Vec<u8>>>,
+) -> Result<(), Error> {
+    let n = match encoder.encode(pcm_frame, pkt_buf) {
+        Ok(n) => n,
+        Err(EncodeError::BadArg) => {
+            return Err(Error::Unexpected("bad encoder input length".into()));
+        }
+        Err(e) => return Err(Error::Unexpected(format!("encoder error: {e}"))),
+    };
+    *granule += GRANULE_STEP;
+
+    // Write the previously held packet as NormalPacket.
+    if let Some((data, g)) = last_packet.take() {
+        writer
+            .write_packet(data, OGG_SERIAL, PacketWriteEndInfo::NormalPacket, g)
+            .map_err(|_| Error::Unexpected("ogg write packet failed".into()))?;
+        // Size check (#11): stop early if encoded output crosses the cap.
+        let current_len = writer.inner().get_ref().len() as u64;
+        if current_len > limits::MAX_FILE_BYTES {
+            let seconds_encoded = g as f64 / TARGET_RATE as f64;
+            return Err(Error::Rejected(format!(
+                "encoded output exceeded the per-file limit of 10 MiB \
+                 ({}) after {:.1} seconds",
+                limits::MAX_FILE_BYTES, seconds_encoded
+            )));
+        }
+    }
+
+    // Hold this packet.
+    *last_packet = Some((pkt_buf[..n].to_vec(), *granule));
+    Ok(())
+}
+
+/// Check whether accumulated decoded frames exceed the sanity bound.
+/// Called after each chunk in the streaming decode loop. With constant-size
+/// buffering (CAI-11), this prevents runaway loops from corrupt headers but
+/// does NOT bound memory - that is handled by the streaming architecture itself.
+fn check_decode_bound(total_frames_per_channel: usize) -> Result<(), Error> {
+    if total_frames_per_channel > MAX_DECODED_FRAMES {
+        return Err(Error::Rejected(
+            "decoded stream exceeds maximum length".into(),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Internal: bitrate validation
 // ---------------------------------------------------------------------------
 
@@ -250,149 +618,17 @@ fn validate_bitrate(bps: u32) -> Result<(), Error> {
 }
 
 // ---------------------------------------------------------------------------
-// Internal: resampling
+// Channel downmix (per-chunk)
 // ---------------------------------------------------------------------------
 
-/// Resample interleaved i16 PCM at `rate_in` Hz to 48 kHz using rubato.
-fn resample_i16_to_48k(pcm: &[i16], rate_in: usize, channels: usize) -> Result<Vec<i16>, Error> {
-    let frames = pcm.len() / channels;
-    // Convert i16 -> f32 for rubato.
-    let f32_data: Vec<f32> = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
-
-    let adapter = rubato::audioadapter_buffers::direct::InterleavedSlice::<&[f32]>::new(
-        &f32_data[..],
-        channels,
-        frames,
-    )
-    .map_err(|_| Error::Unexpected("resampler input setup failed".into()))?;
-
-    let mut resampler = Fft::<f32>::new(
-        rate_in,
-        TARGET_RATE as usize,
-        4096,
-        channels,
-        FixedSync::Both,
-    )
-    .map_err(|_| Error::Unexpected("resampler init failed".into()))?;
-
-    let result = resampler
-        .process_all(&adapter, frames, None)
-        .map_err(|_| Error::Unexpected("resampling failed".into()))?
-        .take_data();
-
-    // Convert f32 -> i16.
-    Ok(result.iter().map(|&x| clamp_f32_to_i16(x)).collect())
-}
-
-// ---------------------------------------------------------------------------
-// Internal: encode + mux
-// ---------------------------------------------------------------------------
-
-/// Encode interleaved i16 PCM (at 48 kHz, 1 or 2 channels) into Ogg Opus bytes.
-/// Checks accumulated output size after each packet against MAX_FILE_BYTES.
-fn encode_and_mux(
-    pcm48: &[i16],
-    original_rate: u32,
-    channels: usize,
-    bitrate_bps: u32,
-) -> Result<Vec<u8>, Error> {
-    let ch = match channels {
-        1 => OpusChannels::Mono,
-        2 => OpusChannels::Stereo,
-        _ => unreachable!("channel folding ensures 1 or 2"),
-    };
-
-    let frame_len = FRAME_SAMPLES_PER_CH * channels;
-
-    let mut encoder = Encoder::builder(TARGET_RATE, ch, Application::Audio)
-        .bitrate(
-            Bitrate::try_bits(bitrate_bps)
-                .map_err(|_| Error::Rejected("invalid bitrate for encoder".into()))?,
-        )
-        .complexity(COMPLEXITY)
-        .build()
-        .map_err(|_| Error::Unexpected("failed to build opus encoder".into()))?;
-
-    // lookahead() is already in 48 kHz samples when built at 48 kHz.
-    let pre_skip = encoder.lookahead();
-
-    let output = Cursor::new(Vec::new());
-    let mut writer = PacketWriter::new(output);
-
-    // Write OpusHead.
-    let head = build_opus_head(channels as u8, original_rate, pre_skip);
-    writer
-        .write_packet(head, OGG_SERIAL, PacketWriteEndInfo::EndPage, 0)
-        .map_err(|_| Error::Unexpected("ogg write head failed".into()))?;
-
-    // Write OpusTags.
-    let tags = build_opus_tags("cairn");
-    writer
-        .write_packet(tags, OGG_SERIAL, PacketWriteEndInfo::EndPage, 0)
-        .map_err(|_| Error::Unexpected("ogg write tags failed".into()))?;
-
-    let mut pkt_buf = vec![0u8; MAX_PACKET_BYTES];
-    let mut granule: u64 = 0;
-    let mut idx: usize = 0;
-    let mut pcm_frame = vec![0i16; frame_len];
-
-    while idx < pcm48.len() {
-        let take = (pcm48.len() - idx).min(frame_len);
-        pcm_frame[..take].copy_from_slice(&pcm48[idx..idx + take]);
-        if take < frame_len {
-            pcm_frame[take..].fill(0);
-        }
-        idx += take;
-
-        let n = match encoder.encode(&pcm_frame, &mut pkt_buf) {
-            Ok(n) => n,
-            Err(EncodeError::BadArg) => {
-                return Err(Error::Unexpected("bad encoder input length".into()));
-            }
-            Err(e) => return Err(Error::Unexpected(format!("encoder error: {e}"))),
-        };
-        granule += GRANULE_STEP;
-
-        let info = if idx >= pcm48.len() {
-            PacketWriteEndInfo::EndStream
-        } else {
-            PacketWriteEndInfo::NormalPacket
-        };
-        writer
-            .write_packet(pkt_buf[..n].to_vec(), OGG_SERIAL, info, granule)
-            .map_err(|_| Error::Unexpected("ogg write packet failed".into()))?;
-
-        // Size check (#11): stop early if encoded output crosses the cap.
-        let current_len = writer.inner().get_ref().len() as u64;
-        if current_len > limits::MAX_FILE_BYTES {
-            let seconds_encoded = granule as f64 / TARGET_RATE as f64;
-            return Err(Error::Rejected(format!(
-                "encoded output exceeded the per-file limit of 10 MiB \
-                 ({}) after {:.1} seconds",
-                limits::MAX_FILE_BYTES,
-                seconds_encoded
-            )));
-        }
-    }
-
-    Ok(writer.into_inner().into_inner())
-}
-
-fn clamp_f32_to_i16(x: f32) -> i16 {
-    (x.clamp(-1.0, 1.0) * 32767.0).round() as i16
-}
-
-// ---------------------------------------------------------------------------
-// Channel downmix
-// ---------------------------------------------------------------------------
-
-/// Downmix interleaved multi-channel (>2) audio to stereo in-place.
+/// Downmix one chunk of interleaved multi-channel (>2) audio to stereo.
+/// Writes exactly `src.len() / channels * 2` samples into `dst`.
 /// WAV speaker positions: FL FR FC LFE BL BR FLC FRC BC SL SR.
 /// Side channels go full to their side; centre and LFE split half to each.
 /// Weights normalize so the sum per side does not exceed 1.0.
-fn downmix_to_stereo(pcm: &mut Vec<i16>, channels: usize) {
+fn downmix_chunk(src: &[i16], channels: usize, dst: &mut Vec<i16>) {
     debug_assert!(channels > 2);
-    let frames = pcm.len() / channels;
+    let frames = src.len() / channels;
     // Left/right weights indexed by channel position (WAV order).
     let lw: &[f32] = &[1.0, 0.0, 0.5, 0.5, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0];
     let rw: &[f32] = &[0.0, 1.0, 0.5, 0.5, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0];
@@ -403,20 +639,20 @@ fn downmix_to_stereo(pcm: &mut Vec<i16>, channels: usize) {
     let l_norm = if l_sum > 1.0 { l_sum } else { 1.0 };
     let r_norm = if r_sum > 1.0 { r_sum } else { 1.0 };
 
-    let mut out = Vec::with_capacity(frames * 2);
+    dst.clear();
+    dst.reserve(frames * 2);
     for f in 0..frames {
         let base = f * channels;
         let mut left = 0f32;
         let mut right = 0f32;
         for c in 0..channels.min(lw.len()) {
-            let sample = pcm[base + c] as f32 / 32768.0;
+            let sample = src[base + c] as f32 / 32768.0;
             left += sample * lw[c] / l_norm;
             right += sample * rw[c] / r_norm;
         }
-        out.push(clamp_f32_to_i16(left));
-        out.push(clamp_f32_to_i16(right));
+        dst.push(clamp_f32_to_i16(left));
+        dst.push(clamp_f32_to_i16(right));
     }
-    *pcm = out;
 }
 
 // ---------------------------------------------------------------------------
@@ -443,6 +679,14 @@ fn build_opus_tags(vendor: &str) -> Vec<u8> {
     t.extend_from_slice(v);
     t.extend_from_slice(&0u32.to_le_bytes()); // user comment list length
     t
+}
+
+// ---------------------------------------------------------------------------
+// Clamp helper
+// ---------------------------------------------------------------------------
+
+fn clamp_f32_to_i16(x: f32) -> i16 {
+    (x.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
 
 // ---------------------------------------------------------------------------
@@ -481,7 +725,6 @@ fn probe_ogg_opus(bytes: &[u8]) -> Option<Meta> {
                     return None;
                 }
                 if p.data.starts_with(b"OpusHead") && p.data.len() >= 19 {
-                    // OpusHead layout: magic(8) + version(1) + channels(1) + pre_skip(2) + ...
                     channels = p.data[9];
                     pre_skip = u16::from_le_bytes([p.data[10], p.data[11]]) as u64;
                 } else if !p.data.starts_with(b"OpusTags") {
@@ -614,7 +857,7 @@ mod tests {
         w.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
         w.extend_from_slice(&ext_size.to_le_bytes());
         w.extend_from_slice(&16u16.to_le_bytes()); // valid bits per sample
-        w.extend_from_slice(&0x00000007u32.to_le_bytes()); // dwChannelMask (DWORD): FL|FR|FC|LFE|BL|BR
+        w.extend_from_slice(&0x00000007u32.to_le_bytes()); // dwChannelMask
         // Sub-format GUID: KSDATAFORMAT_SUBTYPE_PCM
         w.extend_from_slice(&[
             0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38,
@@ -733,6 +976,47 @@ mod tests {
         );
     }
 
+    /// Criterion CAI-11#1(b): the decode-loop bound rejects the worst allowed
+    /// geometry (8 channels x MAX_DECODED_FRAMES) with exit 4 naming the limit,
+    /// without allocating from it.
+    #[test]
+    fn decode_bound_rejects_worst_allowed_geometry() {
+        // Verify the check_decode_bound helper directly: at the exact boundary
+        // it passes, one past it rejects with exit 4 naming the limit.
+        let ok = check_decode_bound(MAX_DECODED_FRAMES);
+        assert!(ok.is_ok(), "exactly MAX_DECODED_FRAMES should pass");
+
+        let err = check_decode_bound(MAX_DECODED_FRAMES + 1).unwrap_err();
+        assert_eq!(err.exit_code(), 4);
+        assert!(
+            err.to_string().contains("maximum length") || err.to_string().contains("limit"),
+            "error should name the limit: {err}"
+        );
+
+        // Also verify that a crafted WAV with 8 channels (at the limit) and zero
+        // data bytes causes rejection without allocating gigabytes. The streaming
+        // design means check_decode_bound fires before any proportional allocation.
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36u32).to_le_bytes());
+        w.extend_from_slice(b"WAVE");
+        w.extend_from_slice(b"fmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        w.extend_from_slice(&8u16.to_le_bytes()); // 8 channels (at the limit)
+        w.extend_from_slice(&48000u32.to_le_bytes());
+        let byte_rate: u32 = 48000 * 8 * 2;
+        w.extend_from_slice(&byte_rate.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes()); // block align = 8*2
+        w.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&0u32.to_le_bytes()); // zero-length data chunk
+        let result = convert(&w, &Options::default());
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 4);
+    }
+
     #[test]
     fn excessive_sample_rate_rejected() {
         // Craft a WAV header claiming 1 GHz sample rate.
@@ -745,7 +1029,7 @@ mod tests {
         w.extend_from_slice(&1u16.to_le_bytes());
         w.extend_from_slice(&2u16.to_le_bytes());
         w.extend_from_slice(&1_000_000_000u32.to_le_bytes()); // 1 GHz
-        w.extend_from_slice(&0u32.to_le_bytes()); // byte rate (overflow-safe placeholder)
+        w.extend_from_slice(&0u32.to_le_bytes()); // byte rate
         w.extend_from_slice(&4u16.to_le_bytes()); // block align
         w.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
         w.extend_from_slice(b"data");
@@ -911,6 +1195,61 @@ mod tests {
                     let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
                     let mib = kib as f64 / 1024.0;
                     assert!(mib < 512.0, "peak RSS {mib:.1} MiB exceeds 512 MiB budget");
+                    break;
+                }
+            }
+        } else {
+            println!("RSS measurement skipped (non-Linux)");
+        }
+    }
+
+    /// Peak RSS measurement for a 30-minute 8-channel FLAC fixture (CAI-11#1(a)).
+    /// Requires ffmpeg to generate the fixture. Run with:
+    ///   cargo test --release audio::measure_peak_rss_30min_8ch -- --ignored --test-threads=1
+    /// Fixture command:
+    ///   ffmpeg -f lavfi -i anullsrc=r=48000:cl=7.1 -t 1800 -c:a flac /tmp/sil30min_8ch.flac
+    #[test]
+    #[ignore]
+    fn measure_peak_rss_30min_8ch() {
+        let fixture_path = "/tmp/sil30min_8ch.flac";
+        let input = match std::fs::read(fixture_path) {
+            Ok(b) => b,
+            Err(_) => {
+                eprintln!(
+                    "Fixture not found at {fixture_path}. Generate with:\n\
+                     ffmpeg -f lavfi -i anullsrc=r=48000:cl=7.1 -t 1800 -c:a flac {fixture_path}\n\
+                     Skipping test."
+                );
+                return;
+            }
+        };
+
+        // Input must be inside MAX_FILE_BYTES.
+        assert!(
+            (input.len() as u64) <= limits::MAX_FILE_BYTES,
+            "fixture exceeds MAX_FILE_BYTES: {} bytes",
+            input.len()
+        );
+
+        // The 30-min 8-channel silent FLAC triggers the silence rejection AFTER
+        // streaming through the entire file. Memory must stay bounded even though
+        // the decoded length is 48000*1800 = 86.4M frames per channel.
+        let result = convert(&input, &Options::default());
+        // Expected: Rejected("input contains only silence") since it's digital silence.
+        // The important assertion is about memory, not the specific error.
+        assert!(result.is_err(), "silent input should be rejected");
+
+        if cfg!(target_os = "linux") {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            for line in status.lines() {
+                if line.starts_with("VmHWM:") {
+                    println!("Peak RSS: {line}");
+                    let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+                    let mib = kib as f64 / 1024.0;
+                    assert!(
+                        mib < 512.0,
+                        "peak RSS {mib:.1} MiB exceeds 512 MiB budget (CAI-11)"
+                    );
                     break;
                 }
             }

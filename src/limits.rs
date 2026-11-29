@@ -17,6 +17,8 @@ pub const MAX_AUDIO_SAMPLE_RATE: u32 = 384_000;
 // At 64 kbps that is about 21 minutes; at 96 kbps about 14.5 minutes;
 // at 128 kbps about 10.9 minutes. The bitrate knob sets how long a clip
 // cairn will hold, so there is no separate duration constant.
+// Peak RSS during conversion no longer scales with clip length (CAI-11 streaming
+// pipeline), so the 512 MiB ADR 0010 budget holds for any input inside MAX_FILE_BYTES.
 
 /// Reject implausible audio geometry before any allocation from it.
 pub fn check_audio_geometry(rate_hz: u32, channels: usize) -> Result<(), Error> {
