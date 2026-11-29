@@ -1,0 +1,24 @@
+[package]
+name = "audio-spike"
+version = "0.0.0"
+edition = "2024"
+
+# Throwaway spike for CAI-1 (pick cairn's Rust audio pipeline). Not a shipped crate.
+# Every dependency is used by src/main.rs; cargo 1.100 warns on unused manifest deps.
+
+[dependencies]
+# Decode: wav, flac, ogg/vorbis, mp3, pcm. Minimal feature list (see ADR / criterion 1).
+symphonia = { version = "0.6.1", default-features = false, features = [
+    "wav", "flac", "ogg", "vorbis", "pcm", "mp3",
+] }
+# Encode Opus frames (pure-Rust bit-exact libopus port).
+ropus = "0.12.18"
+# Ogg container mux/demux (pure Rust).
+ogg = "0.9.2"
+# Resample to 48 kHz for the encoder (44.1k input is most of what people record).
+rubato = "5.1.0"
+# getrusage(RUSAGE_SELF) for peak RSS in the perf run.
+libc = "0.2"
+
+[profile.release]
+opt-level = 3

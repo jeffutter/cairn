@@ -23,6 +23,8 @@ Terms (Artifact, Kind, Revision, Comment, Agent, Reviewer and the rest) are defi
 6. [Server-rendered web UI with htmx and maud](adr/0006-server-rendered-web-ui-with-htmx-and-maud.md)
 7. [Immediate write transactions and an optional base check](adr/0007-immediate-write-transactions-and-optional-base-check.md)
 8. [Generate the OpenAPI document from Rust types with utoipa](adr/0008-generate-openapi-from-rust-types-with-utoipa.md)
+9. [Find the running server through a unix socket beside the database](adr/0009-find-the-server-through-a-unix-socket.md)
+10. [Encode audio to Ogg Opus with ropus and ogg, decode everything else with symphonia](adr/0010-audio-codec.md)
 
 ## Where the decisions came from
 
