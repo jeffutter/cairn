@@ -33,12 +33,12 @@ Optionally a per-Artifact "last seen" marker for the web UI ([web-ui.md](web-ui.
 | `html` | a Bundle: required `index.html` plus assets at relative paths | `.html`, or a directory |
 | `image` | one | png, jpeg, gif, webp. Never svg. |
 | `diagram` | one | format `mermaid` (`.mmd`) or `svg` |
-| `audio` | one | `.wav`, `.mp3`, `.flac`, `.ogg` (Vorbis), `.oga`. Always stored as Ogg Opus under the name's stem plus `.ogg`, whatever came in. |
+| `audio` | one | `.wav`, `.mp3`, `.flac`, `.opus`, `.ogg` (Vorbis or Opus), `.oga`. Always stored as Ogg Opus under the name's stem plus `.ogg`, whatever came in. |
 
 - The Kind is given with `--kind` or inferred from the extension. It is never sniffed from content. Ambiguous input is an error, and `.svg` always needs `--kind diagram --format svg`.
 - A single-page html Artifact is a Bundle of one file. Revisions are full snapshots, so editing a Bundle resubmits the whole Bundle.
 - Media types are checked against an allowlist at submit, by extension and never by content, and stored with each file. `image`: png, jpg/jpeg, gif, webp. `html` Bundle files: html, css, js, json, txt, svg, ico, woff, woff2, png, jpg/jpeg, gif, webp. `audio`: ogg, oga, always `audio/ogg; codecs=opus` ([ADR 0010](adr/0010-audio-codec.md): naming vorbis breaks Safari). Anything else is rejected (exit 4).
-- Audio is the one Kind whose stored bytes are not the submitted bytes: the clip is decoded, resampled to 48 kHz and re-encoded to Ogg Opus at 64 kbps before it is checked and stored ([ADR 0010](adr/0010-audio-codec.md)). The checks therefore run after conversion, in `bundle::prepare`, which every transport goes through.
+- Audio is the one Kind whose stored bytes are not the submitted bytes: the clip is decoded, resampled to 48 kHz and re-encoded to Ogg Opus at 64 kbps before it is checked and stored ([ADR 0010](adr/0010-audio-codec.md)). The checks therefore run after conversion, in `bundle::prepare`, which every transport goes through. Vorbis-in-Ogg and Opus-in-Ogg are told apart by the demuxer inside `audio::convert`, not by the Kind rules: both arrive as `.ogg` and both leave as Opus. Re-submitting a retrieved clip works, and costs one generation of lossy coding.
 - Mermaid: the source is validated by rendering it with Pele at submit; invalid source is rejected with Pele's error code and message. Only the source is stored; SVG is derived on demand and not cached ([ADR 0002](adr/0002-render-mermaid-server-side-with-pele.md)). Raw SVG gets at most a well-formedness check, and neither format is sanitised on the server, because containment is the untrusted origin ([web-ui.md](web-ui.md#untrusted-content)).
 - Diagrams render with fixed light-neutral Pele variables (links and images off, options never author-supplied) on a light background. Dark-mode diagrams are deferred; D2 and Excalidraw are wanted later and need only a new renderer, since `format` is an open attribute.
 

@@ -4,11 +4,15 @@
 //! No other cairn module names them directly (CAI-3#7).
 //!
 //! Pipeline: decode -> fold channels -> resample to 48 kHz -> encode Opus -> mux Ogg.
+//! Ogg Opus input skips the middle of that: `ropus::Decoder` already hands back
+//! 48 kHz interleaved PCM, so it goes straight to the encoder (CAI-14).
 //! Processing is chunked: peak RSS stays constant regardless of clip length (CAI-11).
 //! See ADR 0010 for crate choices and verified parameters.
 
 use std::io::Cursor;
 
+use ogg::Packet;
+use ogg::reading::PacketReader;
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
 use ropus::{Application, Bitrate, Channels as OpusChannels, EncodeError, Encoder};
 use rubato::{Fft, FixedSync, Indexing, Resampler};
@@ -89,9 +93,9 @@ pub struct Meta {
 // Public functions
 // ---------------------------------------------------------------------------
 
-/// Convert input audio bytes (wav, mp3, flac, ogg/vorbis) into Ogg Opus bytes
-/// within the stored-size limit. Returns Err on unreadable, unsupported, or
-/// over-limit input.
+/// Convert input audio bytes (wav, mp3, flac, ogg/vorbis, ogg/opus) into Ogg
+/// Opus bytes within the stored-size limit. Returns Err on unreadable,
+/// unsupported, or over-limit input.
 ///
 /// Processing is single-pass streaming: each decoded packet is downmixed,
 /// resampled, and encoded before moving to the next, so peak RSS stays under
@@ -126,11 +130,11 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         .audio()
         .ok_or_else(|| Error::Rejected("track is not audio".into()))?;
 
-    // Detect Ogg Opus input (cannot re-encode without an Opus decoder).
+    // Ogg Opus input: symphonia demuxes it but has no Opus decoder, so the bytes
+    // go to the reader that does (CAI-14). Routing on the demuxer's codec id is
+    // not a Kind sniff - the Kind was already decided by extension.
     if acp.codec == CODEC_ID_OPUS {
-        return Err(Error::Rejected(
-            "Ogg Opus input is not supported for re-encoding".into(),
-        ));
+        return convert_ogg_opus(input, opts);
     }
 
     let sample_rate = acp
@@ -518,37 +522,304 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     debug_assert!(encode_accum.is_empty(), "trailing samples dropped");
     debug_assert_eq!(fed_samples, padded_total);
 
-    // Write the final held packet as EndStream. Its granule position declares the
-    // exact content length -- pre_skip plus the real samples -- rather than the end
-    // of the last whole frame, so a reader that trims to the granule gets back
-    // precisely what went in (RFC 7845 section 4; ffmpeg's opus encoder writes the
-    // same arithmetic). The silence appended to drain the encoder delay falls off
-    // the end again here, and the padding is what keeps this value inside the
-    // packets actually written.
-    if let Some((data, _g)) = last_packet.take() {
-        let final_granule = pre_skip as u64 + real_frames as u64;
-        writer
-            .write_packet(
-                data,
-                OGG_SERIAL,
-                PacketWriteEndInfo::EndStream,
-                final_granule,
-            )
-            .map_err(|_| Error::Unexpected("ogg write packet failed".into()))?;
-        let current_len = writer.inner().get_ref().len() as u64;
-        if current_len > limits::MAX_FILE_BYTES {
-            let seconds_encoded =
-                final_granule.saturating_sub(pre_skip as u64) as f64 / TARGET_RATE as f64;
-            return Err(Error::Rejected(format!(
-                "encoded output exceeded the per-file limit of 10 MiB \
-                 ({}) after {:.1} seconds",
-                limits::MAX_FILE_BYTES,
-                seconds_encoded
-            )));
+    write_final_packet(&mut writer, &mut last_packet, pre_skip, real_frames)?;
+
+    Ok(writer.into_inner().into_inner())
+}
+
+/// Decode an Ogg Opus stream (RFC 7845) and re-encode it into cairn's stored
+/// form.
+///
+/// This is the one input path symphonia cannot serve: it demuxes Ogg and names
+/// the Opus codec, but has no Opus decoder. So the container is walked with
+/// `ogg::PacketReader` and the packets decoded with `ropus::Decoder`, which
+/// together give back 48 kHz interleaved PCM - no folding, no resampling, since
+/// RFC 7845 section 4 fixes Opus playback at 48 kHz whatever `OpusHead`'s input
+/// sample rate field claims.
+///
+/// Nothing from the source survives but the sound: cairn writes its own serial,
+/// its own tags, its own packet boundaries, and computes its own granule
+/// positions. Copying the source packets through instead would mean trusting a
+/// submitter's granule arithmetic and serving back their comment blob, beside
+/// running a second mechanism next to the one every other codec goes through.
+/// Re-encode keeps one normalization point, and the stored file stays
+/// byte-stable per ADR 0010. The cost is one extra generation of lossy coding on
+/// a round trip (CAI-14).
+fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
+    use ropus::DecodeMode;
+
+    let mut rdr = PacketReader::new(Cursor::new(input));
+    let mut walk = OggWalk::default();
+
+    // --- OpusHead: the only place the stream's geometry is declared ---
+    let head = next_packet(&mut rdr, &mut walk)?
+        .ok_or_else(|| Error::Rejected("ogg stream carries no packets".into()))?;
+    if head.data.len() < 19 || !head.data.starts_with(b"OpusHead") {
+        return Err(Error::Rejected(
+            "not an Ogg Opus stream: missing OpusHead".into(),
+        ));
+    }
+    let h = &head.data;
+    if h[8] != 1 {
+        return Err(Error::Rejected(format!(
+            "unsupported Ogg Opus version {}",
+            h[8]
+        )));
+    }
+    let channels = h[9] as usize;
+    // Byte 18 is the channel mapping family. Families 1 and 2 describe surround
+    // with a channel matrix spread over several logical bitstreams, which
+    // `ropus::Decoder` takes neither of.
+    if !matches!(channels, 1 | 2) || h[18] != 0 {
+        return Err(Error::Rejected(
+            "only mono and stereo Ogg Opus inputs are supported".into(),
+        ));
+    }
+    let in_pre_skip = u16::from_le_bytes([h[10], h[11]]) as usize;
+    let output_gain = i16::from_le_bytes([h[16], h[17]]);
+    let serial = head.stream_serial();
+
+    // --- OpusTags: read and dropped. Its comments belong to whoever encoded the
+    // clip; the stored file carries cairn's own. ---
+    let tags = next_packet(&mut rdr, &mut walk)?
+        .ok_or_else(|| Error::Rejected("ogg stream is missing its OpusTags".into()))?;
+    if !tags.data.starts_with(b"OpusTags") {
+        return Err(Error::Rejected("ogg stream is missing its OpusTags".into()));
+    }
+    if tags.stream_serial() != serial {
+        return Err(Error::Rejected(
+            "ogg stream interleaves more than one logical bitstream".into(),
+        ));
+    }
+
+    let ch_param = match channels {
+        1 => OpusChannels::Mono,
+        2 => OpusChannels::Stereo,
+        _ => unreachable!("checked above"),
+    };
+    let mut decoder = ropus::Decoder::new(TARGET_RATE, ch_param)
+        .map_err(|_| Error::Unexpected("failed to build opus decoder".into()))?;
+    // `OpusHead`'s output gain and `OPUS_SET_GAIN` are both Q8 dB, so the value
+    // passes straight through (RFC 7845 section 5.1).
+    if output_gain != 0 {
+        decoder
+            .set_gain(output_gain as i32)
+            .map_err(|e| Error::Unexpected(format!("opus gain ctl failed: {e}")))?;
+    }
+
+    let mut encoder = Encoder::builder(TARGET_RATE, ch_param, Application::Audio)
+        .bitrate(
+            Bitrate::try_bits(opts.bitrate_bps)
+                .map_err(|_| Error::Rejected("invalid bitrate for encoder".into()))?,
+        )
+        .complexity(COMPLEXITY)
+        .build()
+        .map_err(|_| Error::Unexpected("failed to build opus encoder".into()))?;
+    let out_pre_skip = encoder.lookahead();
+
+    let output = Cursor::new(Vec::new());
+    let mut writer = PacketWriter::new(output);
+    // The head's input-sample-rate field describes the original material, which
+    // for an Opus stream is unknown; 48 kHz is what the data actually is.
+    let head_out = build_opus_head(channels as u8, TARGET_RATE, out_pre_skip);
+    writer
+        .write_packet(head_out, OGG_SERIAL, PacketWriteEndInfo::EndPage, 0)
+        .map_err(|_| Error::Unexpected("ogg write head failed".into()))?;
+    let tags_out = build_opus_tags("cairn");
+    writer
+        .write_packet(tags_out, OGG_SERIAL, PacketWriteEndInfo::EndPage, 0)
+        .map_err(|_| Error::Unexpected("ogg write tags failed".into()))?;
+
+    let frame_len = FRAME_SAMPLES_PER_CH * channels;
+    let mut encode_accum: Vec<i16> = Vec::with_capacity(frame_len * 2);
+    let mut pcm_frame = vec![0i16; frame_len];
+    let mut pkt_buf = vec![0u8; MAX_PACKET_BYTES];
+    // Room for the largest packet Opus can signal: 120 ms per channel.
+    let mut dec_buf = vec![0i16; FRAME_SAMPLES_PER_CH * 6 * channels];
+    let mut granule: u64 = 0u64;
+    let mut last_packet: Option<(Vec<u8>, u64)> = None;
+
+    let mut decoded_total: usize = 0;
+    let mut dropped: usize = 0;
+    let mut appended: usize = 0;
+    let mut fed_samples: usize = 0;
+    let mut last_granule: u64 = 0;
+    let mut has_nonzero = false;
+    let mut audio_packets = 0usize;
+
+    while let Some(p) = next_packet(&mut rdr, &mut walk)? {
+        if p.stream_serial() != serial {
+            return Err(Error::Rejected(
+                "ogg stream interleaves more than one logical bitstream".into(),
+            ));
+        }
+        if p.data.is_empty() {
+            // An empty packet asks the decoder to conceal a lost frame, which
+            // would invent audio nobody submitted.
+            return Err(Error::Rejected(
+                "ogg Opus input contains an empty audio packet".into(),
+            ));
+        }
+        let n = match decoder.decode(&p.data, &mut dec_buf, DecodeMode::Normal) {
+            Ok(n) => n,
+            // Every malformed-packet path ends here: ropus reports the codec's
+            // own error rather than indexing past the damage.
+            Err(e) => return Err(Error::Rejected(format!("malformed opus packet: {e}"))),
+        };
+        audio_packets += 1;
+        decoded_total += n;
+        check_decode_bound(decoded_total)?;
+        last_granule = p.absgp_page();
+
+        // Discard the pre-skip once, from the front of the decoded stream, as
+        // every reader is required to do.
+        let skip = (in_pre_skip - dropped).min(n);
+        dropped += skip;
+        // The page's granule position counts how much real audio the stream
+        // declares up to and including this packet. Anything the decoder gives
+        // back past that is trailing padding rather than content.
+        let allowed = last_granule.saturating_sub(in_pre_skip as u64) as usize;
+        let want = allowed.saturating_sub(appended).min(n - skip);
+        let from = skip * channels;
+        let to = (skip + want) * channels;
+        if want > 0 && !has_nonzero && dec_buf[from..to].iter().any(|&s| s != 0) {
+            has_nonzero = true;
+        }
+        encode_accum.extend_from_slice(&dec_buf[from..to]);
+        appended += want;
+
+        while encode_accum.len() >= frame_len {
+            pcm_frame.copy_from_slice(&encode_accum[..frame_len]);
+            encode_accum.drain(..frame_len);
+            fed_samples += frame_len;
+            encode_one_deferred(
+                &mut encoder,
+                &pcm_frame,
+                &mut pkt_buf,
+                &mut granule,
+                out_pre_skip,
+                &mut last_packet,
+                &mut writer,
+            )?;
         }
     }
 
+    if audio_packets == 0 || decoded_total == 0 {
+        return Err(Error::Rejected("no audio samples decoded".into()));
+    }
+
+    let declared_frames = last_granule.saturating_sub(in_pre_skip as u64) as usize;
+    if appended.saturating_add(FRAME_SAMPLES_PER_CH) < declared_frames {
+        return Err(Error::Rejected(
+            "input is truncated: fewer samples than declared".into(),
+        ));
+    }
+    if !has_nonzero {
+        return Err(Error::Rejected("input contains only silence".into()));
+    }
+    // The length the output declares is what the encoder was actually given:
+    // the per-packet gate above already trimmed everything past the stream's own
+    // granule arithmetic, and the check below refused anything it fell short of.
+    let real_frames = appended;
+
+    // Drain the encoder delay with silence, exactly as the decode-to-PCM path
+    // does, so the last real samples come out of ropus (CAI-12).
+    let padded_total =
+        (real_frames + out_pre_skip as usize).div_ceil(FRAME_SAMPLES_PER_CH) * frame_len;
+    debug_assert!(padded_total >= fed_samples + encode_accum.len());
+    let pad = padded_total.saturating_sub(fed_samples + encode_accum.len());
+    encode_accum.resize(encode_accum.len() + pad, 0i16);
+    while encode_accum.len() >= frame_len {
+        pcm_frame.copy_from_slice(&encode_accum[..frame_len]);
+        encode_accum.drain(..frame_len);
+        fed_samples += frame_len;
+        encode_one_deferred(
+            &mut encoder,
+            &pcm_frame,
+            &mut pkt_buf,
+            &mut granule,
+            out_pre_skip,
+            &mut last_packet,
+            &mut writer,
+        )?;
+    }
+    debug_assert!(encode_accum.is_empty(), "trailing samples dropped");
+    debug_assert_eq!(fed_samples, padded_total);
+
+    write_final_packet(&mut writer, &mut last_packet, out_pre_skip, real_frames)?;
+
     Ok(writer.into_inner().into_inner())
+}
+
+/// Parser defence counters for one walk of an untrusted Ogg stream.
+#[derive(Default)]
+struct OggWalk {
+    packets: usize,
+}
+
+/// Read one packet from an untrusted Ogg stream, applying cairn's parser defence
+/// limits (ADR 0010). Each call yields at most one packet, so bounding the count
+/// bounds the walk; `PacketReader` does not surface page counts, so the packet
+/// count stands in for `MAX_OGG_PAGES`. The length bound caps what a packet
+/// continued across arbitrarily many pages can make us hold.
+fn next_packet(
+    rdr: &mut PacketReader<Cursor<&[u8]>>,
+    walk: &mut OggWalk,
+) -> Result<Option<Packet>, Error> {
+    walk.packets += 1;
+    if walk.packets > MAX_OGG_PACKETS {
+        return Err(Error::Rejected(
+            "ogg stream carries too many packets".into(),
+        ));
+    }
+    match rdr.read_packet() {
+        Ok(Some(p)) if p.data.len() > MAX_OGG_CONTINUED_BYTES => Err(Error::Rejected(
+            "ogg stream carries an over-long continued packet".into(),
+        )),
+        Ok(maybe) => Ok(maybe),
+        Err(_) => Err(Error::Rejected(
+            "unreadable or unsupported ogg stream".into(),
+        )),
+    }
+}
+
+/// Close the stream by writing the last held packet as EndStream. Its granule
+/// position declares the exact content length -- pre_skip plus the real samples
+/// -- rather than the end of the last whole frame, so a reader that trims to the
+/// granule gets back precisely what went in (RFC 7845 section 4; ffmpeg's opus
+/// encoder writes the same arithmetic). The silence appended to drain the
+/// encoder delay falls off the end again here, and that padding is what keeps
+/// this value inside the packets actually written.
+fn write_final_packet(
+    writer: &mut PacketWriter<'_, Cursor<Vec<u8>>>,
+    last_packet: &mut Option<(Vec<u8>, u64)>,
+    pre_skip: u32,
+    real_frames: usize,
+) -> Result<(), Error> {
+    let Some((data, _g)) = last_packet.take() else {
+        return Ok(());
+    };
+    let final_granule = pre_skip as u64 + real_frames as u64;
+    writer
+        .write_packet(
+            data,
+            OGG_SERIAL,
+            PacketWriteEndInfo::EndStream,
+            final_granule,
+        )
+        .map_err(|_| Error::Unexpected("ogg write packet failed".into()))?;
+    let current_len = writer.inner().get_ref().len() as u64;
+    if current_len > limits::MAX_FILE_BYTES {
+        let seconds_encoded =
+            final_granule.saturating_sub(pre_skip as u64) as f64 / TARGET_RATE as f64;
+        return Err(Error::Rejected(format!(
+            "encoded output exceeded the per-file limit of 10 MiB \
+             ({}) after {:.1} seconds",
+            limits::MAX_FILE_BYTES,
+            seconds_encoded
+        )));
+    }
+    Ok(())
 }
 
 /// Probe encoded or source audio bytes for metadata. Returns None if the bytes
@@ -736,7 +1007,6 @@ fn probe_ogg_opus(bytes: &[u8]) -> Option<Meta> {
     if bytes.len() < 4 || &bytes[..4] != b"OggS" {
         return None;
     }
-    use ogg::reading::PacketReader;
     let cur = Cursor::new(bytes);
     let mut rdr = PacketReader::new(cur);
 
@@ -1166,7 +1436,6 @@ mod tests {
     /// The tail is NOT trimmed to the final granule position, so what comes back is
     /// up to one frame longer than the source.
     fn decode_ogg(bytes: &[u8]) -> Option<Vec<i16>> {
-        use ogg::reading::PacketReader;
         use ropus::DecodeMode;
 
         let mut rdr = PacketReader::new(Cursor::new(bytes));
@@ -1232,8 +1501,6 @@ mod tests {
     /// The last audio packet's page granule position and the stream's pre_skip,
     /// read with the same packet walk `probe_ogg_opus` does.
     fn last_granule_and_pre_skip(bytes: &[u8]) -> Option<(u64, u64)> {
-        use ogg::reading::PacketReader;
-
         let mut rdr = PacketReader::new(Cursor::new(bytes));
         let mut pre_skip: Option<u64> = None;
         let mut last_granule = 0u64;
@@ -1341,6 +1608,335 @@ mod tests {
         let result = convert(&w, &Options::default());
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().exit_code(), 4);
+    }
+
+    // --- CAI-14: Ogg Opus input ---
+
+    /// A serial number that is not cairn's, for streams built to look foreign.
+    const SERIAL_A: u32 = 0xA5A5_0001;
+
+    /// An OpusHead with the given channel count and channel mapping family.
+    fn opus_head(channels: u8, family: u8) -> Vec<u8> {
+        let mut h = Vec::from(b"OpusHead".as_slice());
+        h.push(1); // version
+        h.push(channels);
+        h.extend_from_slice(&312u16.to_le_bytes()); // pre_skip
+        h.extend_from_slice(&48_000u32.to_le_bytes());
+        h.extend_from_slice(&0i16.to_le_bytes()); // output gain
+        h.push(family);
+        h
+    }
+
+    /// Build an Ogg Opus stream through the same muxer cairn's encoder uses, so
+    /// every page carries a valid checksum and only the payloads are hostile. A
+    /// hand-written page would fail `ogg`'s hash guard before any of cairn's own
+    /// checks ran, which is why these streams are muxed rather than assembled.
+    ///
+    /// `audio` is one packet per entry with the granule position its page ends at.
+    fn opus_stream(head: &[u8], audio: &[(&[u8], u64)]) -> Vec<u8> {
+        opus_stream_serial(head, audio, SERIAL_A)
+    }
+
+    fn opus_stream_serial(head: &[u8], audio: &[(&[u8], u64)], serial: u32) -> Vec<u8> {
+        let mut w = PacketWriter::new(Cursor::new(Vec::new()));
+        let put = |w: &mut PacketWriter<'_, Cursor<Vec<u8>>>,
+                   data: Vec<u8>,
+                   end: PacketWriteEndInfo,
+                   gp: u64| {
+            w.write_packet(data, serial, end, gp)
+                .expect("muxing a test stream")
+        };
+        put(&mut w, head.to_vec(), PacketWriteEndInfo::EndPage, 0);
+        put(
+            &mut w,
+            build_opus_tags("someone-else"),
+            PacketWriteEndInfo::EndPage,
+            0,
+        );
+        let last = audio.len().saturating_sub(1);
+        for (i, (data, gp)) in audio.iter().enumerate() {
+            let end = if i == last {
+                PacketWriteEndInfo::EndStream
+            } else {
+                PacketWriteEndInfo::EndPage
+            };
+            put(&mut w, data.to_vec(), end, *gp);
+        }
+        w.into_inner().into_inner()
+    }
+
+    /// The first audio packet of a cairn stream, so a hostile stream can still
+    /// carry real coded data.
+    fn good_audio_packet_of(stream: &[u8]) -> Vec<u8> {
+        let mut rdr = PacketReader::new(Cursor::new(stream));
+        loop {
+            let p = match rdr.read_packet() {
+                Ok(Some(p)) => p,
+                _ => return Vec::new(),
+            };
+            if p.data.starts_with(b"OpusHead") || p.data.starts_with(b"OpusTags") {
+                continue;
+            }
+            return p.data.to_vec();
+        }
+    }
+
+    /// Cairn's own stored form of a short clip: the well-formed baseline.
+    fn cairn_opus(secs: f64) -> Vec<u8> {
+        convert(&sine_wav(48_000, 2, secs), &Options::default()).unwrap()
+    }
+
+    #[test]
+    fn opus_round_trip_preserves_duration() {
+        let opts = Options::default();
+        let first = cairn_opus(2.0);
+        let second = convert(&first, &opts).expect("re-submitting cairn's own output");
+        let one_frame = FRAME_SAMPLES_PER_CH as f64 / TARGET_RATE as f64;
+        let d1 = duration(&first).unwrap();
+        let d2 = duration(&second).unwrap();
+        assert!(
+            (d1 - d2).abs() <= one_frame + 1e-9,
+            "second generation changed the length: {d1} vs {d2}"
+        );
+        assert_eq!(&second[..4], b"OggS");
+        let m = probe(&second).unwrap();
+        assert_eq!((m.sample_rate, m.channels), (48_000, 2));
+    }
+
+    #[test]
+    fn opus_third_generation_still_converts() {
+        let opts = Options::default();
+        let g1 = cairn_opus(1.0);
+        let g2 = convert(&g1, &opts).unwrap();
+        let g3 = convert(&g2, &opts).unwrap();
+        let d1 = duration(&g1).unwrap();
+        let d3 = duration(&g3).unwrap();
+        let one_frame = FRAME_SAMPLES_PER_CH as f64 / TARGET_RATE as f64;
+        assert!(
+            (d1 - d3).abs() <= 2.0 * one_frame + 1e-9,
+            "third generation drifted: {d1} vs {d3}"
+        );
+    }
+
+    #[test]
+    fn mono_opus_round_trips_as_mono() {
+        let opts = Options::default();
+        let ogg = convert(&sine_wav(48_000, 1, 1.5), &opts).unwrap();
+        let again = convert(&ogg, &opts).unwrap();
+        assert_eq!(probe(&again).unwrap().channels, 1, "mono became stereo");
+        let one_frame = FRAME_SAMPLES_PER_CH as f64 / TARGET_RATE as f64;
+        assert!((duration(&ogg).unwrap() - duration(&again).unwrap()).abs() <= one_frame + 1e-9);
+    }
+
+    #[test]
+    fn resampled_source_still_round_trips_through_opus() {
+        let opts = Options::default();
+        let ogg = convert(&sine_wav(44_100, 2, 2.0), &opts).unwrap();
+        let again = convert(&ogg, &opts).unwrap();
+        let one_frame = FRAME_SAMPLES_PER_CH as f64 / TARGET_RATE as f64;
+        assert!((duration(&ogg).unwrap() - duration(&again).unwrap()).abs() <= one_frame + 1e-9);
+    }
+
+    #[test]
+    fn opus_convert_is_deterministic_and_drops_the_source_identity() {
+        let opts = Options::default();
+        // A stream carrying someone else's serial number and vendor string, muxed
+        // from real coded data taken out of cairn's own output.
+        let pkt = good_audio_packet_of(&cairn_opus(0.5));
+        let source = opus_stream(&opus_head(2, 0), &[(&pkt, 312 + 960)]);
+
+        let a = convert(&source, &opts).expect("foreign opus stream");
+        let b = convert(&source, &opts).unwrap();
+        assert_eq!(a, b, "double convert must be byte-identical");
+        assert!(
+            !a.windows(4).any(|w| w == SERIAL_A.to_le_bytes()),
+            "the source's serial number leaked into the output"
+        );
+        assert!(
+            !a.windows(b"someone-else".len())
+                .any(|w| w == b"someone-else"),
+            "the source's vendor string leaked into the output"
+        );
+    }
+
+    #[test]
+    fn malformed_opus_is_rejected_not_panic() {
+        let opts = Options::default();
+        let good = cairn_opus(1.0);
+        let pkt = good_audio_packet_of(&good);
+
+        // A flipped bit in the CRC field: `ogg` verifies every page, so the damage
+        // is caught before any decoder sees it.
+        let mut bad_crc = good.clone();
+        bad_crc[25] ^= 0x01;
+        assert_eq!(
+            convert(&bad_crc, &opts).unwrap_err().exit_code(),
+            4,
+            "broken page CRC accepted"
+        );
+
+        // Payload damage behind a correct checksum, so only the codec can notice:
+        // garbage where real code should be. This is the ropus panic check.
+        let junk = opus_stream(&opus_head(2, 0), &[(&[0xFFu8; 12][..], 312 + 960)]);
+        assert_eq!(
+            convert(&junk, &opts).unwrap_err().exit_code(),
+            4,
+            "garbage opus packet accepted"
+        );
+
+        // Truncated inside the last page: refused rather than served short.
+        let cut = good[..good.len() - 20].to_vec();
+        assert_eq!(
+            convert(&cut, &opts).unwrap_err().exit_code(),
+            4,
+            "truncated stream accepted"
+        );
+
+        // An empty audio packet, which asks the decoder to invent a frame.
+        let empty = opus_stream(&opus_head(2, 0), &[(&[], 312 + 960)]);
+        let e = convert(&empty, &opts).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
+        assert!(e.to_string().contains("empty"), "should name it: {e}");
+
+        // Channel mapping family 1 (surround): unsupported, not misread.
+        let fam1 = opus_stream(&opus_head(2, 1), &[(&pkt, 312 + 960)]);
+        let e = convert(&fam1, &opts).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
+        assert!(
+            e.to_string().contains("mono and stereo"),
+            "should name the supported geometries: {e}"
+        );
+
+        // A granule position that promises more than the packets hold.
+        let over = opus_stream(&opus_head(2, 0), &[(&pkt, 48_000)]);
+        let e = convert(&over, &opts).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
+        assert!(
+            e.to_string().contains("truncated"),
+            "should name truncation: {e}"
+        );
+
+        // No OpusHead at all.
+        let e = convert(&build_opus_tags("x"), &opts).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
+    }
+
+    #[test]
+    fn silent_opus_is_rejected() {
+        // Digital silence encoded straight into Ogg Opus: the stored file would
+        // carry nothing, whichever door it came in through.
+        let ogg = silent_opus_stream(1.0);
+        let e = convert(&ogg, &Options::default()).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
+        assert!(e.to_string().contains("silence"), "should name it: {e}");
+    }
+
+    /// Mux `secs` of digital silence as Ogg Opus with ropus and `ogg`, under a
+    /// serial and vendor string that are not cairn's.
+    fn silent_opus_stream(secs: f64) -> Vec<u8> {
+        let mut enc = Encoder::builder(TARGET_RATE, OpusChannels::Stereo, Application::Audio)
+            .bitrate(Bitrate::try_bits(DEFAULT_BITRATE_BPS).unwrap())
+            .complexity(COMPLEXITY)
+            .build()
+            .unwrap();
+        let pre_skip = enc.lookahead();
+        let mut w = PacketWriter::new(Cursor::new(Vec::new()));
+        w.write_packet(
+            build_opus_head(2, TARGET_RATE, pre_skip),
+            SERIAL_A,
+            PacketWriteEndInfo::EndPage,
+            0,
+        )
+        .unwrap();
+        w.write_packet(
+            build_opus_tags("someone-else"),
+            SERIAL_A,
+            PacketWriteEndInfo::EndPage,
+            0,
+        )
+        .unwrap();
+        let zeros = vec![0i16; FRAME_SAMPLES_PER_CH * 2];
+        let mut out = vec![0u8; MAX_PACKET_BYTES];
+        let frames = (secs * TARGET_RATE as f64) as usize / FRAME_SAMPLES_PER_CH;
+        let mut gp = 0u64;
+        for i in 0..frames {
+            let n = enc.encode(&zeros, &mut out).unwrap();
+            gp += FRAME_SAMPLES_PER_CH as u64;
+            let end = if i + 1 == frames {
+                PacketWriteEndInfo::EndStream
+            } else {
+                PacketWriteEndInfo::NormalPacket
+            };
+            w.write_packet(out[..n].to_vec(), SERIAL_A, end, pre_skip as u64 + gp)
+                .unwrap();
+        }
+        w.into_inner().into_inner()
+    }
+
+    /// Every audio packet of a cairn stream, in order.
+    fn audio_packets_of(stream: &[u8]) -> Vec<Vec<u8>> {
+        let mut rdr = PacketReader::new(Cursor::new(stream));
+        let mut out = Vec::new();
+        loop {
+            match rdr.read_packet() {
+                Ok(Some(p)) => {
+                    if !p.data.starts_with(b"OpusHead") && !p.data.starts_with(b"OpusTags") {
+                        out.push(p.data);
+                    }
+                }
+                _ => return out,
+            }
+        }
+    }
+
+    #[test]
+    fn under_declared_granule_trims_without_panicking() {
+        // A stream whose last granule position counts less audio than its packets
+        // hold: the gate trims the promise down to what it declares, and the
+        // result is a shorter clip rather than an error or a debug assert.
+        let pkts = audio_packets_of(&cairn_opus(1.0));
+        let owned: Vec<&[u8]> = pkts.iter().map(Vec::as_slice).collect();
+        let mut w = PacketWriter::new(Cursor::new(Vec::new()));
+        w.write_packet(opus_head(2, 0), SERIAL_A, PacketWriteEndInfo::EndPage, 0)
+            .unwrap();
+        w.write_packet(
+            build_opus_tags("someone-else"),
+            SERIAL_A,
+            PacketWriteEndInfo::EndPage,
+            0,
+        )
+        .unwrap();
+        for (i, p) in owned.iter().enumerate() {
+            let end = if i + 1 == owned.len() {
+                PacketWriteEndInfo::EndStream
+            } else {
+                PacketWriteEndInfo::EndPage
+            };
+            // One frame past the pre-skip, whatever the packet really holds.
+            w.write_packet(p.to_vec(), SERIAL_A, end, 312 + 960)
+                .unwrap();
+        }
+        let short = w.into_inner().into_inner();
+        let out = convert(&short, &Options::default()).expect("under-declared stream");
+        let d = duration(&out).unwrap();
+        assert!(
+            (d - 0.02).abs() < 0.021,
+            "expected the declared one-frame length, got {d}"
+        );
+    }
+
+    #[test]
+    fn interleaved_second_bitstream_is_rejected() {
+        // A second logical bitstream must not be mixed into one decoder.
+        let pkt = good_audio_packet_of(&cairn_opus(0.2));
+        let mut v = opus_stream(&opus_head(2, 0), &[(&pkt, 312 + 960)]);
+        v.extend_from_slice(&opus_stream_serial(
+            &opus_head(2, 0),
+            &[(&pkt, 312 + 960)],
+            SERIAL_A + 1,
+        ));
+        let e = convert(&v, &Options::default()).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
     }
 
     #[test]

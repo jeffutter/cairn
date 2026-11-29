@@ -118,10 +118,11 @@ pub fn infer(path: &str, explicit: Option<Kind>) -> Result<Kind, Error> {
         Some("html") => Ok(Kind::Html),
         Some("png" | "jpg" | "jpeg" | "gif" | "webp") => Ok(Kind::Image),
         Some("mmd") => Ok(Kind::Diagram),
-        // Inputs cairn can decode (CAI-4#1). `.opus`, `.m4a` and `.aac` are not
-        // here on purpose: symphonia has no Opus decoder and the ISO-BMFF/AAC
-        // demuxer is off in Cargo, so they keep failing inference.
-        Some("wav" | "mp3" | "flac" | "ogg" | "oga") => Ok(Kind::Audio),
+        // Inputs cairn can decode (CAI-4#1, CAI-14). `.m4a` and `.aac` are not
+        // here on purpose: the ISO-BMFF/AAC demuxer is off in Cargo, so they keep
+        // failing inference. An `.opus` file is stored as `.ogg`, never under its
+        // own name, so `Kind::Audio::media_type` does not accept `opus`.
+        Some("wav" | "mp3" | "flac" | "ogg" | "oga" | "opus") => Ok(Kind::Audio),
         Some("svg") => Err(Error::Rejected(
             "`.svg` is ambiguous: pass --kind diagram --format svg".into(),
         )),
@@ -141,13 +142,15 @@ mod tests {
         assert_eq!(infer("x.PNG", None).unwrap(), Kind::Image);
         assert_eq!(infer("x.mmd", None).unwrap(), Kind::Diagram);
         assert_eq!(infer("x.html", None).unwrap(), Kind::Html);
-        for name in ["x.wav", "x.mp3", "x.flac", "x.ogg", "x.oga", "X.WAV"] {
+        for name in [
+            "x.wav", "x.mp3", "x.flac", "x.ogg", "x.oga", "x.opus", "X.WAV",
+        ] {
             assert_eq!(infer(name, None).unwrap(), Kind::Audio, "{name}");
         }
         assert_eq!(infer("x.svg", None).unwrap_err().exit_code(), 4);
         assert_eq!(infer("x.txt", None).unwrap_err().exit_code(), 4);
         // Refused inputs stay refused (CAI-4 scope call).
-        for name in ["x.m4a", "x.aac", "x.opus"] {
+        for name in ["x.m4a", "x.aac"] {
             let e = infer(name, None).unwrap_err();
             assert_eq!(e.exit_code(), 4, "{name}");
             assert!(e.to_string().contains("cannot infer"), "{name}: {e}");
@@ -180,7 +183,9 @@ mod tests {
             (Kind::Image, "a.html"),
             (Kind::Html, "x.exe"),
             (Kind::Html, "noext"),
-            // A stored audio file is always Ogg; a decoded input never is.
+            // A stored audio file is always Ogg; a decoded input never is. An
+            // `.opus` submit is renamed to `.ogg` by `bundle::ogg_path` before
+            // the media type is computed, so `opus` stays out of the allowlist.
             (Kind::Audio, "a.wav"),
             (Kind::Audio, "a.mp3"),
             (Kind::Audio, "a.opus"),

@@ -328,22 +328,20 @@ mod tests {
     }
 
     #[test]
-    fn opus_input_surfaces_converts_rejection() {
-        // cairn's own output cannot be re-encoded (no Opus decoder): the error
-        // must reach the caller rather than panic or store garbage.
+    fn opus_input_is_converted_like_other_inputs() {
+        // cairn's own output can be fed back in (CAI-14): the stored file is one
+        // Ogg Opus clip under the same name, with cairn's tags rather than the
+        // round-tripped stream's.
         let opus = crate::audio::convert(
             &crate::audio::sine_wav(48_000, 2, 0.5),
             &crate::audio::Options::default(),
         )
         .unwrap();
-        let e = prepare(Kind::Audio, None, one("again.ogg", opus), "again.ogg")
-            .err()
-            .unwrap();
-        assert_eq!(e.exit_code(), 4);
-        assert!(
-            e.to_string().contains("Ogg Opus input is not supported"),
-            "{e}"
-        );
+        let files = prepare(Kind::Audio, None, one("again.ogg", opus), "again.ogg").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "again.ogg");
+        assert_eq!(files[0].media_type, "audio/ogg; codecs=opus");
+        assert!(files[0].bytes.starts_with(b"OggS"), "not an Ogg stream");
     }
 
     #[test]

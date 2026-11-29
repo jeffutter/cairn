@@ -3492,16 +3492,31 @@ mod audio {
         (kind, files)
     }
 
-    /// CAI-4#1: each accepted extension infers Kind audio with no `--kind`.
+    /// CAI-4#1 and CAI-14: each accepted extension infers Kind audio with no
+    /// `--kind`. The four non-wav fixtures were encoded by foreign tools from one
+    /// 2 s 48 kHz stereo sine (`tone48.wav`, see
+    /// `.wayfinder/assets/audio-spike/fixtures.sh`), so the decoders are exercised
+    /// on something other than cairn's own output:
+    ///
+    /// ```text
+    /// ffmpeg -i tone48.wav -c:a libmp3lame -q:a 2 tone.mp3
+    /// ffmpeg -i tone48.wav -c:a flac             tone.flac
+    /// ffmpeg -i tone48.wav -c:a libvorbis -q:a 5 tone.ogg
+    /// ffmpeg -i tone48.wav -c:a libopus -b:a 64k tone.opus
+    /// ```
+    ///
+    /// ffmpeg is a dev-only tool and is not in cairn's nix build inputs, so its
+    /// output is committed as a fixture: no test may shell out to it.
     #[test]
     fn submit_infers_audio_from_each_extension() {
         let d = tempfile::tempdir().unwrap();
         let db = d.path().join("c.db");
-        let cases: [(&str, &[u8]); 4] = [
+        let cases: [(&str, &[u8]); 5] = [
             ("tone.wav", &wav(1.0, 48_000)),
             ("tone.mp3", include_bytes!("fixtures/tone.mp3")),
             ("tone.flac", include_bytes!("fixtures/tone.flac")),
             ("tone.ogg", include_bytes!("fixtures/tone.ogg")),
+            ("tone.opus", include_bytes!("fixtures/tone.opus")),
         ];
         for (name, bytes) in cases {
             let p = d.path().join(name);
@@ -3604,10 +3619,11 @@ mod audio {
         );
     }
 
-    /// Round trip is known-broken for v1: the file `get` writes is Ogg Opus,
-    /// which `convert` refuses to re-encode. Pinned as an error, not a panic.
+    /// CAI-14#1: the file `get --out` writes can be fed straight back in. Each
+    /// round trip costs one generation of lossy coding, but the stored Artifact is
+    /// still one Ogg Opus file of the same length.
     #[test]
-    fn resubmitting_a_retrieved_clip_is_refused() {
+    fn resubmitting_a_retrieved_clip_round_trips() {
         let d = tempfile::tempdir().unwrap();
         let db = d.path().join("c.db");
         let p = d.path().join("tone.wav");
@@ -3616,16 +3632,70 @@ mod audio {
             .as_str()
             .unwrap()
             .to_string();
+        let (_, first) = stored(&db, &id);
+        assert_eq!(first[0].1, "audio/ogg; codecs=opus");
+
         let out = d.path().join("out");
         ok(&db, &["get", &id, "--out", s(&out)]);
         let back = out.join("tone.ogg");
-        let e = run(&db, &["submit", s(&back)]);
-        assert_eq!(e.status.code(), Some(4));
-        assert!(
-            String::from_utf8_lossy(&e.stderr).contains("Ogg Opus input is not supported"),
-            "{}",
-            String::from_utf8_lossy(&e.stderr)
+        let id2 = ok(&db, &["submit", s(&back)])["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (kind, files) = stored(&db, &id2);
+        assert_eq!(kind, "audio");
+        assert_eq!(files.len(), 1, "re-submit stored {} files", files.len());
+        assert_eq!(files[0].0, "tone.ogg");
+        assert_eq!(files[0].1, "audio/ogg; codecs=opus");
+
+        let first_blob = stored_bytes(&db, &id);
+        let second_blob = stored_bytes(&db, &id2);
+        assert!(second_blob.starts_with(b"OggS"), "stored file is not Ogg");
+        assert_ne!(
+            second_blob, first_blob,
+            "the retrieved file was stored without re-encoding"
         );
+        // The last page's granule position is the sample count the stream
+        // declares, so equal positions mean the round trip kept the length
+        // exactly (CAI-14#2).
+        assert_eq!(
+            last_page_granule(&first_blob),
+            last_page_granule(&second_blob),
+            "a round trip changed the clip's declared length"
+        );
+    }
+
+    /// The bytes of an Artifact's first revision's only file, from the store.
+    fn stored_bytes(db: &Path, id: &str) -> Vec<u8> {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.query_row(
+            "SELECT b.bytes FROM revision_files f
+             JOIN blobs b ON b.sha256 = f.sha256
+             WHERE f.artifact_id = ?1 AND f.revision = 1 ORDER BY f.path LIMIT 1",
+            [id],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .unwrap()
+    }
+
+    /// The absolute granule position of the last Ogg page, found by walking the
+    /// pages rather than searching for the capture pattern inside payloads.
+    fn last_page_granule(bytes: &[u8]) -> i64 {
+        let mut pos = 0usize;
+        let mut gp = -1i64;
+        while pos + 27 <= bytes.len() && &bytes[pos..pos + 4] == b"OggS" {
+            gp = i64::from_le_bytes(bytes[pos + 6..pos + 14].try_into().unwrap());
+            let segs = bytes[pos + 26] as usize;
+            if pos + 27 + segs > bytes.len() {
+                break;
+            }
+            let body: usize = bytes[pos + 27..pos + 27 + segs]
+                .iter()
+                .map(|&s| s as usize)
+                .sum();
+            pos += 27 + segs + body;
+        }
+        gp
     }
 
     /// A non-audio Kind still cannot cross the per-file limit, and now says so
