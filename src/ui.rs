@@ -52,13 +52,13 @@ static CSS_HASH: LazyLock<String> = LazyLock::new(|| short_hash(APP_CSS));
 static JS_HASH: LazyLock<String> = LazyLock::new(|| short_hash(APP_JS));
 
 /// The UI's own CSP. Script and style only from this origin (no inline), no
-/// framing except by itself, Artifact images and frames only from the content
-/// origin.
+/// framing except by itself, Artifact images, media and frames only from the
+/// content origin.
 pub(crate) fn csp(content: &str) -> HeaderValue {
     HeaderValue::from_str(&format!(
         "default-src 'none'; script-src 'self'; style-src 'self'; img-src {content}; \
-         connect-src 'self'; frame-src {content}; form-action 'self'; base-uri 'none'; \
-         frame-ancestors 'self'"
+         media-src {content}; connect-src 'self'; frame-src {content}; form-action 'self'; \
+         base-uri 'none'; frame-ancestors 'self'"
     ))
     .expect("CSP is ASCII")
 }
@@ -234,6 +234,12 @@ fn content_path(conn: &Connection, id: &str, rev: i64) -> Result<Option<(Kind, S
     Ok(path.map(|p| (kind, p)))
 }
 
+/// Duration in seconds of the stored Ogg blob at `path`, or None on any error.
+fn clip_seconds(conn: &Connection, id: &str, rev: i64, path: &str) -> Option<f64> {
+    let file = artifact::get_file(conn, id, rev, path).ok()??;
+    crate::audio::duration(&file.bytes)
+}
+
 /// Resolve each `cairn:` image of `text`: `id@n` to that Revision, `id` to the
 /// target's current latest. The target must exist and be an image or diagram.
 fn resolve_embeds(conn: &Connection, origin: &str, text: &str) -> Result<Embeds, Error> {
@@ -323,6 +329,23 @@ fn human_bytes(n: i64) -> String {
         n if n < 1024 => format!("{n} B"),
         n if n < 1024 * 1024 => format!("{:.1} KiB", n as f64 / 1024.0),
         n => format!("{:.1} MiB", n as f64 / (1024.0 * 1024.0)),
+    }
+}
+
+/// Clip duration in seconds as `m:ss` or `h:mm:ss`, rounded to whole seconds.
+/// Returns `None` for NaN, infinite, or negative input.
+fn clip_time(secs: f64) -> Option<String> {
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    let total = secs.round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        Some(format!("{h}:{m:02}:{s:02}"))
+    } else {
+        Some(format!("{m}:{s:02}"))
     }
 }
 
@@ -667,8 +690,10 @@ fn load_page(
             outline,
         }
     } else {
-        let src = content_path(conn, id, viewing)?
-            .map(|(_, path)| content_url(origin, id, viewing, &path));
+        let file_path = content_path(conn, id, viewing)?.map(|(_, p)| p);
+        let src = file_path
+            .as_ref()
+            .map(|p| content_url(origin, id, viewing, p));
         let frame = match (kind, src) {
             (Kind::Html, Some(src)) => html! {
                 // Script only: never allow-same-origin, so the Bundle cannot
@@ -677,6 +702,25 @@ fn load_page(
                 iframe.frame src=(src) sandbox="allow-scripts" title=(name)
                     referrerpolicy="no-referrer" {}
             },
+            (Kind::Audio, Some(src)) => {
+                // Outside #live (see page_markup): the 2 s poll replaces
+                // #live, so an <audio> here survives without restarting.
+                let secs = file_path
+                    .as_ref()
+                    .and_then(|p| clip_seconds(conn, id, viewing, p));
+                let dur = clip_time(secs.unwrap_or(f64::NAN)).unwrap_or_else(|| "-".into());
+                let link = src.clone();
+                html! {
+                    div.audioframe {
+                        span.pill { (dur) }
+                        audio controls preload="metadata" src=(src) aria-label=(name) {}
+                    }
+                    p.mut.audio-nosupport {
+                        "Your browser cannot play Ogg Opus. "
+                        a href=(link) { "Download the clip" } "."
+                    }
+                }
+            }
             (_, Some(src)) => html! {
                 div.imgframe { img src=(src) alt=(name); }
             },
@@ -1581,10 +1625,31 @@ mod tests {
     }
 
     #[test]
+    fn app_js_probes_canplay_type_for_opus() {
+        assert!(APP_JS.contains("canPlayType"), "missing canPlayType");
+        assert!(
+            APP_JS.contains(r#"codecs="opus""#)
+                || APP_JS.contains(r#"codecs='opus'"#)
+                || APP_JS.contains(r#"codecs=\"opus\""#),
+            "missing codecs=opus probe"
+        );
+    }
+
+    #[test]
     fn short_times_and_sizes() {
         assert_eq!(short_time("2026-11-10T01:42:00.123Z"), "2026-11-10 01:42");
         assert_eq!(human_bytes(10), "10 B");
         assert_eq!(human_bytes(2048), "2.0 KiB");
+    }
+
+    #[test]
+    fn clip_time_formats() {
+        assert_eq!(clip_time(0.0).as_deref(), Some("0:00"));
+        assert_eq!(clip_time(67.4).as_deref(), Some("1:07"));
+        assert_eq!(clip_time(3661.0).as_deref(), Some("1:01:01"));
+        assert_eq!(clip_time(f64::NAN), None);
+        assert_eq!(clip_time(f64::INFINITY), None);
+        assert_eq!(clip_time(-1.0), None);
     }
 
     #[test]

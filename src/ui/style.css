@@ -67,6 +67,9 @@ textarea{display:block;color:var(--fg);background:var(--card);width:100%;font:in
 .frame{display:block;width:100%;flex:1;min-height:60vh;border:0;border-radius:0;margin:0;background:var(--card);color-scheme:light dark}
 .imgframe{flex:1;min-height:60vh;background:var(--media);overflow:auto;text-align:center}
 .imgframe img{max-width:100%;height:auto}
+.audioframe{flex:1;min-height:60vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:20px}
+.audioframe audio{width:min(640px,100%)}
+.audio-nosupport{text-align:center;padding:0 20px}
 .hdract{margin-left:auto;display:flex;gap:12px;align-items:center}
 dialog{width:min(560px,92vw);color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:8px}
 dialog::backdrop{background:rgba(0,0,0,.5)}

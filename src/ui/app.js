@@ -66,4 +66,14 @@
     if (isPoll(e)) return;
     window.alert(e.detail.xhr.responseText || "request failed");
   });
+
+  // Hide the fallback sentence when the browser can play Ogg Opus.
+  var audios = document.querySelectorAll("audio");
+  for (var i = 0; i < audios.length; i++) {
+    if (audios[i].canPlayType('audio/ogg; codecs="opus"')) {
+      var sib = audios[i].closest(".audioframe");
+      sib = sib && sib.nextElementSibling;
+      if (sib && sib.classList.contains("audio-nosupport")) sib.hidden = true;
+    }
+  }
 })();

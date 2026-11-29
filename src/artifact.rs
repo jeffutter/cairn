@@ -626,7 +626,9 @@ pub fn read_blob_slice(
     len: usize,
 ) -> Result<Vec<u8>, Error> {
     let rowid: i64 = conn
-        .query_row("SELECT rowid FROM blobs WHERE sha256 = ?1", [sha256], |r| r.get(0))
+        .query_row("SELECT rowid FROM blobs WHERE sha256 = ?1", [sha256], |r| {
+            r.get(0)
+        })
         .optional()
         .map_err(db_err)?
         .ok_or_else(|| Error::NotFound(format!("no blob {sha256}")))?;

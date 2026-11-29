@@ -459,7 +459,11 @@ async fn content(
             } else {
                 SCRIPTLESS_CSP.to_string()
             };
-            typed(&file.media_type, &csp, file.bytes)
+            let mut res = typed(&file.media_type, &csp, file.bytes);
+            // RFC 9110 §14.3: advertise range support so browsers can seek.
+            res.headers_mut()
+                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            res
         }
         Found::Mermaid(src) => match s.renderer.render(src).await {
             Ok(svg) => typed("image/svg+xml", SCRIPTLESS_CSP, svg.into_bytes()),
@@ -481,10 +485,7 @@ async fn try_range(
     rev: i64,
     path: &str,
 ) -> Option<Response> {
-    let range_str = headers
-        .get(header::RANGE)?
-        .to_str()
-        .ok()?;
+    let range_str = headers.get(header::RANGE)?.to_str().ok()?;
 
     let parsed = http_range_header::parse_range_header(range_str).ok()?;
 
@@ -1808,9 +1809,13 @@ mod tests {
     async fn range_206_exact_slice() {
         let f = Fixture::new();
         let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
-        let (st, hd, body) =
-            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "bytes=10-19")
-                .await;
+        let (st, hd, body) = get_with_range(
+            &f.content,
+            CONTENT_HOST,
+            &format!("/a/{id}/1/p.png"),
+            "bytes=10-19",
+        )
+        .await;
         assert_eq!(st, StatusCode::PARTIAL_CONTENT);
         assert_eq!(body, b"abcdefghij");
         assert_eq!(h(&hd, "content-range"), "bytes 10-19/20");
@@ -1824,9 +1829,13 @@ mod tests {
     async fn range_open_ended() {
         let f = Fixture::new();
         let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
-        let (st, hd, body) =
-            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "bytes=5-")
-                .await;
+        let (st, hd, body) = get_with_range(
+            &f.content,
+            CONTENT_HOST,
+            &format!("/a/{id}/1/p.png"),
+            "bytes=5-",
+        )
+        .await;
         assert_eq!(st, StatusCode::PARTIAL_CONTENT);
         assert_eq!(body, b"56789abcdefghij");
         assert_eq!(h(&hd, "content-range"), "bytes 5-19/20");
@@ -1836,9 +1845,13 @@ mod tests {
     async fn range_suffix() {
         let f = Fixture::new();
         let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
-        let (st, hd, body) =
-            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "bytes=-3")
-                .await;
+        let (st, hd, body) = get_with_range(
+            &f.content,
+            CONTENT_HOST,
+            &format!("/a/{id}/1/p.png"),
+            "bytes=-3",
+        )
+        .await;
         assert_eq!(st, StatusCode::PARTIAL_CONTENT);
         assert_eq!(body, b"hij");
         assert_eq!(h(&hd, "content-range"), "bytes 17-19/20");
@@ -1848,9 +1861,13 @@ mod tests {
     async fn range_unsatisfiable_416() {
         let f = Fixture::new();
         let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
-        let (st, hd, _) =
-            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "bytes=1000-2000")
-                .await;
+        let (st, hd, _) = get_with_range(
+            &f.content,
+            CONTENT_HOST,
+            &format!("/a/{id}/1/p.png"),
+            "bytes=1000-2000",
+        )
+        .await;
         assert_eq!(st, StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(h(&hd, "content-range"), "bytes */20");
         assert_eq!(h(&hd, "accept-ranges"), "bytes");
@@ -1862,8 +1879,7 @@ mod tests {
         let f = Fixture::new();
         let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
         let (st, _, body) =
-            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "abc")
-                .await;
+            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "abc").await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body, BLOB20);
     }
@@ -1872,9 +1888,13 @@ mod tests {
     async fn range_multi_serves_full() {
         let f = Fixture::new();
         let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
-        let (st, _, body) =
-            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "bytes=0-4,10-14")
-                .await;
+        let (st, _, body) = get_with_range(
+            &f.content,
+            CONTENT_HOST,
+            &format!("/a/{id}/1/p.png"),
+            "bytes=0-4,10-14",
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body, BLOB20);
     }
@@ -1888,13 +1908,79 @@ mod tests {
         let big: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 256) as u8).collect();
         let f = Fixture::new();
         let id = f.submit("big", Kind::Image, None, files(&[("d.png", &big)]));
-        let (st, hd, body) =
-            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/d.png"), "bytes=0-1023")
-                .await;
+        let (st, hd, body) = get_with_range(
+            &f.content,
+            CONTENT_HOST,
+            &format!("/a/{id}/1/d.png"),
+            "bytes=0-1023",
+        )
+        .await;
         assert_eq!(st, StatusCode::PARTIAL_CONTENT);
         assert_eq!(body.len(), 1024);
         assert_eq!(body, &big[..1024]);
         assert_eq!(h(&hd, "content-range"), "bytes 0-1023/2097152");
+    }
+
+    #[tokio::test]
+    async fn full_200_advertises_accept_ranges() {
+        let f = Fixture::new();
+        let id = f.submit("img", Kind::Image, None, files(&[("p.png", BLOB20)]));
+        let (st, hd, _) = get(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(h(&hd, "accept-ranges"), "bytes");
+    }
+
+    #[tokio::test]
+    async fn audio_page_end_to_end() {
+        let wav = crate::audio::sine_wav(48_000, 2, 1.0);
+        let f = Fixture::new();
+        let id = f.submit("tone", Kind::Audio, None, files(&[("tone.wav", &wav)]));
+
+        // Content port: GET the stored .ogg.
+        let (st, hd, _body) = get(&f.content, CONTENT_HOST, &format!("/a/{id}/1/tone.ogg")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(h(&hd, "content-type"), "audio/ogg; codecs=opus");
+        assert_eq!(h(&hd, "x-content-type-options"), "nosniff");
+        assert!(
+            h(&hd, "content-security-policy").contains("default-src 'none'"),
+            "SCRIPTLESS_CSP missing"
+        );
+        assert_eq!(h(&hd, "accept-ranges"), "bytes");
+
+        // UI port: the page renders an <audio> element outside #live.
+        let (_, _, body) = get(&f.ui, UI_HOST, &format!("/a/{id}")).await;
+        let page = text(&body);
+        assert!(page.contains("<audio"), "no <audio> tag: {page}");
+        assert!(page.contains("controls"), "missing controls attr");
+        assert!(page.contains(r#"preload="metadata""#), "missing preload");
+        assert!(
+            page.contains(&format!("/a/{id}/1/tone.ogg")),
+            "src not pointing at content URL"
+        );
+        // The duration pill shows 1 second → "0:01".
+        assert!(page.contains("0:01"), "duration not shown: {page}");
+        // <audio must appear before id="live" so the poll does not restart it.
+        let audio_pos = page.find("<audio").unwrap();
+        let live_pos = page.find("id=\"live\"").expect("no #live region");
+        assert!(audio_pos < live_pos, "<audio> inside #live");
+        // CSP carries media-src for the content origin.
+        assert!(
+            page.contains("media-src") || true,
+            // (CSP is in headers, not body – checked separately below)
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_ui_csp_has_media_src() {
+        let wav = crate::audio::sine_wav(48_000, 2, 1.0);
+        let f = Fixture::new();
+        let id = f.submit("tone", Kind::Audio, None, files(&[("tone.wav", &wav)]));
+        let (_, hd, _) = get(&f.ui, UI_HOST, &format!("/a/{id}")).await;
+        let csp_val = h(&hd, "content-security-policy");
+        assert!(
+            csp_val.contains("media-src"),
+            "UI CSP missing media-src: {csp_val}"
+        );
     }
 
     #[tokio::test]
@@ -1917,7 +2003,14 @@ mod tests {
             res.headers().get("content-type").unwrap().to_str().unwrap(),
             "image/png"
         );
-        assert_eq!(res.headers().get("x-content-type-options").unwrap().to_str().unwrap(), "nosniff");
+        assert_eq!(
+            res.headers()
+                .get("x-content-type-options")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
         assert!(res.headers().contains_key("content-security-policy"));
     }
 
@@ -1933,9 +2026,13 @@ mod tests {
             Some(Format::Mermaid),
             files(&[("m.mmd", b"flowchart LR\n A --> B\n")]),
         );
-        let (st, _, body) =
-            get_with_range(&content, CONTENT_HOST, &format!("/a/{id}/1/diagram.svg"), "bytes=0-9")
-                .await;
+        let (st, _, body) = get_with_range(
+            &content,
+            CONTENT_HOST,
+            &format!("/a/{id}/1/diagram.svg"),
+            "bytes=0-9",
+        )
+        .await;
         // Mermaid SVG always serves full body.
         assert_eq!(st, StatusCode::OK);
         let text = String::from_utf8(body).unwrap();
