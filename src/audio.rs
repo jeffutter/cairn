@@ -551,61 +551,16 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     let mut rdr = PacketReader::new(Cursor::new(input));
     let mut walk = OggWalk::default();
 
-    // --- OpusHead: the only place the stream's geometry is declared ---
-    let head = next_packet(&mut rdr, &mut walk)?
-        .ok_or_else(|| Error::Rejected("ogg stream carries no packets".into()))?;
-    if head.data.len() < 19 || !head.data.starts_with(b"OpusHead") {
-        return Err(Error::Rejected(
-            "not an Ogg Opus stream: missing OpusHead".into(),
-        ));
-    }
-    let h = &head.data;
-    if h[8] != 1 {
-        return Err(Error::Rejected(format!(
-            "unsupported Ogg Opus version {}",
-            h[8]
-        )));
-    }
-    let channels = h[9] as usize;
-    // Byte 18 is the channel mapping family. Families 1 and 2 describe surround
-    // with a channel matrix spread over several logical bitstreams, which
-    // `ropus::Decoder` takes neither of.
-    if !matches!(channels, 1 | 2) || h[18] != 0 {
-        return Err(Error::Rejected(
-            "only mono and stereo Ogg Opus inputs are supported".into(),
-        ));
-    }
-    let in_pre_skip = u16::from_le_bytes([h[10], h[11]]) as usize;
-    let output_gain = i16::from_le_bytes([h[16], h[17]]);
-    let serial = head.stream_serial();
-
-    // --- OpusTags: read and dropped. Its comments belong to whoever encoded the
-    // clip; the stored file carries cairn's own. ---
-    let tags = next_packet(&mut rdr, &mut walk)?
-        .ok_or_else(|| Error::Rejected("ogg stream is missing its OpusTags".into()))?;
-    if !tags.data.starts_with(b"OpusTags") {
-        return Err(Error::Rejected("ogg stream is missing its OpusTags".into()));
-    }
-    if tags.stream_serial() != serial {
-        return Err(Error::Rejected(
-            "ogg stream interleaves more than one logical bitstream".into(),
-        ));
-    }
-
+    let first = open_ogg_opus_segment(&mut rdr, &mut walk)?;
+    let channels = first.channels;
+    let mut serial = first.serial;
+    let mut in_pre_skip = first.pre_skip;
     let ch_param = match channels {
         1 => OpusChannels::Mono,
         2 => OpusChannels::Stereo,
-        _ => unreachable!("checked above"),
+        _ => unreachable!("checked by parse_opus_head"),
     };
-    let mut decoder = ropus::Decoder::new(TARGET_RATE, ch_param)
-        .map_err(|_| Error::Unexpected("failed to build opus decoder".into()))?;
-    // `OpusHead`'s output gain and `OPUS_SET_GAIN` are both Q8 dB, so the value
-    // passes straight through (RFC 7845 section 5.1).
-    if output_gain != 0 {
-        decoder
-            .set_gain(output_gain as i32)
-            .map_err(|e| Error::Unexpected(format!("opus gain ctl failed: {e}")))?;
-    }
+    let mut decoder = new_segment_decoder(ch_param, first.gain)?;
 
     let mut encoder = Encoder::builder(TARGET_RATE, ch_param, Application::Audio)
         .bitrate(
@@ -641,17 +596,59 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
 
     let mut decoded_total: usize = 0;
     let mut dropped: usize = 0;
+    // `appended` counts every sample appended to the encoder since the start of
+    // the file; `segment_appended` and `segment_granule` are the same thing for
+    // the current sequential segment only (RFC 7845 section 9), whose own
+    // granule positions restart with its first page.
     let mut appended: usize = 0;
+    let mut segment_appended: usize = 0;
+    let mut segment_granule: u64 = 0;
     let mut fed_samples: usize = 0;
-    let mut last_granule: u64 = 0;
     let mut has_nonzero = false;
     let mut audio_packets = 0usize;
 
     while let Some(p) = next_packet(&mut rdr, &mut walk)? {
         if p.stream_serial() != serial {
-            return Err(Error::Rejected(
-                "ogg stream interleaves more than one logical bitstream".into(),
-            ));
+            // A foreign serial is one of two things: the start of the next
+            // sequential segment, which RFC 7845 section 9 defines as legal and
+            // which opens with a fresh BOS page carrying an `OpusHead`; or a
+            // second bitstream sharing the pages, which is out of scope per
+            // ADR 0010. Only the first is accepted here.
+            let starts_segment = p.first_in_stream() && p.data.starts_with(b"OpusHead");
+            if !starts_segment {
+                return Err(Error::Rejected(
+                    "ogg stream interleaves more than one logical bitstream".into(),
+                ));
+            }
+            close_opus_segment(segment_appended, segment_granule, in_pre_skip)?;
+            let head = parse_opus_head(&p)?;
+            if head.channels != channels {
+                return Err(Error::Rejected(
+                    "chained ogg opus segments change the channel count".into(),
+                ));
+            }
+            let tags = next_packet(&mut rdr, &mut walk)?.ok_or_else(|| {
+                Error::Rejected("chained ogg opus segment is missing its OpusTags".into())
+            })?;
+            if tags.stream_serial() != p.stream_serial() {
+                // The page behind the new head belongs to the old stream: the
+                // two share pages, so this is interleaving, not chaining.
+                return Err(Error::Rejected(
+                    "ogg stream interleaves more than one logical bitstream".into(),
+                ));
+            }
+            if !tags.data.starts_with(b"OpusTags") {
+                return Err(Error::Rejected(
+                    "chained ogg opus segment is missing its OpusTags".into(),
+                ));
+            }
+            decoder = new_segment_decoder(ch_param, head.gain)?;
+            serial = p.stream_serial();
+            in_pre_skip = head.pre_skip;
+            dropped = 0;
+            segment_appended = 0;
+            segment_granule = 0;
+            continue;
         }
         if p.data.is_empty() {
             // An empty packet asks the decoder to conceal a lost frame, which
@@ -669,16 +666,18 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         audio_packets += 1;
         decoded_total += n;
         check_decode_bound(decoded_total)?;
-        last_granule = p.absgp_page();
+        segment_granule = p.absgp_page();
 
-        // Discard the pre-skip once, from the front of the decoded stream, as
-        // every reader is required to do.
+        // Discard the pre-skip once, from the front of each segment's decoded
+        // stream, as every reader is required to do.
         let skip = (in_pre_skip - dropped).min(n);
         dropped += skip;
-        // The page's granule position counts how much real audio the stream
-        // declares up to and including this packet. Anything the decoder gives
-        // back past that is trailing padding rather than content.
-        let allowed = last_granule.saturating_sub(in_pre_skip as u64) as usize;
+        // The page's granule position counts how much real audio the segment
+        // declares up to and including this packet, from its own zero; earlier
+        // segments' samples ride along as the base. Anything the decoder gives
+        // back past the declaration is trailing padding rather than content.
+        let allowed = appended.saturating_sub(segment_appended)
+            + segment_granule.saturating_sub(in_pre_skip as u64) as usize;
         let want = allowed.saturating_sub(appended).min(n - skip);
         let from = skip * channels;
         let to = (skip + want) * channels;
@@ -687,6 +686,7 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         }
         encode_accum.extend_from_slice(&dec_buf[from..to]);
         appended += want;
+        segment_appended += want;
 
         while encode_accum.len() >= frame_len {
             pcm_frame.copy_from_slice(&encode_accum[..frame_len]);
@@ -708,12 +708,7 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         return Err(Error::Rejected("no audio samples decoded".into()));
     }
 
-    let declared_frames = last_granule.saturating_sub(in_pre_skip as u64) as usize;
-    if appended.saturating_add(FRAME_SAMPLES_PER_CH) < declared_frames {
-        return Err(Error::Rejected(
-            "input is truncated: fewer samples than declared".into(),
-        ));
-    }
+    close_opus_segment(segment_appended, segment_granule, in_pre_skip)?;
     if !has_nonzero {
         return Err(Error::Rejected("input contains only silence".into()));
     }
@@ -749,6 +744,109 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     write_final_packet(&mut writer, &mut last_packet, out_pre_skip, real_frames)?;
 
     Ok(writer.into_inner().into_inner())
+}
+
+/// The geometry one `OpusHead` declares, plus the serial it arrived on.
+struct OpusSegmentHead {
+    serial: u32,
+    channels: usize,
+    pre_skip: usize,
+    gain: i16,
+}
+
+/// Validate an `OpusHead` payload and take its serial from the packet that
+/// carried it: version 1, mono or stereo with channel mapping family 0, exactly
+/// as RFC 7845 section 3 requires of a stream this reader can play. Byte 18 is
+/// the mapping family; families 1 and 2 describe surround with a channel matrix
+/// spread over several logical bitstreams, which `ropus::Decoder` takes neither
+/// of.
+fn parse_opus_head(p: &Packet) -> Result<OpusSegmentHead, Error> {
+    let h = &p.data;
+    if h.len() < 19 || !h.starts_with(b"OpusHead") {
+        return Err(Error::Rejected(
+            "not an Ogg Opus stream: missing OpusHead".into(),
+        ));
+    }
+    if h[8] != 1 {
+        return Err(Error::Rejected(format!(
+            "unsupported Ogg Opus version {}",
+            h[8]
+        )));
+    }
+    let channels = h[9] as usize;
+    if !matches!(channels, 1 | 2) || h[18] != 0 {
+        return Err(Error::Rejected(
+            "only mono and stereo Ogg Opus inputs are supported".into(),
+        ));
+    }
+    Ok(OpusSegmentHead {
+        serial: p.stream_serial(),
+        channels,
+        pre_skip: u16::from_le_bytes([h[10], h[11]]) as usize,
+        gain: i16::from_le_bytes([h[16], h[17]]),
+    })
+}
+
+/// Read one segment's `OpusHead` and `OpusTags` from the front of the packet
+/// walk, leaving the reader at that segment's first audio packet. Used for the
+/// file's opening segment; later segments carry their head into the audio loop
+/// as a BOS packet, where the same parser validates them.
+fn open_ogg_opus_segment(
+    rdr: &mut PacketReader<Cursor<&[u8]>>,
+    walk: &mut OggWalk,
+) -> Result<OpusSegmentHead, Error> {
+    let head = next_packet(rdr, walk)?
+        .ok_or_else(|| Error::Rejected("ogg stream carries no packets".into()))?;
+    let parsed = parse_opus_head(&head)?;
+    let serial = parsed.serial;
+
+    // --- OpusTags: read and dropped. Its comments belong to whoever encoded
+    // the clip; the stored file carries cairn's own. ---
+    let tags = next_packet(rdr, walk)?
+        .ok_or_else(|| Error::Rejected("ogg stream is missing its OpusTags".into()))?;
+    if tags.stream_serial() != serial {
+        // A foreign packet wearing the head's second slot: the streams share
+        // pages, which is interleaving, not chaining.
+        return Err(Error::Rejected(
+            "ogg stream interleaves more than one logical bitstream".into(),
+        ));
+    }
+    if !tags.data.starts_with(b"OpusTags") {
+        return Err(Error::Rejected("ogg stream is missing its OpusTags".into()));
+    }
+    Ok(parsed)
+}
+
+/// A fresh 48 kHz decoder for one segment: each sequential segment is its own
+/// stream (RFC 7845 section 9), so codec state does not cross the join.
+fn new_segment_decoder(ch_param: OpusChannels, gain: i16) -> Result<ropus::Decoder, Error> {
+    let mut decoder = ropus::Decoder::new(TARGET_RATE, ch_param)
+        .map_err(|_| Error::Unexpected("failed to build opus decoder".into()))?;
+    // `OpusHead`'s output gain and `OPUS_SET_GAIN` are both Q8 dB, so the value
+    // passes straight through (RFC 7845 section 5.1).
+    if gain != 0 {
+        decoder
+            .set_gain(gain as i32)
+            .map_err(|e| Error::Unexpected(format!("opus gain ctl failed: {e}")))?;
+    }
+    Ok(decoder)
+}
+
+/// Close one sequential segment: its pages declared a length, and the samples
+/// actually appended must not fall short of it by more than the one-frame
+/// tolerance the whole-file check has always allowed.
+fn close_opus_segment(
+    segment_appended: usize,
+    segment_granule: u64,
+    in_pre_skip: usize,
+) -> Result<(), Error> {
+    let declared = segment_granule.saturating_sub(in_pre_skip as u64) as usize;
+    if segment_appended.saturating_add(FRAME_SAMPLES_PER_CH) < declared {
+        return Err(Error::Rejected(
+            "input is truncated: fewer samples than declared".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Parser defence counters for one walk of an untrusted Ogg stream.
@@ -1013,6 +1111,11 @@ fn probe_ogg_opus(bytes: &[u8]) -> Option<Meta> {
     let mut pre_skip: u64 = 0;
     let mut channels: u8 = 0;
     let mut last_granule: u64 = 0;
+    // Sequential segments (RFC 7845 section 9) each declare their own length
+    // from their own zero, so `total` sums what each one contributed while
+    // `last_granule` and `pre_skip` track only the segment being read.
+    let mut total: u64 = 0;
+    let mut seen_audio = false;
     let mut page_count: usize = 0;
     let mut packet_count: usize = 0;
     let mut continued_bytes: usize = 0;
@@ -1033,9 +1136,20 @@ fn probe_ogg_opus(bytes: &[u8]) -> Option<Meta> {
                     return None;
                 }
                 if p.data.starts_with(b"OpusHead") && p.data.len() >= 19 {
-                    channels = p.data[9];
+                    if seen_audio {
+                        // The start of the next sequential segment: bank the
+                        // finished one before its granules restart.
+                        total += last_granule.saturating_sub(pre_skip);
+                    } else if channels == 0 {
+                        // The file's first head: its channel count is what the
+                        // stream plays at, and a later segment cannot change
+                        // it (convert refuses that pair outright).
+                        channels = p.data[9];
+                    }
                     pre_skip = u16::from_le_bytes([p.data[10], p.data[11]]) as u64;
+                    last_granule = 0;
                 } else if !p.data.starts_with(b"OpusTags") {
+                    seen_audio = true;
                     last_granule = p.absgp_page();
                 }
             }
@@ -1047,15 +1161,12 @@ fn probe_ogg_opus(bytes: &[u8]) -> Option<Meta> {
     if channels == 0 {
         return None;
     }
+    total += last_granule.saturating_sub(pre_skip);
 
     // The granule positions count the pre-skip (RFC 7845 section 4), and cairn
-    // appends that much silence when it encodes, so subtracting it here leaves the
-    // length of the audio actually converted.
-    let duration_secs = if last_granule > pre_skip {
-        (last_granule - pre_skip) as f64 / TARGET_RATE as f64
-    } else {
-        0.0
-    };
+    // appends that much silence when it encodes, so subtracting it here leaves
+    // the length of the audio actually converted.
+    let duration_secs = total as f64 / TARGET_RATE as f64;
 
     Some(Meta {
         duration_secs,
@@ -1614,6 +1725,10 @@ mod tests {
 
     /// A serial number that is not cairn's, for streams built to look foreign.
     const SERIAL_A: u32 = 0xA5A5_0001;
+    /// A second serial, so tests can chain cairn clips the way ffmpeg chains
+    /// its own: cairn reuses one deterministic serial for every stream it
+    /// writes, and RFC 5334 will not hear of two segments sharing one.
+    const SERIAL_B: u32 = 0xB5B5_0002;
 
     /// An OpusHead with the given channel count and channel mapping family.
     fn opus_head(channels: u8, family: u8) -> Vec<u8> {
@@ -1684,6 +1799,38 @@ mod tests {
     /// Cairn's own stored form of a short clip: the well-formed baseline.
     fn cairn_opus(secs: f64) -> Vec<u8> {
         convert(&sine_wav(48_000, 2, secs), &Options::default()).unwrap()
+    }
+
+    /// Re-mux a stream under a foreign serial, keeping every packet's bytes and
+    /// granule position. Cairn's clips all carry its own deterministic serial,
+    /// so chaining two of them directly would trip the container's granule
+    /// guard before cairn's code ever saw the join; real-world chains from
+    /// ffmpeg or a live capture bring distinct serials, which is what this
+    /// stands in for.
+    fn opus_reserial(stream: &[u8], serial: u32) -> Vec<u8> {
+        let mut rdr = PacketReader::new(Cursor::new(stream));
+        let mut pkts = Vec::new();
+        while let Ok(Some(p)) = rdr.read_packet() {
+            pkts.push((p.data.clone(), p.absgp_page()));
+        }
+        let mut w = PacketWriter::new(Cursor::new(Vec::new()));
+        let last = pkts.len() - 1;
+        for (i, (data, gp)) in pkts.into_iter().enumerate() {
+            let end = if i == last {
+                PacketWriteEndInfo::EndStream
+            } else {
+                PacketWriteEndInfo::EndPage
+            };
+            w.write_packet(data, serial, end, gp).unwrap();
+        }
+        w.into_inner().into_inner()
+    }
+
+    /// Two cairn clips as sequential segments of one file (RFC 7845 section 9).
+    fn opus_chain(first: &[u8], second: &[u8]) -> Vec<u8> {
+        let mut v = first.to_vec();
+        v.extend_from_slice(&opus_reserial(second, SERIAL_B));
+        v
     }
 
     #[test]
@@ -1926,16 +2073,149 @@ mod tests {
     }
 
     #[test]
-    fn interleaved_second_bitstream_is_rejected() {
-        // A second logical bitstream must not be mixed into one decoder.
-        let pkt = good_audio_packet_of(&cairn_opus(0.2));
-        let mut v = opus_stream(&opus_head(2, 0), &[(&pkt, 312 + 960)]);
-        v.extend_from_slice(&opus_stream_serial(
-            &opus_head(2, 0),
-            &[(&pkt, 312 + 960)],
-            SERIAL_A + 1,
-        ));
+    fn packet_from_an_interleaved_bitstream_is_rejected() {
+        // Two bitstreams sharing the pages, interleave by interleave: the
+        // second stream's BOS `OpusHead` surfaces while the first still has
+        // pages unread, which is what sequential chaining never looks like.
+        let a = cairn_opus(0.5);
+        let b = opus_reserial(&cairn_opus(0.5), SERIAL_B);
+        let mut v = Vec::new();
+        {
+            let pa = ogg_pages(&a);
+            let pb = ogg_pages(&b);
+            let n = pa.len().max(pb.len());
+            for i in 0..n {
+                if let Some(p) = pa.get(i) {
+                    v.extend_from_slice(p);
+                }
+                if let Some(p) = pb.get(i) {
+                    v.extend_from_slice(p);
+                }
+            }
+        }
         let e = convert(&v, &Options::default()).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
+        assert!(
+            e.to_string().contains("interleave"),
+            "should name interleaving: {e}"
+        );
+    }
+
+    /// Split a muxed stream into its raw Ogg pages, each still carrying a valid
+    /// checksum, so tests can re-weave pages between streams the way a real
+    /// page-interleaved muxer would.
+    fn ogg_pages(stream: &[u8]) -> Vec<Vec<u8>> {
+        let mut pages = Vec::new();
+        let mut pos = 0usize;
+        while pos + 27 <= stream.len() {
+            assert_eq!(&stream[pos..pos + 4], b"OggS", "page magic at {pos}");
+            let seg_count = stream[pos + 26] as usize;
+            let body: usize = stream[pos + 27..pos + 27 + seg_count]
+                .iter()
+                .map(|&s| s as usize)
+                .sum();
+            let end = pos + 27 + seg_count + body;
+            pages.push(stream[pos..end].to_vec());
+            pos = end;
+        }
+        pages
+    }
+
+    #[test]
+    fn chained_cairn_clips_join() {
+        // RFC 7845 section 9: one Ogg Opus file may be several sequentially
+        // multiplexed segments. Two cairn clips end to end must store as one
+        // clip as long as both together, not exit 4.
+        let opts = Options::default();
+        let one = cairn_opus(1.0);
+        let chained = opus_chain(&one, &one);
+
+        let out = convert(&chained, &opts).expect("chained cairn clips");
+        assert_eq!(&out[..4], b"OggS");
+        let pcm = decode_ogg(&out).expect("decode joined clip");
+        assert_eq!(pcm.len() % 2, 0, "stereo frames must divide");
+        let frames = pcm.len() / 2;
+        let one_frame = FRAME_SAMPLES_PER_CH as f64 / TARGET_RATE as f64;
+        let want = (2.0 * TARGET_RATE as f64) as usize;
+        assert!(
+            frames.abs_diff(want) <= FRAME_SAMPLES_PER_CH,
+            "joined clip decoded to {frames} frames per channel, expected about {want}"
+        );
+        // Both halves carry sound: the join is not a silent stand-in for the
+        // second segment.
+        let half = want / 2;
+        for h in 0..2 {
+            let from = h * half * 2;
+            let to = (h * half + 3 * half / 4) * 2;
+            let e = best_window_energy(&pcm[from..to], 2, 5);
+            assert!(e > 0.0, "half {h} of the joined clip is silent");
+        }
+        let d = duration(&out).unwrap();
+        assert!(
+            (d - 2.0).abs() <= one_frame + 1e-9,
+            "probe disagrees with the join: {d}"
+        );
+    }
+
+    #[test]
+    fn chained_convert_is_deterministic() {
+        let opts = Options::default();
+        let one = cairn_opus(1.0);
+        let chained = opus_chain(&one, &one);
+        let a = convert(&chained, &opts).unwrap();
+        let b = convert(&chained, &opts).unwrap();
+        assert_eq!(a, b, "double convert must be byte-identical (ADR 0010)");
+    }
+
+    #[test]
+    fn chained_segments_with_different_channels_are_rejected() {
+        let mono = convert(&sine_wav(48_000, 1, 0.5), &Options::default()).unwrap();
+        let stereo = cairn_opus(0.5);
+        let v = opus_chain(&mono, &stereo);
+        let e = convert(&v, &Options::default()).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
+        assert!(
+            e.to_string().contains("channel count"),
+            "should name the channel change: {e}"
+        );
+
+        // And from the other side too.
+        let v = opus_chain(&stereo, &mono);
+        let e = convert(&v, &Options::default()).unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e}");
+        assert!(
+            e.to_string().contains("channel count"),
+            "should name the channel change: {e}"
+        );
+    }
+
+    #[test]
+    fn chained_probe_matches_converted_duration() {
+        let opts = Options::default();
+        let chained = opus_chain(&cairn_opus(1.0), &cairn_opus(0.5));
+        let out = convert(&chained, &opts).unwrap();
+        let one_frame = FRAME_SAMPLES_PER_CH as f64 / TARGET_RATE as f64;
+        let d_in = probe(&chained).unwrap().duration_secs;
+        let d_out = probe(&out).unwrap().duration_secs;
+        assert!(
+            (d_in - d_out).abs() <= one_frame + 1e-9,
+            "probe on the chained input ({d_in}) must agree with what convert stores ({d_out})"
+        );
+        assert!(
+            (d_in - 1.5).abs() <= one_frame + 1e-9,
+            "a chained 1.0 s + 0.5 s file should probe near 1.5 s, got {d_in}"
+        );
+    }
+
+    #[test]
+    fn chained_last_segment_damaged_is_rejected() {
+        // A damaged later segment must not rescue itself into a partial
+        // artifact: cutting bytes off the back of a chain stays a refusal,
+        // however complete the earlier segments are.
+        let one = cairn_opus(1.0);
+        let chained = opus_chain(&one, &one);
+        let cut = chained[..chained.len() - 20].to_vec();
+        let e = convert(&cut, &Options::default()).unwrap_err();
         assert_eq!(e.exit_code(), 4, "{e}");
     }
 

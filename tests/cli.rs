@@ -3505,6 +3505,15 @@ mod audio {
     /// ffmpeg -i tone48.wav -c:a libopus -b:a 64k tone.opus
     /// ```
     ///
+    /// `chained.opus` is two sequential segments (RFC 7845 section 9), built
+    /// like a live-stream capture that re-headers on reconnect:
+    ///
+    /// ```text
+    /// ffmpeg -f lavfi -i sine=f=440:r=48000:d=1 -c:a libopus -ar 48000 -ac 1 s1.opus
+    /// ffmpeg -f lavfi -i sine=f=550:r=48000:d=1 -c:a libopus -ar 48000 -ac 1 s2.opus
+    /// cat s1.opus s2.opus > chained.opus
+    /// ```
+    ///
     /// ffmpeg is a dev-only tool and is not in cairn's nix build inputs, so its
     /// output is committed as a fixture: no test may shell out to it.
     #[test]
@@ -3534,6 +3543,23 @@ mod audio {
                 "{name} stored as submitted"
             );
         }
+    }
+
+    /// CAI-15: a `.opus` holding two sequential segments stores as one joined
+    /// audio clip, not an exit 4.
+    #[test]
+    fn submit_joins_chained_opus_segments() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("c.db");
+        let p = d.path().join("chained.opus");
+        std::fs::write(&p, include_bytes!("fixtures/chained.opus")).unwrap();
+        let r = ok(&db, &["submit", s(&p)]);
+        let id = r["id"].as_str().unwrap().to_string();
+        let (kind, files) = stored(&db, &id);
+        assert_eq!(kind, "audio", "chained opus did not infer audio");
+        assert_eq!(files.len(), 1, "chained opus stored {} files", files.len());
+        assert_eq!(files[0].0, "chained.ogg", "stored path");
+        assert_eq!(files[0].1, "audio/ogg; codecs=opus", "media type");
     }
 
     /// CAI-4#1 second half and #4: stdin needs `--kind` and `--name`, and the
