@@ -679,12 +679,15 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         segment_granule = p.absgp_page();
 
         // Observe the first completed audio page once per segment to learn the
-        // stream's initial granule offset (section 4.5). Skip observation when
-        // the page is also the end of the stream: a single-page stream cannot
-        // distinguish a crop from an over-declaration without a later page to
-        // compare against, so treat it as starting at zero (the old behavior).
-        if !first_page_done && p.last_in_page() && !p.last_in_stream() {
-            base.observe(p.absgp_page(), samples_on_first_page + n as u64)?;
+        // stream's initial granule offset (RFC 7845 section 4.5). The observation
+        // runs whether or not the page carries the end-of-stream flag; section 4.5
+        // prescribes how to interpret each case.
+        if !first_page_done && p.last_in_page() {
+            base.observe(
+                p.absgp_page(),
+                samples_on_first_page + n as u64,
+                p.last_in_stream(),
+            )?;
             first_page_done = true;
         } else if !first_page_done {
             samples_on_first_page += n as u64;
@@ -882,15 +885,51 @@ impl GranuleBase {
     /// on it, to determine where this segment's clock started. Must be called at
     /// most once per segment, on the first page with a completed audio packet.
     ///
-    /// RFC 7845 section 4.5: a granule position smaller than the samples that
-    /// complete on the same page MUST be treated as invalid.
-    fn observe(&mut self, gp_page: u64, samples_completing_here: u64) -> Result<(), Error> {
-        if samples_completing_here > gp_page {
+    /// RFC 7845 section 4.5 prescribes three branches:
+    ///
+    /// 1. A granule position smaller than the pre-skip is invalid regardless of
+    ///    the end-of-stream flag (the stream cannot even account for the codec delay).
+    /// 2. On a page flagged end-of-stream, the demuxer MUST still work backwards
+    ///    to determine the initial granule position. However, when the samples
+    ///    completing here exceed the granule position, the forward branch applies:
+    ///    treat initial as 0.
+    /// 3. On a page NOT flagged end-of-stream, a granule position smaller than
+    ///    the samples completing on the same page MUST be treated as invalid;
+    ///    otherwise work backwards.
+    fn observe(
+        &mut self,
+        gp_page: u64,
+        samples_completing_here: u64,
+        eos: bool,
+    ) -> Result<(), Error> {
+        // Branch 1: a granule below the pre-skip cannot describe any valid stream.
+        if gp_page < self.pre_skip as u64 {
             return Err(Error::Rejected(
-                "ogg opus initial granule position is smaller than its samples".into(),
+                "ogg opus initial granule position is smaller than the pre-skip".into(),
             ));
         }
-        self.initial = gp_page.saturating_sub(samples_completing_here + self.pre_skip as u64);
+        if eos {
+            // Branch 2: end-of-stream page. Section 4.5: "If the granule position
+            // is larger than the number of decoded samples available, then the
+            // demuxer MUST still work backwards ... even if the 'end of stream'
+            // flag is set." When the granule is below the samples (which would be
+            // an error on a non-EOS page), the forward branch gives initial = 0.
+            if samples_completing_here > gp_page {
+                self.initial = 0;
+            } else {
+                self.initial =
+                    gp_page.saturating_sub(samples_completing_here + self.pre_skip as u64);
+            }
+        } else {
+            // Branch 3: non-EOS page. Section 4.5: "If the granule position is
+            // smaller than this total, the stream is unsupportable."
+            if samples_completing_here > gp_page {
+                return Err(Error::Rejected(
+                    "ogg opus initial granule position is smaller than its samples".into(),
+                ));
+            }
+            self.initial = gp_page.saturating_sub(samples_completing_here + self.pre_skip as u64);
+        }
         Ok(())
     }
 
@@ -2062,8 +2101,23 @@ mod tests {
         );
 
         // A granule position that promises more than the packets hold.
-        let over = opus_stream(&opus_head(2, 0), &[(&pkt, 48_000)]);
-        let e = convert(&over, &opts).unwrap_err();
+        // On a single EOS-flagged page this is section 4.5's crop case:
+        // the demuxer works backwards and stores the audio present.
+        let over_eos = opus_stream(&opus_head(2, 0), &[(&pkt, 48_000)]);
+        let out = convert(&over_eos, &opts).expect("EOS crop should convert");
+        let pcm = decode_ogg(&out).expect("decode cropped output");
+        let frames = pcm.len() / 2;
+        assert!(
+            frames.abs_diff(960 - 312) <= FRAME_SAMPLES_PER_CH,
+            "EOS crop stored {frames} frames, expected ~{}",
+            960 - 312
+        );
+
+        // Over-declaration on a page NOT flagged end-of-stream: the final
+        // granule implies far more audio than the packets deliver. This is
+        // genuine truncation where data really is missing.
+        let over_non_eos = opus_stream(&opus_head(2, 0), &[(&pkt, 312 + 960), (&pkt, 48_000)]);
+        let e = convert(&over_non_eos, &opts).unwrap_err();
         assert_eq!(e.exit_code(), 4, "{e}");
         assert!(
             e.to_string().contains("truncated"),
@@ -2480,8 +2534,153 @@ mod tests {
         assert_eq!(base.initial, 0, "fresh base starts at zero");
         // Simulate observing a normal first page: gp = pre_skip + 960, samples = 960.
         let mut b = GranuleBase::new(312);
-        b.observe(312 + 960, 960).unwrap();
+        b.observe(312 + 960, 960, false).unwrap();
         assert_eq!(b.initial, 0, "normal stream computes initial = 0");
+    }
+
+    /// Build an Ogg Opus stream from cairn's own audio packets, muxed
+    /// `packets_per_page` packets per page (the last page is always EOS).
+    /// Every granule position is raised by `offset`, simulating a front crop.
+    fn opus_cropped_start_paged(secs: f64, offset: u64, packets_per_page: usize) -> Vec<u8> {
+        let pkts = audio_packets_of(&cairn_opus(secs));
+        let mut w = PacketWriter::new(Cursor::new(Vec::new()));
+        w.write_packet(opus_head(2, 0), SERIAL_A, PacketWriteEndInfo::EndPage, 0)
+            .unwrap();
+        w.write_packet(
+            build_opus_tags("cropper"),
+            SERIAL_A,
+            PacketWriteEndInfo::EndPage,
+            0,
+        )
+        .unwrap();
+        for (i, p) in pkts.iter().enumerate() {
+            // The packet that lands on the last page gets EndStream;
+            // all others get EndPage so each write closes its page.
+            let is_last_on_page = (i + 1) % packets_per_page == 0 || i + 1 == pkts.len();
+            let is_very_last = i + 1 == pkts.len();
+            let end = if is_very_last {
+                PacketWriteEndInfo::EndStream
+            } else if is_last_on_page {
+                PacketWriteEndInfo::EndPage
+            } else {
+                PacketWriteEndInfo::NormalPacket
+            };
+            let gp = 312 + (i as u64 + 1) * 960 + offset;
+            w.write_packet(p.clone(), SERIAL_A, end, gp).unwrap();
+        }
+        w.into_inner().into_inner()
+    }
+
+    #[test]
+    fn cropped_start_audio_on_one_page_keeps_its_audio() {
+        // CAI-17 criterion #1: RFC 7845 section 4.5 with the whole surviving
+        // audio on one EOS-flagged page. Build two audio pages, delete the
+        // first, and convert. The observation must fire on the remaining
+        // single-page stream rather than skipping it because of the EOS flag.
+        let opts = Options::default();
+
+        // Build a stream with 26 packets per page (two pages for ~51 packets).
+        let full = opus_cropped_start_paged(1.0, 48_000, 26);
+        let pages = ogg_pages(&full);
+        // Pages: [head, tags, audio_page_1, audio_page_2(EOS)]
+        assert!(pages.len() >= 4, "expected at least 4 pages");
+
+        // Delete the first audio page, leaving only the second (EOS) page.
+        let mut cropped_stream = Vec::new();
+        cropped_stream.extend_from_slice(&pages[0]); // head
+        cropped_stream.extend_from_slice(&pages[1]); // tags
+        cropped_stream.extend_from_slice(&pages[pages.len() - 1]); // last audio page (EOS)
+
+        let out = convert(&cropped_stream, &opts).expect("single-EOS-page crop should convert");
+
+        // Decode and check length: the surviving packets carry ~25 frames × 960
+        // samples minus pre_skip within one frame tolerance.
+        let pcm = decode_ogg(&out).expect("decode output");
+        let frames = pcm.len() / 2; // stereo interleaved
+        let surviving_pkts = 25; // 51 total - 26 on deleted page
+        let expected = surviving_pkts * FRAME_SAMPLES_PER_CH;
+        assert!(
+            frames.abs_diff(expected) <= FRAME_SAMPLES_PER_CH,
+            "stored {frames} frames/ch, expected ~{expected}"
+        );
+        // No leading silence.
+        let early = &pcm[..FRAME_SAMPLES_PER_CH * 2 * 5];
+        assert!(early.iter().any(|&s| s != 0), "output has silent lead-in");
+
+        // Control: same builder with nothing deleted converts unchanged.
+        let out_full = convert(&full, &opts).expect("full two-page crop stream should convert");
+        let pcm_full = decode_ogg(&out_full).expect("decode full");
+        let frames_full = pcm_full.len() / 2;
+        let expected_full = 51 * FRAME_SAMPLES_PER_CH;
+        assert!(
+            frames_full.abs_diff(expected_full) <= FRAME_SAMPLES_PER_CH,
+            "control stored {frames_full} frames/ch, expected ~{expected_full}"
+        );
+    }
+
+    #[test]
+    fn eos_granule_below_samples_sets_initial_zero() {
+        // RFC 7845 section 4.5 branch 2: a page flagged end-of-stream whose
+        // granule is below the samples completing on it uses the forward rule
+        // (initial = 0) rather than erroring.
+        let pkt = good_audio_packet_of(&cairn_opus(0.5));
+        let mut w = PacketWriter::new(Cursor::new(Vec::new()));
+        w.write_packet(opus_head(2, 0), SERIAL_A, PacketWriteEndInfo::EndPage, 0)
+            .unwrap();
+        w.write_packet(
+            build_opus_tags("someone-else"),
+            SERIAL_A,
+            PacketWriteEndInfo::EndPage,
+            0,
+        )
+        .unwrap();
+        // Single EOS page: gp=500 < 960 samples → forward branch, initial=0.
+        w.write_packet(pkt, SERIAL_A, PacketWriteEndInfo::EndStream, 500)
+            .unwrap();
+        let stream = w.into_inner().into_inner();
+        let out = convert(&stream, &Options::default())
+            .expect("EOS under-declaration should convert, not error");
+        let pcm = decode_ogg(&out).expect("decode");
+        let frames = pcm.len() / 2;
+        // With initial=0 and content_through(500)=500-312=188, the trim gate
+        // keeps min(188, 648) = 188 samples. Within one frame of that:
+        assert!(
+            frames <= FRAME_SAMPLES_PER_CH,
+            "should store at most one frame of trimmed audio, got {frames}"
+        );
+    }
+
+    #[test]
+    fn chained_crop_single_eos_page_segment() {
+        // A chained stream where segment B's audio sits entirely on one
+        // EOS-flagged page with raised granules. Segment A is normal.
+        let opts = Options::default();
+        let seg_a = cairn_opus(1.0);
+        // Build segment B: 26 pkts/page, crop offset, then drop first audio page.
+        let b_full = opus_cropped_start_paged(1.0, 48_000, 26);
+        let b_pages = ogg_pages(&b_full);
+        let mut b_cropped = Vec::new();
+        b_cropped.extend_from_slice(&b_pages[0]); // head
+        b_cropped.extend_from_slice(&b_pages[1]); // tags
+        b_cropped.extend_from_slice(&b_pages[b_pages.len() - 1]); // last page only
+
+        // Chain A + B using opus_reserial to give B a different serial.
+        let b_reser = opus_reserial(&b_cropped, SERIAL_B);
+        let chained = {
+            let mut v = seg_a.clone();
+            v.extend_from_slice(&b_reser);
+            v
+        };
+        let out = convert(&chained, &opts)
+            .expect("chained stream with single-EOS-page crop should convert");
+        let pcm = decode_ogg(&out).expect("decode chained");
+        let frames = pcm.len() / 2;
+        // Segment A: ~51*960 = 48960. Segment B: ~25*960 = 24000. Total ~72960.
+        let expected = 51 * FRAME_SAMPLES_PER_CH + 25 * FRAME_SAMPLES_PER_CH;
+        assert!(
+            frames.abs_diff(expected) <= 2 * FRAME_SAMPLES_PER_CH,
+            "joined clip decoded to {frames} frames/ch, expected ~{expected}"
+        );
     }
 
     #[test]
