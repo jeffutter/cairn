@@ -57,7 +57,7 @@ Nix users can link the `skill` package from this flake into the skills directory
 
 Inside Claude Code and pi, cairn prints JSON on its own. For another harness, export `CAIRN_FORMAT=json`.
 
-### Run the server in the background (macOS)
+### Run the server in the background (macOS or Linux)
 
 With Home Manager, import the flake's module and enable it:
 
@@ -66,7 +66,7 @@ imports = [ inputs.cairn.homeManagerModules.default ];
 services.cairn.enable = true;
 ```
 
-launchd then keeps `cairn serve` running on port 7878, with agent content on 7879. Set `services.cairn.port` to use another port, or to `0` to pick free ports. `cairn status` prints its address, and `cairn view <id>` prints the full link to an artifact. Logs are in `~/Library/Logs/cairn.log`.
+cairn keeps `cairn serve` running on port 7878, with agent content on 7879. On macOS it installs a launchd agent; on Linux, a systemd user service started at login. To run without an open login session on Linux, enable lingering with `loginctl enable-linger $USER`. Set `services.cairn.port` to use another port, or to `0` to pick free ports. `cairn status` prints its address, and `cairn view <id>` prints the full link to an artifact. Logs go to `~/Library/Logs/cairn.log` on macOS, and to the user journal on Linux (`journalctl --user -u cairn.service`).
 
 ## Review a document
 

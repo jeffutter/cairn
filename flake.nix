@@ -7,6 +7,10 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "github:ipetkov/crane";
+    home-manager = {
+      url = "github:nix-community/home-manager";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -15,10 +19,12 @@
     , flake-utils
     , rust-overlay
     , crane
+    , home-manager
     ,
     }:
     {
-      # `services.cairn`: `cairn serve` as a launchd agent (nix/home-module.nix).
+      # `services.cairn`: `cairn serve` as a launchd agent (macOS) or a systemd
+      # user service (Linux); see nix/home-module.nix.
       homeManagerModules.default = import ./nix/home-module.nix self;
     }
     // flake-utils.lib.eachDefaultSystem (
@@ -83,6 +89,88 @@
           chmod -R u+w $out/mods/cairn
           substituteInPlace $out/mods/cairn/main.js --replace-fail "@cairn@" "${cairn}/bin/cairn"
         '';
+
+        # Evaluate the Home Manager module through real Home Manager and
+        # extract the native platform's service facts as plain strings, so one
+        # check covers both branches across the CI matrix (each leg touches only
+        # its own platform's option tree).
+        homeModuleReport = mods:
+          let
+            hm = home-manager.lib.homeManagerConfiguration {
+              inherit pkgs;
+              modules = [
+                (import ./nix/home-module.nix self)
+                {
+                  home.username = "cairn-check";
+                  home.homeDirectory =
+                    if pkgs.stdenv.hostPlatform.isDarwin then "/Users/cairn-check"
+                    else "/home/cairn-check";
+                  home.stateVersion = "25.11";
+                  programs.home-manager.enable = true;
+                }
+                mods
+              ];
+            };
+            c = hm.config;
+            isLinux = pkgs.stdenv.hostPlatform.isLinux;
+            cmdline =
+              if isLinux then
+                builtins.head c.systemd.user.services.cairn.Service.ExecStart
+              else
+                lib.escapeShellArgs c.launchd.agents.cairn.config.ProgramArguments;
+            dbEnv =
+              if isLinux then
+                builtins.head c.systemd.user.services.cairn.Service.Environment
+              else
+                "CAIRN_DB=${c.launchd.agents.cairn.config.EnvironmentVariables.CAIRN_DB}";
+            lifecycle =
+              if isLinux then
+                "Restart=${c.systemd.user.services.cairn.Service.Restart} "
+                + "WantedBy=${builtins.head c.systemd.user.services.cairn.Install.WantedBy}"
+              else
+                "RunAtLoad=${toString c.launchd.agents.cairn.config.RunAtLoad} "
+                + "KeepAlive=${toString c.launchd.agents.cairn.config.KeepAlive}";
+          in
+          {
+            inherit cmdline dbEnv lifecycle;
+          };
+
+        defaults = homeModuleReport { services.cairn.enable = true; };
+        overrides = homeModuleReport {
+          services.cairn.enable = true;
+          services.cairn.port = 0;
+          services.cairn.extraArgs = [ "--bind" "0.0.0.0" ];
+        };
+
+        homeModuleCheck = pkgs.runCommand "cairn-home-module-check" { } ''
+          set -eu
+          fail() { echo "FAIL: $1" >&2; exit 1; }
+          contains() { case "$1" in *"$2"*) ;; *) fail "expected '$2' in '$1'" ;; esac; }
+
+          # Default config runs `cairn serve --port 7878` (the cairn binary path
+          # ends in /cairn), and the database env matches where the CLI looks.
+          echo "default cmdline: ${defaults.cmdline}"
+          echo "override cmdline: ${overrides.cmdline}"
+          echo "db env: ${defaults.dbEnv}"
+          echo "lifecycle: ${defaults.lifecycle}"
+          contains "${defaults.cmdline}" "cairn serve --port 7878"
+          contains "${defaults.dbEnv}" "CAIRN_DB="
+          contains "${defaults.dbEnv}" "/cairn/cairn.db"
+
+          # port = 0 plus extraArgs render onto the same command line.
+          contains "${overrides.cmdline}" "cairn serve --port 0 --bind 0.0.0.0"
+
+          # Platform-specific restart/keepalive parity.
+          ${if pkgs.stdenv.hostPlatform.isLinux then ''
+            contains "${defaults.lifecycle}" "Restart=always"
+            contains "${defaults.lifecycle}" "WantedBy=default.target"
+          '' else ''
+            contains "${defaults.lifecycle}" "RunAtLoad=true"
+            contains "${defaults.lifecycle}" "KeepAlive=true"
+          ''}
+
+          touch $out
+        '';
       in
       {
         packages = {
@@ -92,7 +180,7 @@
 
         checks = {
           build = cairn;
-          inherit herdr-mod;
+          inherit herdr-mod homeModuleCheck;
           clippy = craneLib.cargoClippy (commonArgs // {
             inherit cargoArtifacts;
             cargoClippyExtraArgs = "--all-targets -- -D warnings";
