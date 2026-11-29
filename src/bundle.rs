@@ -109,7 +109,7 @@ pub fn prepare(
                 files[0].path = "index.html".into();
             }
         }
-        Kind::Markdown | Kind::Image | Kind::Diagram => {
+        Kind::Markdown | Kind::Image | Kind::Diagram | Kind::Audio => {
             if dir || files.len() != 1 {
                 return Err(Error::Rejected(format!(
                     "a {} Artifact is a single file, not a directory",

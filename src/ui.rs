@@ -418,7 +418,7 @@ async fn list_page(
                     } }
                     label { "Kind " select name="kind" {
                         option value="" { "All" }
-                        @for k in [Kind::Markdown, Kind::Html, Kind::Image, Kind::Diagram] {
+                        @for k in Kind::ALL {
                             option value=(k.as_str()) selected[kind == Some(k)] { (k.as_str()) }
                         }
                     } }

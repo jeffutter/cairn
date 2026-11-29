@@ -418,11 +418,13 @@ fn lookup(db_path: &Path, id: &str, rev: i64, path: &str) -> Result<Option<Found
                 Err(e) => Err(e),
             }
         }
-        Kind::Html | Kind::Image | Kind::Diagram => Ok(artifact::get_file(&conn, id, rev, path)?
-            .map(|file| Found::File {
-                file,
-                bundle: kind == Kind::Html,
-            })),
+        Kind::Html | Kind::Image | Kind::Diagram | Kind::Audio => Ok(artifact::get_file(
+            &conn, id, rev, path,
+        )?
+        .map(|file| Found::File {
+            file,
+            bundle: kind == Kind::Html,
+        })),
     }
 }
 
@@ -849,6 +851,11 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("<b>&"));
+        // The Kind filter offers every stored kind, including audio.
+        assert!(
+            body.contains("value=\"audio\""),
+            "Kind filter missing audio: {body}"
+        );
         let (_, _, body) = get(&f.ui, UI_HOST, "/?kind=image").await;
         let body = text(&body);
         assert!(body.contains(&img) && !body.contains(&format!("/a/{a}\"")));

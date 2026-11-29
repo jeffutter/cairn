@@ -90,6 +90,24 @@ CREATE TABLE embeds (
 );
 ";
 
+const SCHEMA_V4: &str = "
+CREATE TABLE artifacts_new (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('markdown','html','image','diagram','audio')),
+    format TEXT CHECK (format IS NULL OR format IN ('mermaid','svg')),
+    name TEXT NOT NULL,
+    project_name TEXT,
+    project_root TEXT,
+    worktree TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+INSERT INTO artifacts_new (id, kind, format, name, project_name, project_root, worktree, created_at, updated_at)
+    SELECT id, kind, format, name, project_name, project_root, worktree, created_at, updated_at FROM artifacts;
+DROP TABLE artifacts;
+ALTER TABLE artifacts_new RENAME TO artifacts;
+";
+
 /// Open (creating the directory and file on first use) and migrate.
 pub fn open(path: &Path) -> Result<Connection, Error> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -98,7 +116,7 @@ pub fn open(path: &Path) -> Result<Connection, Error> {
     }
     let conn = Connection::open(path).map_err(db_err)?;
     configure(&conn).map_err(db_err)?;
-    migrate(&conn).map_err(db_err)?;
+    migrate(&conn)?;
     Ok(conn)
 }
 
@@ -116,37 +134,91 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn migrate(conn: &Connection) -> rusqlite::Result<()> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+fn migrate(conn: &Connection) -> Result<(), Error> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(db_err)?;
     if version < 1 {
         // Immediate, and re-check the version inside, so two first-use
         // processes cannot both create the schema.
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let tx =
+            Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(db_err)?;
+        let v: i64 = tx
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(db_err)?;
         if v < 1 {
-            tx.execute_batch(SCHEMA_V1)?;
-            tx.pragma_update(None, "user_version", 1)?;
+            tx.execute_batch(SCHEMA_V1).map_err(db_err)?;
+            tx.pragma_update(None, "user_version", 1).map_err(db_err)?;
         }
-        tx.commit()?;
+        tx.commit().map_err(db_err)?;
     }
     if version < 2 {
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let tx =
+            Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(db_err)?;
+        let v: i64 = tx
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(db_err)?;
         if v < 2 {
-            tx.execute_batch(SCHEMA_V2)?;
-            tx.pragma_update(None, "user_version", 2)?;
+            tx.execute_batch(SCHEMA_V2).map_err(db_err)?;
+            tx.pragma_update(None, "user_version", 2).map_err(db_err)?;
         }
-        tx.commit()?;
+        tx.commit().map_err(db_err)?;
     }
     if version < 3 {
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let tx =
+            Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(db_err)?;
+        let v: i64 = tx
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(db_err)?;
         if v < 3 {
-            tx.execute_batch(SCHEMA_V3)?;
-            tx.pragma_update(None, "user_version", 3)?;
+            tx.execute_batch(SCHEMA_V3).map_err(db_err)?;
+            tx.pragma_update(None, "user_version", 3).map_err(db_err)?;
         }
-        tx.commit()?;
+        tx.commit().map_err(db_err)?;
     }
+    if version < 4 {
+        // PRAGMA foreign_keys is a no-op inside a transaction, so the toggle
+        // must sit outside BEGIN/COMMIT.
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .map_err(db_err)?;
+        let done = rebuild_artifacts(conn);
+        // Restore on every path: a connection left with FKs off writes
+        // everything after it unenforced.
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(db_err)?;
+        done?;
+    }
+    Ok(())
+}
+
+/// Rebuild `artifacts` with a widened CHECK. Must be called with
+/// `foreign_keys=OFF` (outside the transaction) so `DROP TABLE artifacts`
+/// does not cascade-delete child rows.
+fn rebuild_artifacts(conn: &Connection) -> Result<(), Error> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(db_err)?;
+    let v: i64 = tx
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(db_err)?;
+    if v < 4 {
+        tx.execute_batch(SCHEMA_V4).map_err(db_err)?;
+        // Verify no FK violations were introduced before committing.
+        let mut stmt = tx
+            .prepare("SELECT DISTINCT \"table\" FROM pragma_foreign_key_check")
+            .map_err(db_err)?;
+        let offenders: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?
+            .filter_map(|x| x.ok())
+            .collect();
+        if !offenders.is_empty() {
+            return Err(Error::Unexpected(format!(
+                "foreign_key_check failed after artifacts rebuild: {}",
+                offenders.join(", ")
+            )));
+        }
+        tx.pragma_update(None, "user_version", 4).map_err(db_err)?;
+    }
+    tx.commit().map_err(db_err)?;
     Ok(())
 }
 
@@ -187,11 +259,11 @@ mod tests {
         assert_eq!(pragma(&conn, "foreign_keys"), "1");
         assert_eq!(pragma(&conn, "busy_timeout"), "5000");
         assert_eq!(pragma(&conn, "auto_vacuum"), "1");
-        assert_eq!(pragma(&conn, "user_version"), "3");
+        assert_eq!(pragma(&conn, "user_version"), "4");
     }
 
     #[test]
-    fn v1_database_upgrades_to_v3_keeping_rows() {
+    fn v1_database_upgrades_to_v4_keeping_rows() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("c.db");
         {
@@ -204,7 +276,7 @@ mod tests {
             .unwrap();
         }
         let conn = open(&p).unwrap();
-        assert_eq!(pragma(&conn, "user_version"), "3");
+        assert_eq!(pragma(&conn, "user_version"), "4");
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get(0))
             .unwrap();
@@ -219,6 +291,75 @@ mod tests {
         drop(open(&p).unwrap());
         let conn = open(&p).unwrap();
         assert_eq!(pragma(&conn, "auto_vacuum"), "1");
+    }
+
+    #[test]
+    fn v3_database_upgrades_to_v4_keeping_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v3.db");
+        {
+            let conn = Connection::open(&p).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch(SCHEMA_V3).unwrap();
+            conn.execute_batch(
+                "INSERT INTO artifacts VALUES ('a1','markdown',NULL,'n',NULL,NULL,NULL,'t','t');
+                 INSERT INTO revisions VALUES ('a1',1,'agent','agent',NULL,'t');
+                 INSERT INTO blobs VALUES ('deadbeef',x'00');
+                 INSERT INTO revision_files VALUES ('a1',1,'n.md','text/markdown',1,'deadbeef');
+                 INSERT INTO comments
+                     (artifact_id,revision,parent_id,author,role,session,body,created_at,
+                      line_start,line_end,quoted_text,section_path,status)
+                     VALUES ('a1',1,NULL,'reviewer','reviewer',NULL,'hi','t',
+                             NULL,NULL,NULL,NULL,'open');
+                 INSERT INTO embeds VALUES ('a1',1,0,'a1',1,0);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let mut conn = open(&p).unwrap();
+        assert_eq!(pragma(&conn, "user_version"), "4");
+        for table in [
+            "artifacts",
+            "revisions",
+            "blobs",
+            "revision_files",
+            "comments",
+            "embeds",
+        ] {
+            let n: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "{table} lost its row during migration");
+        }
+        // foreign_key_check yields one row per violation; none means clean.
+        let violations: Vec<String> = conn
+            .prepare("SELECT \"table\" FROM pragma_foreign_key_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .filter_map(|x| x.ok())
+            .collect();
+        assert!(violations.is_empty(), "fk violations: {violations:?}");
+        // The widened CHECK is present in the stored schema.
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='artifacts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("'audio'"), "CHECK not widened: {sql}");
+        // Cascade delete still works after the rebuild.
+        crate::artifact::delete(&mut conn, &["a1".into()]).unwrap();
+        let rf: i64 = conn
+            .query_row("SELECT COUNT(*) FROM revision_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rf, 0, "revision_files row survived delete");
+        let bl: i64 = conn
+            .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bl, 0, "unreferenced blob survived delete");
     }
 
     #[test]

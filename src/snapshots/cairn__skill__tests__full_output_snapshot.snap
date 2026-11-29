@@ -1,12 +1,13 @@
 ---
 source: src/skill.rs
+assertion_line: 389
 expression: generate()
 ---
 ---
 name: cairn
 description: Submit documents, diagrams, images and html pages to cairn for human review, and read and answer the reviewer's Comments. Use when you want a human to review or comment on something you produced.
 cairn_version: 0.2.1
-hash: 1efae1f8933e92619cda84c96bfdf2c610743f8c7500d9f46b0cc5095f4a2cd2
+hash: ddae57722ff2a96f4e0b7b37c7fb416f87265e29c1606c8f13d72aa83beecdaf
 ---
 
 # cairn
@@ -135,7 +136,7 @@ cairn submit [OPTIONS] <PATH>
 ```
 
 - `<PATH>`: File, directory (an html Bundle) or `-` for stdin
-- `--kind <KIND>`: Artifact Kind (inferred from the extension; required for stdin) [values: markdown, html, image, diagram]
+- `--kind <KIND>`: Artifact Kind (inferred from the extension; required for stdin) [values: markdown, html, image, diagram, audio]
 - `--name <NAME>`: Artifact name (default: the file name; required for stdin)
 - `--format <FORMAT>`: Diagram format (`.mmd` implies mermaid; required for svg and stdin) [values: mermaid, svg]
 
@@ -213,7 +214,7 @@ List Artifacts, newest activity first
 cairn list [OPTIONS]
 ```
 
-- `--kind <KIND>`: Only this Kind [values: markdown, html, image, diagram]
+- `--kind <KIND>`: Only this Kind [values: markdown, html, image, diagram, audio]
 - `--mine`: Only Artifacts created by the caller (its Session if it has one, else its author)
 - `--open`: Only Artifacts with open Threads
 - `--older-than <DURATION>`: Only Artifacts last updated longer ago than this: 30d, 12h, 90m, 45s, 2w

@@ -11,7 +11,7 @@ Terms are defined in [`../GLOSSARY.md`](../GLOSSARY.md). This page is the logica
 
 ## Tables (logical)
 
-**artifacts**: `id`, `kind` (`markdown` | `html` | `image` | `diagram`), `format` (diagram only: `mermaid` | `svg`), `name`, `project_name`, `project_root`, `worktree` (the three nullable), `created_at`, `updated_at`. Kind and format are fixed at creation. The scope columns are fixed at creation. An Artifact is not owned: any Session may add a Revision.
+**artifacts**: `id`, `kind` (`markdown` | `html` | `image` | `diagram` | `audio`), `format` (diagram only: `mermaid` | `svg`), `name`, `project_name`, `project_root`, `worktree` (the three nullable), `created_at`, `updated_at`. The CHECK constraint in the table pins the stored kinds, and `kind::Kind::parse` gates them again on read; adding a Kind takes a schema migration. Kind and format are fixed at creation. The scope columns are fixed at creation. An Artifact is not owned: any Session may add a Revision.
 
 **revisions**: `artifact_id`, `number`, `author`, `role` (`agent` | `reviewer`), `session` (nullable), `created_at`. Immutable.
 
@@ -33,6 +33,7 @@ Optionally a per-Artifact "last seen" marker for the web UI ([web-ui.md](web-ui.
 | `html` | a Bundle: required `index.html` plus assets at relative paths | `.html`, or a directory |
 | `image` | one | png, jpeg, gif, webp. Never svg. |
 | `diagram` | one | format `mermaid` (`.mmd`) or `svg` |
+| `audio` | one | none yet: cairn refuses an audio submit until the conversion path lands |
 
 - The Kind is given with `--kind` or inferred from the extension. It is never sniffed from content. Ambiguous input is an error, and `.svg` always needs `--kind diagram --format svg`.
 - A single-page html Artifact is a Bundle of one file. Revisions are full snapshots, so editing a Bundle resubmits the whole Bundle.

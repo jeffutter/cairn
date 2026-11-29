@@ -13,15 +13,26 @@ pub enum Kind {
     Html,
     Image,
     Diagram,
+    Audio,
 }
 
 impl Kind {
+    /// Every variant, so the filter list and round-trip tests cannot drift from the enum.
+    pub const ALL: [Kind; 5] = [
+        Kind::Markdown,
+        Kind::Html,
+        Kind::Image,
+        Kind::Diagram,
+        Kind::Audio,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Markdown => "markdown",
             Kind::Html => "html",
             Kind::Image => "image",
             Kind::Diagram => "diagram",
+            Kind::Audio => "audio",
         }
     }
 
@@ -32,6 +43,7 @@ impl Kind {
             "html" => Ok(Kind::Html),
             "image" => Ok(Kind::Image),
             "diagram" => Ok(Kind::Diagram),
+            "audio" => Ok(Kind::Audio),
             other => Err(Error::Unexpected(format!("unknown stored kind {other:?}"))),
         }
     }
@@ -63,6 +75,13 @@ impl Kind {
             Kind::Diagram => {
                 return Err(Error::Unexpected(
                     "diagram media type is decided by its format".into(),
+                ));
+            }
+            // Audio's allowlist comes with the conversion path (CAI-3); nothing can be
+            // stored as audio until then.
+            Kind::Audio => {
+                return Err(Error::Rejected(
+                    "audio Artifacts are not accepted yet".into(),
                 ));
             }
         };
@@ -143,5 +162,24 @@ mod tests {
         ] {
             assert_eq!(k.media_type(p).unwrap_err().exit_code(), 4, "{p}");
         }
+    }
+
+    #[test]
+    fn all_kinds_round_trip_through_parse() {
+        for k in Kind::ALL {
+            assert_eq!(
+                Kind::parse(k.as_str()).unwrap(),
+                k,
+                "round-trip failed for {k:?}"
+            );
+        }
+        assert!(Kind::parse("nope").is_err());
+    }
+
+    #[test]
+    fn audio_media_type_is_refused_until_conversion_lands() {
+        let err = Kind::Audio.media_type("a.wav").unwrap_err();
+        assert_eq!(err.exit_code(), 4);
+        assert!(err.to_string().contains("not accepted yet"));
     }
 }
