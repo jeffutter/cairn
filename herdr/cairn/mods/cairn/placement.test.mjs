@@ -6,7 +6,9 @@ import assert from "node:assert/strict";
 const src = readFileSync(new URL("./main.js", import.meta.url), "utf8");
 const from = src.indexOf("function blocksOf"), to = src.indexOf("// Cairn review panel");
 assert(from > 0 && to > from, "markers not found in main.js");
-const { blocksOf, splitAtEmbeds, placeThreads, settleComments, withComments } = new Function(`${src.slice(from, to)}; return { blocksOf, splitAtEmbeds, placeThreads, settleComments, withComments };`)();
+const { blocksOf, splitAtEmbeds, placeThreads, settleComments, withComments,
+  cacheTag, cacheRel, parseFfplayClock, playerArgv, pickPlayer, evictionPlan, fmtTime } =
+  new Function(`const CACHE = "data/cairn-cache"; ${src.slice(from, to)}; return { blocksOf, splitAtEmbeds, placeThreads, settleComments, withComments, cacheTag, cacheRel, parseFfplayClock, playerArgv, pickPlayer, evictionPlan, fmtTime };`)();
 
 // Mirrors loadDetail: embed parts keep their span and gain pic.
 const build = (md, embeds, heads) => splitAtEmbeds(md, embeds, heads).map((p) => (p.embed ? { ...p, pic: null } : p));
@@ -69,3 +71,85 @@ assert.equal(r.byPart.size, 0); assert.equal(r.rest.length, 2);
 }
 
 console.log("placement ok");
+
+// --- Audio helper tests ---
+
+// parseFfplayClock: multi-\r stream from ffplay status line.
+{
+  const stream = "ffplay version...\r\n  0.000 M-A vd=0.000 A-V=0.000\r\n  2.980 M-A vd=2.980 A-V=0.001\r\n  5.010 M-A vd=5.010 A-V=0.002\r\n";
+  assert.equal(parseFfplayClock(stream), 5.01);
+  // Duration line only.
+  assert.equal(parseFfplayClock("Duration: 0:03:45.50, start: 0.000"), 225.5);
+  // Garbage returns null.
+  assert.equal(parseFfplayClock("hello world no numbers here"), null);
+  // Empty returns null.
+  assert.equal(parseFfplayClock(""), null);
+}
+
+// pickPlayer matrix.
+{
+  let p = pickPlayer({ remote: true, hasFfplay: true });
+  assert.equal(p.rung, "open");
+  assert.equal(p.reason, "This space is on another machine.");
+
+  p = pickPlayer({ remote: false, hasFfplay: true });
+  assert.equal(p.rung, "ffplay");
+  assert.equal(p.reason, null);
+
+  p = pickPlayer({ remote: false, hasFfplay: false });
+  assert.equal(p.rung, "open");
+  assert.ok(p.reason.length > 0);
+
+  p = pickPlayer({ remote: true, hasFfplay: false });
+  assert.equal(p.rung, "open");
+}
+
+// playerArgv: -ss absent at offset 0, present otherwise.
+{
+  const a0 = playerArgv("ffplay", "/tmp/x.ogg", 0);
+  assert.ok(!a0.includes("-ss"), "no -ss at offset 0");
+  assert.deepEqual(a0.slice(0, 4), ["sh", "-c", 'exec "$@"', "sh"]);
+  assert.ok(a0.includes("ffplay"));
+  assert.ok(a0.includes("/tmp/x.ogg"));
+
+  const a20 = playerArgv("ffplay", "/tmp/x.ogg", 20);
+  assert.ok(a20.includes("-ss"), "has -ss at offset 20");
+  assert.ok(a20.includes("20"), "offset as string");
+}
+
+// evictionPlan: keeps newest N, deletes rest.
+{
+  const names = Array.from({ length: 70 }, (_, i) => `dir${i}`);
+  const del = evictionPlan(names, 64);
+  assert.equal(del.length, 6);
+  assert.deepEqual(del, names.slice(64));
+  // Already within limit: nothing deleted.
+  assert.deepEqual(evictionPlan(names.slice(0, 50), 64), []);
+}
+
+// fmtTime.
+{
+  assert.equal(fmtTime(0), "0:00");
+  assert.equal(fmtTime(65), "1:05");
+  assert.equal(fmtTime(600), "10:00");
+  assert.equal(fmtTime(null), "--:--");
+  assert.equal(fmtTime(NaN), "--:--");
+  assert.equal(fmtTime(-5), "0:00");
+}
+
+// cacheRel differs per revision (once-per-Revision claim).
+{
+  const tag = cacheTag(null);
+  assert.equal(tag, "");
+  const r1 = cacheRel(tag, "abc", 1);
+  const r2 = cacheRel(tag, "abc", 2);
+  assert.notEqual(r1, r2, "different rev -> different cache path");
+  assert.ok(r1.includes("abc@1"));
+  assert.ok(r2.includes("abc@2"));
+  // Machine prefix.
+  const mtag = cacheTag("macbook");
+  assert.equal(mtag, "macbook-");
+  assert.ok(cacheRel(mtag, "abc", 1).includes("macbook-abc@1"));
+}
+
+console.log("audio helpers ok");

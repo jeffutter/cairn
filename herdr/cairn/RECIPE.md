@@ -1,6 +1,6 @@
 # Cairn
 
-A side panel for Herdr that shows the Artifacts cairn holds for the focused space's project. It opens on its own when an Artifact is new or gets a new Revision, and renders markdown (with embedded images and diagrams), images, diagrams and comment Threads natively.
+A side panel for Herdr that shows the Artifacts cairn holds for the focused space's project. It opens on its own when an Artifact is new or gets a new Revision, and renders markdown (with embedded images and diagrams), images, diagrams, audio and comment Threads natively.
 
 ![Cairn](preview.png)
 
@@ -14,6 +14,7 @@ A panel in the layout's right column, sharing it with Files and Changes (a Cairn
   - image, svg and mermaid diagram: the picture on a white 1px-bordered rounded tile, scaled to the panel width and never upscaled past its natural size.
   - A diagram that will not render shows its source. An embed that is deleted or cannot be fetched shows "[embedded ID (deleted) or cannot be shown here: alt]" in dim 11px.
   - html: a dim note that bundles are not rendered here.
+  - audio: duration and position text, Play/Pause toggle, Stop, ±10 s skip buttons and a seek Slider. The bar tracks ffplay's real master clock polled every 500 ms; seeking restarts playback at the target offset. When no player is available (remote space, missing ffplay, dead audio device) one dim line says why and the header Open button reaches the web UI player.
 
 ## How it behaves
 
@@ -29,11 +30,12 @@ A panel in the layout's right column, sharing it with Files and Changes (a Cairn
 
 ## Built from
 
-- One mod, `mods/cairn/` (`main.js`, `mod.json` = `{ "place": "none" }`, `cairn.svg` for the tab-bar button). Imports `View, div, image` from `gpui-kit`; `v_flex, h_flex, Scrollbar, TextView` from `gpui-base`; `spaces, panes, focused, exec, appHome, run, theme, settings, notify` from `herdr`; `fs/promises`.
+- One mod, `mods/cairn/` (`main.js`, `mod.json` = `{ "place": "none" }`, `cairn.svg` for the tab-bar button). Imports `View, div, image` from `gpui-kit`; `v_flex, h_flex, Scrollbar, TextView, Slider, SliderTrack, SliderIndicator, SliderThumb, SliderState` from `gpui-base`; `spaces, panes, focused, exec, appHome, run, theme, settings, notify, hc, checking` from `herdr`; `fs/promises`.
 - cairn commands, all run with `exec(bin, args, {cwd, on, timeout: 15000})`: `--json list --limit 200`, `get ID@REV` (markdown source), `--json outline ID@REV` (`path`, `level`, `line`; the 1-based heading line places each Section button, and a failed outline or one without `line` gives no buttons plus a notice), `--json embeds ID@REV` (`line`, `target_id`, `target_revision`, `dangling`, `alt`), `get ID@REV --out DIR` (image and diagram files; a diagram is rendered to `diagram.svg`), `--json comment list ID --all`, `comment add ID[@REV] BODY [--reply THREAD_ID | --section PATH]`, `comment resolve|reopen THREAD_ID` (through `write()`, as the reviewer), `view ID@REV`. The binary is `BINS = ["@cairn@", "cairn"]`: the flake replaces `@cairn@` with a store path; unreplaced, it fails and falls back to `cairn` on PATH.
 - Pictures: Herdr draws no http or data: images (`TextView` ignores them), only `image(path)` for a file under the app folder. Files are fetched to `data/cairn-cache/<id>@<rev>/` once (revisions are immutable). On a remote space the files are copied back as base64 over `exec`. Natural size comes from the PNG header or the svg `width`/`height`/`viewBox`. The loader does not resolve CSS custom properties and cairn's Mermaid SVG colors everything through them, so each `var(--x, fallback)` in a cached svg is replaced by its literal value before drawing.
 - Markdown is split at the embed lines `cairn embeds` reports and at heading lines (`markHeadings`); each heading's text part gets a "+" button whose composer target is `["section", path]` and whose Send is `write(["add", "ID@REV", text, "--section", path])` with REV captured at click time; an embed that shares a line with other text stays in the text (no inline images in Herdr).
 - Layout: a block `{ "id": "cairn", "content": { "mod": "cairn" } }` as a child of the stack `panel-body` in the column `panel`; a tab-bar button that selects it (copy the `tabs` mod's Files and Changes buttons). Shipped layouts and `tabs` are read-only: clone them.
+- Audio: plays the cached file via `hc(["run", "--bg", "--json", "--label", "cairn=audio", "--no-parent", "--", ...playerArgv("ffplay", file, offset)])`. Position comes from `hc(["read", term, "--lines", "5"])` parsed by `parseFfplayClock` (the `X.XX M-A` pattern ffplay prints); falls back to wall-clock elapsed when parsing fails. Stop and pause use `hc(["kill", term])`. Seek is restart-with-`-ss`: kill then re-launch with the offset argument. Duration is probed once per `id@rev` via `ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 <abs>` and memoized. Cache eviction runs after each audio fetch: `ls -1t` lists cache dirs newest-first, entries past the newest 64 are deleted with `rm -rf`. Stray cleanup on init kills any live terminal labelled `cairn=audio` not owned by this view.
 
 ## Watch out
 
@@ -43,6 +45,9 @@ A panel in the layout's right column, sharing it with Files and Changes (a Cairn
 - Only the active space is polled, so an Artifact created while another space is focused does not open the panel.
 - Remote (non-local) spaces: pictures are rendered on the remote (`cairn get --out` into a `mktemp -d`) and copied back as base64 over `exec` into the local cache (`<machine>-<id>@<rev>`); an image over about 6 MB (the 8 MiB `exec` output cap) gets the placeholder. Open is refused.
 - `herdr-app check` does not exercise the layout or a click; open it in the app.
+- ffplay with `-nodisp` ignores keystrokes: `hc keys t space` does not pause it, so Pause means kill-and-hold-position, resumed with `-ss`. Terminals started by the mod die with their parent (`--no-parent` prevents this but they still end when herdr-core exits).
+- The 8 MiB `exec` output cap is why remote bytes are not copied back for audio; remote spaces get Open only.
+- `SliderState` min/max are fixed at creation, so the seek bar carries percent-of-duration (0–100) and the mod converts to seconds on release.
 
 ## Done when
 

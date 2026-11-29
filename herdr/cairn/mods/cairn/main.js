@@ -1,6 +1,6 @@
 import { View, div, image } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, TextView, InputState, Input } from "gpui-base";
-import { spaces, panes, focused, exec, appHome, run, theme, settings, notify, nextCommand } from "herdr";
+import { v_flex, h_flex, Scrollbar, TextView, InputState, Input, Slider, SliderTrack, SliderIndicator, SliderThumb, SliderState } from "gpui-base";
+import { spaces, panes, focused, exec, appHome, run, theme, settings, notify, nextCommand, hc, checking } from "herdr";
 import * as fs from "fs/promises";
 import { Buffer } from "buffer";
 
@@ -142,6 +142,43 @@ function withComments(detail, settled) {
   return { detail: { ...detail, notice: detail.notice ? `${detail.notice} ${msg}` : msg }, threads: [] };
 }
 
+// Audio player helpers (pure; extracted by placement.test.mjs).
+
+function cacheTag(on) { return on ? `${on.replace(/[^\w.-]/g, "_")}-` : ""; }
+function cacheRel(tag, id, rev) { return `${CACHE}/${tag}${id}@${rev}`; }
+
+function parseFfplayClock(text) {
+  const norm = text.replace(/\r/g, "\n");
+  const ms = [...norm.matchAll(/(\d+\.?\d*)\s+M-A/g)];
+  if (ms.length) return parseFloat(ms[ms.length - 1][1]);
+  const dur = /Duration:\s*(\d+):(\d{2}):(\d{2}\.\d+)/.exec(norm);
+  if (dur) return parseInt(dur[1]) * 3600 + parseInt(dur[2]) * 60 + parseFloat(dur[3]);
+  return null;
+}
+
+function playerArgv(bin, file, offset) {
+  const parts = [bin, "-nodisp", "-autoexit"];
+  if (offset > 0) parts.push("-ss", String(offset));
+  parts.push(file);
+  return ["sh", "-c", 'exec "$@"', "sh", ...parts];
+}
+
+function pickPlayer({ remote, hasFfplay }) {
+  if (remote) return { rung: "open", reason: "This space is on another machine." };
+  if (!hasFfplay) return { rung: "open", reason: "No ffplay found; use Open for playback." };
+  return { rung: "ffplay", reason: null };
+}
+
+function evictionPlan(namesSortedNewestFirst, keep) {
+  return namesSortedNewestFirst.slice(keep);
+}
+
+function fmtTime(secs) {
+  if (secs == null || !Number.isFinite(secs)) return "--:--";
+  const s = Math.max(0, Math.floor(secs));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
 // Cairn review panel: lists the Artifacts registered for the active space's project
 // (cairn scopes by the cwd's git project), shows one, and opens itself when an Artifact
 // is new or has a new Revision.
@@ -198,6 +235,28 @@ export default class Cairn extends View {
     });
     this.refresh(cx);
     cx.timer.every(POLL_MS, (cx) => this.refresh(cx));
+    // Audio player state.
+    this.audio = null;   // {id, rev, term, dur, pos, offset, playing, reason, approxSince, file}
+    this.player = null;  // {kind: "ffplay"|"approx"|"open", probedContext: string|null}
+    this.durations = new Map(); // id@rev -> seconds
+    this.seek = SliderState.new({ min: 0, max: 100, step: 1 });
+    this.seek.on("release", (val, cx) => {
+      if (!this.audio?.dur) return;
+      const secs = (Number(val) / 100) * this.audio.dur;
+      cx.spawn(async () => { await this.playFrom(Math.max(0, secs)); });
+    });
+    cx.timer.every(500, (cx) => this.tickAudio(cx));
+    // Stray cleanup: kill any leftover cairn=audio terminals from a previous session.
+    if (!checking()) {
+      cx.spawn(async () => {
+        try {
+          const r = await hc(["ls", "--json"]);
+          for (const t of (JSON.parse(r.stdout).terminals ?? []).filter(x => x.state === "live" && x.labels?.cairn === "audio")) {
+            await hc(["kill", t.address]);
+          }
+        } catch {}
+      });
+    }
   }
 
   // Runs cairn in the active space's folder so project scoping follows the space.
@@ -315,6 +374,7 @@ export default class Cairn extends View {
       if (this.context !== null) this.parked.set(this.context, { seen: this.seen, items: this.items, view: this.view, detail: this.detail, threads: this.threads });
       const s = this.parked.get(context) ?? { seen: null, items: [], view: null, detail: null, threads: [] };
       this.closeComposer();
+      this.killAudio();
       this.context = context; this.seen = s.seen; this.items = s.items; this.view = s.view; this.detail = s.detail; this.threads = s.threads;
     }
     if (!loc.cwd) return;
@@ -336,7 +396,7 @@ export default class Cairn extends View {
   }
 
   reveal(item, loc, context, cx) {
-    if (this.view !== item.id) this.closeComposer();
+    if (this.view !== item.id) { this.closeComposer(); this.killAudio(); }
     this.view = item.id;
     run("layout.select", { stack: PANEL.stack, child: PANEL.child });
     run("layout.resize", { id: PANEL.id, weight: PANEL.weight });
@@ -349,7 +409,7 @@ export default class Cairn extends View {
     if (!item) return;
     const rev = item.latest_revision;
     const comments = settleComments(this.cairn(["--json", "comment", "list", id, "--all"], loc));
-    const detail = { id, rev, kind: item.kind, body: null, parts: null, pic: null };
+    const detail = { id, rev, kind: item.kind, body: null, parts: null, pic: null, file: null, dur: null };
     if (item.kind === "image" || item.kind === "diagram") {
       detail.pic = await this.fetchPic(id, rev, loc).catch(() => null);
       // A diagram that will not render still shows its source.
@@ -376,6 +436,31 @@ export default class Cairn extends View {
         const pic = e && !e.dangling ? await this.fetchPic(e.target_id, e.target_revision, loc).catch(() => null) : null;
         detail.parts.push(e ? { ...p, pic } : p);
       }
+    } else if (item.kind === "audio") {
+      // Probe player once per context; fetch file and get duration.
+      await this.probePlayer(loc).catch(() => {});
+      const rung = pickPlayer({ remote: Boolean(loc.on), hasFfplay: this.player?.kind === "ffplay" });
+      if (rung.rung !== "open") {
+        detail.file = await this.fetchFile(id, rev, loc).catch(() => null);
+        if (detail.file) {
+          detail.dur = await this.getDuration(detail.file.abs);
+          this.evictCache().catch(() => {});
+        }
+      }
+      // Initialize audio state for this artifact (preserves position if same id@rev).
+      if (!this.audio || this.audio.id !== id || this.audio.rev !== rev) {
+        if (this.audio?.term) await this.killTerminal();
+        this.audio = {
+          id, rev,
+          term: null,
+          dur: detail.dur ?? null,
+          pos: 0, offset: 0,
+          playing: false,
+          reason: rung.reason ?? (detail.file ? null : "Could not fetch the audio file."),
+          approxSince: 0,
+          file: detail.file?.abs ?? null,
+        };
+      }
     }
     // Await the Threads before the context check so detail and threads are assigned in one
     // synchronous step; a render between them would pair new parts with stale Threads.
@@ -386,12 +471,10 @@ export default class Cairn extends View {
     this.threads = merged.threads;
   }
 
-  // Returns { path, w, h } for an image or diagram (cairn renders Mermaid itself), cached per
-  // machine and id@rev because revisions are immutable. On another machine the files are
-  // produced there and copied back as base64 over exec (stdout is text, capped at 8 MiB).
-  async fetchPic(id, rev, loc) {
-    const tag = loc.on ? `${loc.on.replace(/[^\w.-]/g, "_")}-` : "";
-    const rel = `${CACHE}/${tag}${id}@${rev}`, dir = `${appHome()}/${rel}`;
+  // Fetches the cached file for id@rev, returning {rel, abs, name}. Shared by fetchPic and audio.
+  async fetchFile(id, rev, loc) {
+    const tag = cacheTag(loc.on);
+    const rel = cacheRel(tag, id, rev), dir = `${appHome()}/${rel}`;
     if (!(await fs.exists(dir))) {
       await fs.mkdir(dir, { recursive: true });
       try {
@@ -399,12 +482,21 @@ export default class Cairn extends View {
         else await this.cairn(["--json", "get", `${id}@${rev}`, "--out", dir], loc);
       } catch (e) { await fs.rmdir(dir).catch(() => {}); throw e; }
     }
-    const file = (await fs.readdir(dir))[0];
-    if (file?.endsWith(".svg")) {
-      const svg = await fs.readFile(`${dir}/${file}`, "utf8");
-      if (svg.includes("var(--")) await fs.writeFile(`${dir}/${file}`, flattenCssVars(svg));
+    const name = (await fs.readdir(dir))[0];
+    return name ? { rel, abs: `${dir}/${name}`, name } : null;
+  }
+
+  // Returns { path, w, h } for an image or diagram (cairn renders Mermaid itself), cached per
+  // machine and id@rev because revisions are immutable. On another machine the files are
+  // produced there and copied back as base64 over exec (stdout is text, capped at 8 MiB).
+  async fetchPic(id, rev, loc) {
+    const f = await this.fetchFile(id, rev, loc);
+    if (!f) return null;
+    if (f.name.endsWith(".svg")) {
+      const svg = await fs.readFile(f.abs, "utf8");
+      if (svg.includes("var(--")) await fs.writeFile(f.abs, flattenCssVars(svg));
     }
-    return file ? { path: `${rel}/${file}`, ...(await naturalSize(`${dir}/${file}`)) } : null;
+    return { path: `${f.rel}/${f.name}`, ...(await naturalSize(f.abs)) };
   }
 
   // Renders the first file of `ref` into a temp dir on the remote machine and writes it to
@@ -417,6 +509,138 @@ export default class Cairn extends View {
     if (nl < 1 || !name) throw new Error("remote cairn produced no file");
     if (r.stdout.length >= 8 * 1024 * 1024 - 1024) throw new Error("image too large to copy from the remote machine");
     await fs.writeFile(`${dir}/${name}`, Buffer.from(r.stdout.slice(nl + 1).replace(/\s+/g, ""), "base64"));
+  }
+
+  // --- Audio player methods ---
+
+  // Probe whether ffplay is available on this machine, once per context.
+  async probePlayer(loc) {
+    if (this.player?.probedContext === this.context) return;
+    let hasFfplay = false;
+    try { const r = await exec("sh", ["-c", "command -v ffplay"], { cwd: loc.cwd, on: loc.on }); hasFfplay = r.code === 0; } catch {}
+    this.player = { kind: pickPlayer({ remote: Boolean(loc.on), hasFfplay }).rung, probedContext: this.context };
+  }
+
+  // Duration via ffprobe, memoized by id@rev (revisions are immutable).
+  async getDuration(abs) {
+    const key = abs;
+    if (this.durations.has(key)) return this.durations.get(key);
+    let dur = null;
+    try {
+      const r = await exec("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", abs]);
+      if (r.code === 0) { const v = parseFloat(r.stdout.trim()); if (Number.isFinite(v)) dur = v; }
+    } catch {}
+    this.durations.set(key, dur);
+    return dur;
+  }
+
+  // Start playback from `offset` seconds. Kills any live terminal first.
+  async playFrom(offset) {
+    if (checking() || !this.audio?.file) return;
+    await this.killTerminal();
+    const bin = this.player?.kind === "ffplay" ? "ffplay" : "ffplay";
+    const argv = playerArgv(bin, this.audio.file, offset || 0);
+    try {
+      const r = await hc(["run", "--bg", "--json", "--label", "cairn=audio", "--no-parent", "--", ...argv]);
+      const addr = JSON.parse(r.stdout).address;
+      this.audio.term = addr;
+      this.audio.offset = offset || 0;
+      this.audio.pos = offset || 0;
+      this.audio.playing = true;
+      this.audio.approxSince = Date.now();
+      this.audio.reason = null;
+    } catch (e) {
+      this.audio.reason = `Could not start player: ${String(e.message ?? e).split("\n")[0]}`;
+      this.audio.playing = false;
+    }
+  }
+
+  async killTerminal() {
+    if (!this.audio?.term) return;
+    try { await hc(["kill", this.audio.term]); } catch {}
+    this.audio.term = null;
+  }
+
+  stopAudio(cx) {
+    if (checking()) return;
+    cx.spawn(async () => {
+      await this.killTerminal();
+      if (this.audio) { this.audio.playing = false; this.audio.pos = 0; }
+    });
+  }
+
+  pauseAudio(cx) {
+    if (checking()) return;
+    const pos = this.audio?.pos ?? 0;
+    cx.spawn(async () => {
+      await this.killTerminal();
+      if (this.audio) { this.audio.playing = false; this.audio.offset = pos; }
+    });
+  }
+
+  seekTo(secs, cx) {
+    if (checking() || !this.audio) return;
+    cx.spawn(async () => { await this.playFrom(Math.max(0, secs)); });
+  }
+
+  // Kill audio when leaving the detail view so sound doesn't follow you out.
+  killAudio() {
+    if (!this.audio?.term) return;
+    const term = this.audio.term;
+    this.audio = null;
+    if (!checking()) { try { hc(["kill", term]); } catch {} }
+  }
+
+  tickAudio(cx) {
+    if (!this.audio?.playing || checking()) return;
+    const a = this.audio;
+    cx.spawn(async (cx) => {
+      try {
+        // Check if terminal is still alive.
+        const gr = await hc(["get", a.term, "--json"]);
+        const info = JSON.parse(gr.stdout);
+        if (info.state !== "live") {
+          // Process ended. If near the end, it finished naturally.
+          if (a.dur != null && a.pos >= a.dur - 0.5) {
+            a.playing = false; a.pos = a.dur;
+          } else {
+            // Extract error reason from screen output.
+            a.playing = false;
+            try {
+              const rr = await hc(["read", a.term, "--lines", "20"]);
+              const lines = rr.stdout.replace(/\r/g, "\n").split("\n").filter(l => l.trim());
+              const errLine = lines.find(l => /SDL_OpenAudio.*Couldn't|audio open failed|Failed to open|No more combinations/i.test(l))
+                ?? lines[lines.length - 1] ?? "Playback stopped unexpectedly.";
+              a.reason = errLine.trim().slice(0, 120);
+            } catch { a.reason = "Playback stopped unexpectedly."; }
+          }
+          cx.notify(); return;
+        }
+        // Read position from ffplay's clock.
+        const rr = await hc(["read", a.term, "--lines", "5"]);
+        const clock = parseFfplayClock(rr.stdout);
+        if (clock != null) a.pos = clock;
+        else a.pos = a.offset + (Date.now() - a.approxSince) / 1000;
+        if (a.dur > 0) this.seek.set_value(Math.min(100, (a.pos / a.dur) * 100));
+        cx.notify();
+      } catch { /* transient hc failure, skip tick */ }
+    });
+  }
+
+  // Evict old cache directories beyond the newest `keep`.
+  async evictCache(keep = 64) {
+    if (checking()) return;
+    try {
+      const dir = `${appHome()}/${CACHE}`;
+      const r = await exec("ls", ["-1t", dir]);
+      if (r.code !== 0) return;
+      const names = r.stdout.split("\n").filter(Boolean);
+      const current = this.audio ? cacheRel(cacheTag(location().on), this.audio.id, this.audio.rev).split("/").pop() : null;
+      for (const name of evictionPlan(names, keep)) {
+        if (name === current) continue;
+        try { await exec("rm", ["-rf", "--", `${dir}/${name}`]); } catch {}
+      }
+    } catch {}
   }
 
   // Opens the artifact in the cairn web UI. `cairn view` prints the URL (honoring CAIRN_URL);
@@ -450,8 +674,44 @@ export default class Cairn extends View {
     return div().flex_none().rounded(6).overflow_hidden().border_1().border_color(t.border).bg("#ffffff").w(w).h(h).child(image(pic.path).flex_none().w(w).h(h));
   }
 
+  audioBlock(t) {
+    const a = this.audio;
+    if (!a) return [div().text_size(11).text_color(t.dim).child("Loading\u2026")];
+    // If there's a reason (no player, remote space, dead device), show it as one dim line.
+    if (a.reason && !a.playing) {
+      return [div().text_size(11).text_color(t.dim).child(a.reason)];
+    }
+    const btn = (id, label, on) => div().id(id).px(7).py(3).rounded(5).cursor_pointer()
+      .text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => on(cx)).child(label);
+    const durStr = fmtTime(a.dur);
+    const posStr = fmtTime(a.pos);
+    return [
+      v_flex().gap(8).p(10).rounded(7).border_1().border_color(t.border)
+        .child(h_flex().gap(8).items_center()
+          .child(div().text_size(12).text_color(t.foreground).child(`${posStr} / ${durStr}`))
+          .child(div().flex_1())
+          .when(!a.playing, (e) => e.child(btn("cairn-audio-play", "\u25B6 Play", (cx) => {
+            cx.spawn(async () => { await this.playFrom(a.offset || 0); });
+          })))
+          .when(a.playing, (e) => e.child(btn("cairn-audio-pause", "\u23F8 Pause", (cx) => { this.pauseAudio(cx); })))
+          .when(a.playing, (e) => e.child(btn("cairn-audio-stop", "\u25A0 Stop", (cx) => { this.stopAudio(cx); })))
+          .child(btn("cairn-audio-back10", "\u221210s", (cx) => { this.seekTo(Math.max(0, a.pos - 10), cx); }))
+          .child(btn("cairn-audio-fwd10", "+10s", (cx) => { this.seekTo(a.pos + 10, cx); })))
+        .child(Slider.new(this.seek).child(
+          SliderTrack.new(this.seek).flex().items_center().h(24).w_full().child(
+            SliderIndicator.new(this.seek)
+              .relative().w_full().h(6).rounded(3).bg(t.input ?? "#e5e7eb")
+              .range_style((fill) => fill.rounded(3).bg(t.solid ?? "#2563eb"))
+              .child(SliderThumb.new(this.seek).size(14).rounded(7).bg(t.solid ?? "#2563eb").ml(-7)))),
+        )
+        .when(a.reason, (e) => e.child(div().text_size(10).text_color(t.dim).child(a.reason))),
+    ];
+  }
+
   open(id, cx) {
     this.closeComposer();
+    this.killAudio();
     this.view = id; this.detail = null; this.threads = []; this.writeError = null;
     const loc = location(), context = this.context;
     cx.spawn(async (cx) => {
@@ -463,7 +723,7 @@ export default class Cairn extends View {
 
   header(t, title, back) {
     return h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
-      .when(back, (e) => e.child(div().id("cairn-back").px(6).py(2).rounded(5).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.closeComposer(); this.view = null; this.detail = null; cx.notify(); }).child("←")))
+      .when(back, (e) => e.child(div().id("cairn-back").px(6).py(2).rounded(5).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.closeComposer(); this.killAudio(); this.view = null; this.detail = null; cx.notify(); }).child("←")))
       .child(div().font_semibold().flex_1().min_w(0).truncate().child(title));
   }
 
@@ -532,6 +792,7 @@ export default class Cairn extends View {
           .when(d && d.kind === "diagram" && !d.pic, (e) => e.child(div().text_size(11).text_color(t.dim).child("Could not render this diagram; showing source.")).child(div().font_family(settings().font_family ?? "JetBrains Mono").text_size(11).child(d.body ?? "")))
           .when(d && d.kind === "image" && !d.pic, (e) => e.child(div().text_color(t.dim).child("Cannot show this image here.")))
           .when(d && d.kind === "html", (e) => e.child(div().text_color(t.dim).child("html bundles are not rendered in this panel (herdr has no web view). Open it in the cairn web UI.")))
+          .when(d && d.kind === "audio", (e) => e.children(this.audioBlock(t)))
           .when(rest.length > 0, (e) => e.child(div().font_semibold().pt(6).border_t(1).border_color(t.border).child("Comments")))
           .children(rest.map((th) => this.threadCard(th, t))))
         .child(Scrollbar.vertical("cairn-doc").absolute().inset_0()),
