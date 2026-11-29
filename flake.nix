@@ -90,6 +90,14 @@
           substituteInPlace $out/mods/cairn/main.js --replace-fail "@cairn@" "${cairn}/bin/cairn"
         '';
 
+        # `${toString true}` yields "1" in Nix (Bool coerces to bash form), but
+        # launchd plist keys need "true"/"false". Render launchd bools through
+        # lib.boolToString here, shared with the check's regression lock below,
+        # so reverting to toString fails the check on both CI legs.
+        renderLaunchdLifecycle = runAtLoad: keepAlive:
+          "RunAtLoad=${lib.boolToString runAtLoad} "
+          + "KeepAlive=${lib.boolToString keepAlive}";
+
         # Evaluate the Home Manager module through real Home Manager and
         # extract the native platform's service facts as plain strings, so one
         # check covers both branches across the CI matrix (each leg touches only
@@ -128,8 +136,9 @@
                 "Restart=${c.systemd.user.services.cairn.Service.Restart} "
                 + "WantedBy=${builtins.head c.systemd.user.services.cairn.Install.WantedBy}"
               else
-                "RunAtLoad=${toString c.launchd.agents.cairn.config.RunAtLoad} "
-                + "KeepAlive=${toString c.launchd.agents.cairn.config.KeepAlive}";
+                renderLaunchdLifecycle
+                  c.launchd.agents.cairn.config.RunAtLoad
+                  c.launchd.agents.cairn.config.KeepAlive;
           in
           {
             inherit cmdline dbEnv lifecycle;
@@ -160,6 +169,13 @@
           # port = 0 plus extraArgs render onto the same command line.
           contains "${overrides.cmdline}" "cairn serve --port 0 --bind 0.0.0.0"
 
+          # Regression lock (runs on every CI leg): launchd bools must render as
+          # plist-style text, never Nix toString's bash "1". It shares the
+          # renderLaunchdLifecycle site the Darwin branch uses above, so a revert
+          # to toString fails this check on Linux and macOS alike.
+          [ "${renderLaunchdLifecycle true true}" = "RunAtLoad=true KeepAlive=true" ] \
+            || fail "launchd lifecycle rendered as bash integers, not plist true/false"
+
           # Platform-specific restart/keepalive parity.
           ${if pkgs.stdenv.hostPlatform.isLinux then ''
             contains "${defaults.lifecycle}" "Restart=always"
@@ -167,6 +183,9 @@
           '' else ''
             contains "${defaults.lifecycle}" "RunAtLoad=true"
             contains "${defaults.lifecycle}" "KeepAlive=true"
+            lifecycle="${defaults.lifecycle}"
+            [ "$lifecycle" = "RunAtLoad=true KeepAlive=true" ] \
+              || fail "unexpected launchd lifecycle '$lifecycle'"
           ''}
 
           touch $out
