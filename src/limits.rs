@@ -7,6 +7,32 @@ pub const MAX_REVISION_BYTES: u64 = 25 * 1024 * 1024;
 pub const MAX_COMMENT_BYTES: u64 = 64 * 1024;
 pub const MAX_BUNDLE_FILES: usize = 200;
 
+/// Maximum channel count for an input audio stream before rejection.
+pub const MAX_AUDIO_CHANNELS: usize = 8;
+/// Maximum declared sample rate (Hz) for an input audio stream before rejection.
+pub const MAX_AUDIO_SAMPLE_RATE: u32 = 384_000;
+
+// Sizing arithmetic for audio stored clips (ADR 0010):
+// storable seconds ≈ MAX_FILE_BYTES * 8 / bitrate_bps.
+// At 64 kbps that is about 21 minutes; at 96 kbps about 14.5 minutes;
+// at 128 kbps about 10.9 minutes. The bitrate knob sets how long a clip
+// cairn will hold, so there is no separate duration constant.
+
+/// Reject implausible audio geometry before any allocation from it.
+pub fn check_audio_geometry(rate_hz: u32, channels: usize) -> Result<(), Error> {
+    if channels > MAX_AUDIO_CHANNELS {
+        return Err(Error::Rejected(format!(
+            "{channels} channels, over the limit of {MAX_AUDIO_CHANNELS} channels"
+        )));
+    }
+    if rate_hz > MAX_AUDIO_SAMPLE_RATE {
+        return Err(Error::Rejected(format!(
+            "sample rate {rate_hz} Hz, over the limit of {MAX_AUDIO_SAMPLE_RATE} Hz"
+        )));
+    }
+    Ok(())
+}
+
 pub fn check_file(size: u64) -> Result<(), Error> {
     if size > MAX_FILE_BYTES {
         return Err(Error::Rejected(format!(

@@ -1,5 +1,6 @@
 pub mod api;
 pub mod artifact;
+pub mod audio;
 pub mod bundle;
 pub mod cli;
 pub mod comments;
