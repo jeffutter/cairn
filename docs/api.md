@@ -34,7 +34,7 @@ Create (`POST /artifacts`, 201) and edit (`PUT /artifacts/{id}`, 200) take `mult
 
 | `meta` field | Applies to | Meaning |
 | --- | --- | --- |
-| `kind` | create, required | `markdown`, `html`, `image` or `diagram`; any other value is a 400 |
+| `kind` | create, required | `markdown`, `html`, `image`, `diagram` or `audio`; any other value is a 400 |
 | `format` | create | `mermaid` or `svg`; required for a diagram and refused otherwise (422); any other value is a 400 |
 | `name` | create | Display name and stored path of a single-file Artifact; defaults to the file part's name, required with several files |
 | `project_root`, `project_name`, `worktree` | create | Scope as the CLI stores it: `project_root` and `worktree` are absolute paths; `project_name` alone is a 400 |
@@ -43,6 +43,8 @@ Create (`POST /artifacts`, 201) and edit (`PUT /artifacts/{id}`, 200) take `mult
 | `role`, `author`, `session` | both | Attribution: `agent` (default) or `reviewer`; author defaults to the role name; no session unless given |
 
 `meta` is optional on edit and refused fields are a 400, as are unknown fields. One file part replaces a single-file Artifact (its stored path is kept); several parts replace an html Bundle whole. A Section edit is a `PUT` with `?section=` and exactly one markdown file part. `DELETE /artifacts/{id}` answers `{ "deleted": [id] }`.
+
+A request body may be at most 102 MiB (the 100 MiB input cap plus room for part headers and `meta`); a larger body is a 422 naming the request limit. Per-file and per-Revision limits are checked on the bytes cairn stores, not on the parts as they arrive, so an audio part up to 100 MiB can be uploaded even though what it converts to must fit the 10 MiB per-file cap. An audio file part is stored under the `name`'s stem plus `.ogg` whatever the part was called; the Kind filter and every error code are unchanged.
 
 Comments are JSON: `POST /artifacts/{id}/comments` takes `{ body, lines?, section?, reply?, revision?, role?, author?, session? }` (`lines` is `a-b` or `a`, as the CLI's `--lines`) and returns the CLI's `comment add` JSON with a 201. `POST /threads/{id}/resolve` and `/reopen` take no body, are idempotent and return the CLI's Thread JSON. The limits and embed validation of [data-model.md](data-model.md) apply to every write, with the same stable error codes: an over-limit file, bad Kind or bad embed is a 422.
 

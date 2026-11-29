@@ -77,13 +77,13 @@ impl Kind {
                     "diagram media type is decided by its format".into(),
                 ));
             }
-            // Audio's allowlist comes with the conversion path (CAI-3); nothing can be
-            // stored as audio until then.
-            Kind::Audio => {
-                return Err(Error::Rejected(
-                    "audio Artifacts are not accepted yet".into(),
-                ));
-            }
+            // An audio Artifact always holds converted Ogg Opus (CAI-4), so
+            // only an Ogg extension describes a stored file. ADR 0010 fixes
+            // the Content-Type as `codecs=opus`: naming vorbis breaks Safari.
+            Kind::Audio => match ext.as_str() {
+                "ogg" | "oga" => Some("audio/ogg; codecs=opus"),
+                _ => None,
+            },
         };
         found.ok_or_else(|| {
             Error::Rejected(format!(
@@ -118,6 +118,10 @@ pub fn infer(path: &str, explicit: Option<Kind>) -> Result<Kind, Error> {
         Some("html") => Ok(Kind::Html),
         Some("png" | "jpg" | "jpeg" | "gif" | "webp") => Ok(Kind::Image),
         Some("mmd") => Ok(Kind::Diagram),
+        // Inputs cairn can decode (CAI-4#1). `.opus`, `.m4a` and `.aac` are not
+        // here on purpose: symphonia has no Opus decoder and the ISO-BMFF/AAC
+        // demuxer is off in Cargo, so they keep failing inference.
+        Some("wav" | "mp3" | "flac" | "ogg" | "oga") => Ok(Kind::Audio),
         Some("svg") => Err(Error::Rejected(
             "`.svg` is ambiguous: pass --kind diagram --format svg".into(),
         )),
@@ -137,8 +141,17 @@ mod tests {
         assert_eq!(infer("x.PNG", None).unwrap(), Kind::Image);
         assert_eq!(infer("x.mmd", None).unwrap(), Kind::Diagram);
         assert_eq!(infer("x.html", None).unwrap(), Kind::Html);
+        for name in ["x.wav", "x.mp3", "x.flac", "x.ogg", "x.oga", "X.WAV"] {
+            assert_eq!(infer(name, None).unwrap(), Kind::Audio, "{name}");
+        }
         assert_eq!(infer("x.svg", None).unwrap_err().exit_code(), 4);
         assert_eq!(infer("x.txt", None).unwrap_err().exit_code(), 4);
+        // Refused inputs stay refused (CAI-4 scope call).
+        for name in ["x.m4a", "x.aac", "x.opus"] {
+            let e = infer(name, None).unwrap_err();
+            assert_eq!(e.exit_code(), 4, "{name}");
+            assert!(e.to_string().contains("cannot infer"), "{name}: {e}");
+        }
         assert_eq!(
             infer("x.txt", Some(Kind::Markdown)).unwrap(),
             Kind::Markdown
@@ -154,11 +167,23 @@ mod tests {
             "text/javascript"
         );
         assert_eq!(Kind::Html.media_type("a.webp").unwrap(), "image/webp");
+        assert_eq!(
+            Kind::Audio.media_type("a.ogg").unwrap(),
+            "audio/ogg; codecs=opus"
+        );
+        assert_eq!(
+            Kind::Audio.media_type("dir/a.OGA").unwrap(),
+            "audio/ogg; codecs=opus"
+        );
         for (k, p) in [
             (Kind::Image, "a.svg"),
             (Kind::Image, "a.html"),
             (Kind::Html, "x.exe"),
             (Kind::Html, "noext"),
+            // A stored audio file is always Ogg; a decoded input never is.
+            (Kind::Audio, "a.wav"),
+            (Kind::Audio, "a.mp3"),
+            (Kind::Audio, "a.opus"),
         ] {
             assert_eq!(k.media_type(p).unwrap_err().exit_code(), 4, "{p}");
         }
@@ -174,12 +199,5 @@ mod tests {
             );
         }
         assert!(Kind::parse("nope").is_err());
-    }
-
-    #[test]
-    fn audio_media_type_is_refused_until_conversion_lands() {
-        let err = Kind::Audio.media_type("a.wav").unwrap_err();
-        assert_eq!(err.exit_code(), 4);
-        assert!(err.to_string().contains("not accepted yet"));
     }
 }

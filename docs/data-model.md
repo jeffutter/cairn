@@ -11,11 +11,11 @@ Terms are defined in [`../GLOSSARY.md`](../GLOSSARY.md). This page is the logica
 
 ## Tables (logical)
 
-**artifacts**: `id`, `kind` (`markdown` | `html` | `image` | `diagram` | `audio`), `format` (diagram only: `mermaid` | `svg`), `name`, `project_name`, `project_root`, `worktree` (the three nullable), `created_at`, `updated_at`. The CHECK constraint in the table pins the stored kinds, and `kind::Kind::parse` gates them again on read; adding a Kind takes a schema migration. Kind and format are fixed at creation. The scope columns are fixed at creation. An Artifact is not owned: any Session may add a Revision.
+**artifacts**: `id`, `kind` (`markdown` | `html` | `image` | `diagram` | `audio`), `format` (diagram only: `mermaid` | `svg`), `name`, `project_name`, `project_root`, `worktree` (the three nullable), `created_at`, `updated_at`. The CHECK constraint in the table pins the stored kinds, and `kind::Kind::parse` gates them again on read; adding a Kind takes a schema migration. Kind and format are fixed at creation. The scope columns are fixed at creation. An Artifact is not owned: any Session may add a Revision. `name` keeps what the submitter passed, including its extension (`recording.wav`); only an audio Artifact's stored path is rewritten (see [Kinds and files](#kinds-and-files)).
 
 **revisions**: `artifact_id`, `number`, `author`, `role` (`agent` | `reviewer`), `session` (nullable), `created_at`. Immutable.
 
-**revision_files**: keyed by (`artifact_id`, `revision`, `path`), with `media_type`, `size`, `sha256`. Markdown, image and diagram Revisions have one file; an html Bundle has one or more.
+**revision_files**: keyed by (`artifact_id`, `revision`, `path`), with `media_type`, `size`, `sha256`. Markdown, image, diagram and audio Revisions have one file; an html Bundle has one or more.
 
 **blobs**: `sha256`, `bytes`. Content-addressed, so Revisions that share an unchanged file share one blob. There is no files-on-disk store ([ADR 0003](adr/0003-store-revisions-as-file-sets-in-sqlite.md)).
 
@@ -33,17 +33,18 @@ Optionally a per-Artifact "last seen" marker for the web UI ([web-ui.md](web-ui.
 | `html` | a Bundle: required `index.html` plus assets at relative paths | `.html`, or a directory |
 | `image` | one | png, jpeg, gif, webp. Never svg. |
 | `diagram` | one | format `mermaid` (`.mmd`) or `svg` |
-| `audio` | one | none yet: cairn refuses an audio submit until the conversion path lands |
+| `audio` | one | `.wav`, `.mp3`, `.flac`, `.ogg` (Vorbis), `.oga`. Always stored as Ogg Opus under the name's stem plus `.ogg`, whatever came in. |
 
 - The Kind is given with `--kind` or inferred from the extension. It is never sniffed from content. Ambiguous input is an error, and `.svg` always needs `--kind diagram --format svg`.
 - A single-page html Artifact is a Bundle of one file. Revisions are full snapshots, so editing a Bundle resubmits the whole Bundle.
-- Media types are checked against an allowlist at submit, by extension and never by content, and stored with each file. `image`: png, jpg/jpeg, gif, webp. `html` Bundle files: html, css, js, json, txt, svg, ico, woff, woff2, png, jpg/jpeg, gif, webp. Anything else is rejected (exit 4).
+- Media types are checked against an allowlist at submit, by extension and never by content, and stored with each file. `image`: png, jpg/jpeg, gif, webp. `html` Bundle files: html, css, js, json, txt, svg, ico, woff, woff2, png, jpg/jpeg, gif, webp. `audio`: ogg, oga, always `audio/ogg; codecs=opus` ([ADR 0010](adr/0010-audio-codec.md): naming vorbis breaks Safari). Anything else is rejected (exit 4).
+- Audio is the one Kind whose stored bytes are not the submitted bytes: the clip is decoded, resampled to 48 kHz and re-encoded to Ogg Opus at 64 kbps before it is checked and stored ([ADR 0010](adr/0010-audio-codec.md)). The checks therefore run after conversion, in `bundle::prepare`, which every transport goes through.
 - Mermaid: the source is validated by rendering it with Pele at submit; invalid source is rejected with Pele's error code and message. Only the source is stored; SVG is derived on demand and not cached ([ADR 0002](adr/0002-render-mermaid-server-side-with-pele.md)). Raw SVG gets at most a well-formedness check, and neither format is sanitised on the server, because containment is the untrusted origin ([web-ui.md](web-ui.md#untrusted-content)).
 - Diagrams render with fixed light-neutral Pele variables (links and images off, options never author-supplied) on a light background. Dark-mode diagrams are deferred; D2 and Excalidraw are wanted later and need only a new renderer, since `format` is an open attribute.
 
 ### Limits
 
-Hard-coded constants, not configuration: 10 MiB per file, 25 MiB per Revision, 200 files per Bundle. An over-limit submit is rejected, naming the limit. There is no total cap, no retention and no expiry. The embedded Mermaid engine runs under fixed limits too: 64 MiB heap, 1 MiB stack and 5 s per render; hitting one is a rejection (exit 4), and the engine is rebuilt for the next render. Audio conversion stores only the encoded Ogg Opus result, subject to the same 10 MiB per-file cap; at 64 kbps that bounds a clip to about 21 minutes, at 96 kbps about 14.5 minutes.
+Hard-coded constants, not configuration: 10 MiB per file, 25 MiB per Revision, 200 files per Bundle. An over-limit submit is rejected, naming the limit. There is no total cap, no retention and no expiry. The embedded Mermaid engine runs under fixed limits too: 64 MiB heap, 1 MiB stack and 5 s per render; hitting one is a rejection (exit 4), and the engine is rebuilt for the next render. A single submitted file may be at most 100 MiB, which is a transport bound rather than a storage one: it exists so a WAV larger than the per-file cap can arrive and be converted down (CAI-4). For audio the submitted size and the stored size differ; every limit above applies to what is stored. An audio clip is kept as Ogg Opus at 64 kbps under the same 10 MiB per-file cap, which bounds a stored clip to about 21 minutes.
 
 ## Markdown embeds
 

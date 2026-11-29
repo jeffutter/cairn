@@ -80,6 +80,11 @@ pub fn read_dir(root: &Path) -> Result<Input, Error> {
 /// name on submit, the previous path on edit). `format` is required for a
 /// diagram and rejected for every other Kind. A diagram is checked here
 /// (Mermaid is rendered, SVG parsed), so a bad one never reaches storage.
+///
+/// This is the one place that decides what gets stored, so it is also where
+/// audio is converted: every transport reaches it through `artifact::submit`
+/// or `artifact::edit`. The size checks therefore run on the bytes cairn
+/// keeps, not on what was uploaded.
 pub fn prepare(
     kind: Kind,
     format: Option<Format>,
@@ -121,6 +126,12 @@ pub fn prepare(
             }
         }
     }
+    // Audio is turned into its stored Ogg Opus file before any size check, so
+    // the loop below sees only real files with no Kind-specific branch.
+    if kind == Kind::Audio {
+        let f = files.pop().expect("checked to be exactly one file");
+        files.push(convert_audio(f)?);
+    }
     let mut total: u64 = 0;
     let mut out: Vec<FileInput> = Vec::with_capacity(files.len());
     for f in files {
@@ -152,6 +163,38 @@ pub fn prepare(
         ));
     }
     Ok(out)
+}
+
+/// Decode one submitted audio file into the Ogg Opus file cairn stores
+/// (ADR 0010 pipeline). The input cap is checked here rather than at the
+/// door, so a CLI submit and an HTTP upload are refused with one message.
+fn convert_audio(f: RawFile) -> Result<RawFile, Error> {
+    limits::check_audio_input(f.bytes.len() as u64)?;
+    let bytes = crate::audio::convert(&f.bytes, &crate::audio::Options::default())?;
+    Ok(RawFile {
+        path: ogg_path(&f.path),
+        bytes,
+    })
+}
+
+/// The stored path for audio: the given path with its extension replaced by
+/// `.ogg`, whichever container came in. Keeping the name stable across
+/// Revisions matters on edit, where it is read back from the previous
+/// Revision (`artifact::EditPlan`).
+fn ogg_path(path: &str) -> String {
+    let (dir, file) = match path.rsplit_once('/') {
+        Some((d, f)) => (Some(d), f),
+        None => (None, path),
+    };
+    // A dot at position 0 starts a hidden name, not an extension.
+    let stem = match file.rfind('.') {
+        Some(0) | None => file,
+        Some(i) => &file[..i],
+    };
+    match dir {
+        Some(d) => format!("{d}/{stem}.ogg"),
+        None => format!("{stem}.ogg"),
+    }
 }
 
 #[cfg(test)]
@@ -222,5 +265,129 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(e.exit_code(), 4);
+    }
+
+    fn one(path: &str, bytes: Vec<u8>) -> Input {
+        Input {
+            files: vec![RawFile {
+                path: path.into(),
+                bytes,
+            }],
+            dir: false,
+        }
+    }
+
+    #[test]
+    fn audio_is_stored_as_one_ogg_file() {
+        let wav = crate::audio::sine_wav(48_000, 2, 1.0);
+        let files = prepare(
+            Kind::Audio,
+            None,
+            one("recording.wav", wav.clone()),
+            "recording.wav",
+        )
+        .unwrap();
+        assert_eq!(files.len(), 1);
+        // The submitted extension never survives: what is stored is Ogg (CAI-4#8).
+        assert_eq!(files[0].path, "recording.ogg");
+        assert_eq!(files[0].media_type, "audio/ogg; codecs=opus");
+        assert_ne!(files[0].bytes.len(), wav.len());
+        assert!(files[0].bytes.starts_with(b"OggS"), "not an Ogg stream");
+        assert!(
+            (files[0].bytes.len() as u64) < wav.len() as u64,
+            "conversion did not shrink the clip"
+        );
+    }
+
+    #[test]
+    fn audio_input_above_the_per_file_limit_is_accepted() {
+        // 11 MiB of PCM, over MAX_FILE_BYTES but well inside the input cap.
+        // Before CAI-4 this failed in read_input on the submitted size.
+        let secs = 11.0 * 1024.0 * 1024.0 / (48_000.0 * 2.0 * 2.0);
+        let wav = crate::audio::sine_wav(48_000, 2, secs);
+        assert!(wav.len() as u64 > limits::MAX_FILE_BYTES);
+        let files = prepare(Kind::Audio, None, one("big.wav", wav), "big.wav").unwrap();
+        assert_eq!(files[0].path, "big.ogg");
+        assert!((files[0].bytes.len() as u64) <= limits::MAX_FILE_BYTES);
+    }
+
+    #[test]
+    fn audio_input_above_the_cap_names_the_cap() {
+        // Nothing decodes here, so the bytes only have to be long enough.
+        let big = vec![0u8; limits::MAX_AUDIO_INPUT_BYTES as usize + 1];
+        let e = prepare(Kind::Audio, None, one("huge.wav", big), "huge.wav")
+            .err()
+            .unwrap();
+        assert_eq!(e.exit_code(), 4);
+        let msg = e.to_string();
+        assert!(msg.contains("100 MiB"), "{msg}");
+        assert!(
+            msg.contains(&(limits::MAX_AUDIO_INPUT_BYTES + 1).to_string()),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn opus_input_surfaces_converts_rejection() {
+        // cairn's own output cannot be re-encoded (no Opus decoder): the error
+        // must reach the caller rather than panic or store garbage.
+        let opus = crate::audio::convert(
+            &crate::audio::sine_wav(48_000, 2, 0.5),
+            &crate::audio::Options::default(),
+        )
+        .unwrap();
+        let e = prepare(Kind::Audio, None, one("again.ogg", opus), "again.ogg")
+            .err()
+            .unwrap();
+        assert_eq!(e.exit_code(), 4);
+        assert!(
+            e.to_string().contains("Ogg Opus input is not supported"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn undecodable_audio_is_rejected() {
+        let e = prepare(
+            Kind::Audio,
+            None,
+            one("bad.wav", b"not audio".to_vec()),
+            "bad.wav",
+        )
+        .err()
+        .unwrap();
+        assert_eq!(e.exit_code(), 4);
+    }
+
+    #[test]
+    fn audio_directory_is_rejected() {
+        let e = prepare(
+            Kind::Audio,
+            None,
+            Input {
+                files: vec![raw("a.wav", "x")],
+                dir: true,
+            },
+            "a.wav",
+        )
+        .err()
+        .unwrap();
+        assert_eq!(e.exit_code(), 4);
+        assert!(e.to_string().contains("single file"));
+    }
+
+    #[test]
+    fn ogg_paths_keep_the_name_and_the_directory() {
+        for (from, want) in [
+            ("recording.wav", "recording.ogg"),
+            ("recording.MP3", "recording.ogg"),
+            ("a/b.flac", "a/b.ogg"),
+            ("noext", "noext.ogg"),
+            ("a/x", "a/x.ogg"),
+            (".hidden", ".hidden.ogg"),
+            ("tone.ogg", "tone.ogg"),
+        ] {
+            assert_eq!(ogg_path(from), want, "{from}");
+        }
     }
 }

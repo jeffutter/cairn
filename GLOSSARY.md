@@ -4,7 +4,7 @@
 Something an Agent submits for a Reviewer to read and discuss. It has a stable identity; its current content is its latest Revision.
 
 **Kind**
-The category an Artifact belongs to: markdown, html, image, or diagram. A diagram also has a format (mermaid or svg). Fixed when the Artifact is created.
+The category an Artifact belongs to: markdown, html, image, diagram, or audio. A diagram also has a format (mermaid or svg). Fixed when the Artifact is created.
 
 **Revision**
 An immutable, complete version of an Artifact's content, produced by each edit. Numbered 1, 2, 3 within its Artifact. Revisions are never changed after creation.

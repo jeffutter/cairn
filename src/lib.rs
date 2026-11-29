@@ -28,15 +28,18 @@ use output::{Deleted, FileEntry, Files, Format, Listing, emit};
 
 /// Read a submitted path: a file, a directory (a Bundle) or `-` for stdin.
 /// A single file is returned under its own file name, or `-` for stdin.
+///
+/// Only the coarse transport ceiling is applied here. The per-file and
+/// per-Revision limits are decided in `bundle::prepare`, on the bytes cairn
+/// actually stores: an audio submit arrives bigger than what it becomes.
 fn read_input(path: &str) -> Result<bundle::Input, Error> {
     let io = |e: std::io::Error| Error::Usage(format!("cannot read {path}: {e}"));
     if path == "-" {
         let mut buf = Vec::new();
         std::io::stdin()
-            .take(limits::MAX_FILE_BYTES + 1)
+            .take(limits::MAX_AUDIO_INPUT_BYTES + 1)
             .read_to_end(&mut buf)
             .map_err(io)?;
-        limits::check_file(buf.len() as u64)?;
         return Ok(bundle::Input {
             files: vec![bundle::RawFile {
                 path: "-".into(),
@@ -49,7 +52,9 @@ fn read_input(path: &str) -> Result<bundle::Input, Error> {
     if meta.is_dir() {
         return bundle::read_dir(std::path::Path::new(path));
     }
-    limits::check_file(meta.len())?;
+    // Reading it all would be worse than refusing it: this is the same check
+    // prepare runs, made from metadata so a huge file is never buffered.
+    limits::check_audio_input(meta.len())?;
     let file_name = std::path::Path::new(path)
         .file_name()
         .and_then(|n| n.to_str())
@@ -359,7 +364,10 @@ pub fn run(command: Command, ctx: &Context, fmt: Format) -> Result<u8, Error> {
                     .map(|_| 0);
             }
             let (kind, files) = artifact::get_files(&conn, &id, rev)?;
-            if matches!(kind, kind::Kind::Html | kind::Kind::Image) {
+            if matches!(
+                kind,
+                kind::Kind::Html | kind::Kind::Image | kind::Kind::Audio
+            ) {
                 if section.is_some() {
                     return Err(Error::Usage("--section is for markdown Artifacts".into()));
                 }
@@ -393,7 +401,7 @@ pub fn run(command: Command, ctx: &Context, fmt: Format) -> Result<u8, Error> {
                 }
             } else if out.is_some() {
                 return Err(Error::Usage(format!(
-                    "--out is for image, html and diagram Artifacts, not {}",
+                    "--out is for image, html, diagram and audio Artifacts, not {}",
                     kind.as_str()
                 )));
             }

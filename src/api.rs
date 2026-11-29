@@ -44,10 +44,12 @@ const MAX_LIMIT: i64 = 200;
 /// Default and ceiling, in seconds, of `GET .../comments?wait=`.
 const DEFAULT_WAIT_SECS: u64 = 60;
 const MAX_WAIT_SECS: u64 = 300;
-/// Body limit of the multipart routes: the per-Revision limit plus room for
-/// part headers and `meta`, so an over-limit upload reaches the core check
-/// (422 `rejected_input`) instead of the extractor's 413.
-const MAX_UPLOAD_BYTES: usize = limits::MAX_REVISION_BYTES as usize + 2 * 1024 * 1024;
+/// Body limit of the multipart routes: the audio input cap plus room for
+/// part headers and `meta`, so an over-cap upload reaches the core check
+/// (422 `rejected_input`) instead of the extractor's 413. It is a transport
+/// ceiling, not a storage limit: what gets stored is bounded by
+/// `limits::MAX_FILE_BYTES` after conversion.
+const MAX_UPLOAD_BYTES: usize = limits::MAX_AUDIO_INPUT_BYTES as usize + 2 * 1024 * 1024;
 
 // --- errors -------------------------------------------------------------------
 
@@ -253,7 +255,7 @@ fn absolute(name: &str, p: &str) -> Result<(), Error> {
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct ListParams {
-    /// `markdown`, `html`, `image` or `diagram`.
+    /// `markdown`, `html`, `image`, `diagram` or `audio`.
     kind: Option<String>,
     /// Latest Revision made in this Session.
     session: Option<String>,
@@ -289,7 +291,7 @@ impl ListParams {
             .map(|k| {
                 Kind::parse(k).map_err(|_| {
                     Error::Usage(format!(
-                        "unknown kind {k:?}: use markdown, html, image or diagram"
+                        "unknown kind {k:?}: use markdown, html, image, diagram or audio"
                     ))
                 })
             })
@@ -631,7 +633,7 @@ async fn list_comments(
 #[derive(Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 struct WriteMeta {
-    /// Create only, required: `markdown`, `html`, `image` or `diagram`.
+    /// Create only, required: `markdown`, `html`, `image`, `diagram` or `audio`.
     kind: Option<String>,
     /// Create only, required for a diagram and refused otherwise: `mermaid` or `svg`.
     format: Option<String>,
@@ -703,8 +705,9 @@ impl WriteMeta {
 
 /// A parsed multipart write: the optional `meta` part and one file per other
 /// part, the part name being the stored path (so a file cannot be named
-/// `meta`). Per-file, per-Revision and file-count limits are enforced while
-/// reading, so an over-limit upload fails early with `rejected_input`.
+/// `meta`). Only the transport ceiling is applied while reading, because an
+/// audio part is bigger than what it becomes; the per-file and per-Revision
+/// limits run on the stored bytes in `bundle::prepare`.
 struct Upload {
     meta: Option<WriteMeta>,
     files: Vec<RawFile>,
@@ -713,8 +716,8 @@ struct Upload {
 fn multipart_error(e: MultipartError) -> Error {
     if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
         Error::Rejected(format!(
-            "request body is over the per-Revision limit of {} bytes",
-            limits::MAX_REVISION_BYTES
+            "request body is over the {} byte request limit",
+            MAX_UPLOAD_BYTES
         ))
     } else {
         Error::Usage(e.body_text())
@@ -729,7 +732,6 @@ impl<S: Send + Sync> FromRequest<S> for Upload {
             .map_err(|e| Error::Usage(e.body_text()))?;
         let mut meta: Option<WriteMeta> = None;
         let mut files: Vec<RawFile> = Vec::new();
-        let mut total: u64 = 0;
         while let Some(field) = mp.next_field().await.map_err(multipart_error)? {
             let name = field
                 .name()
@@ -746,9 +748,7 @@ impl<S: Send + Sync> FromRequest<S> for Upload {
                 );
                 continue;
             }
-            limits::check_file(bytes.len() as u64)?;
-            total += bytes.len() as u64;
-            limits::check_revision(total)?;
+            limits::check_audio_input(bytes.len() as u64)?;
             limits::check_bundle_files(files.len() + 1)?;
             files.push(RawFile {
                 path: name,
@@ -804,7 +804,7 @@ struct Deleted {
 fn kind_from_meta(k: &str) -> Result<Kind, Error> {
     Kind::parse(k).map_err(|_| {
         Error::Usage(format!(
-            "unknown kind {k:?}: use markdown, html, image or diagram"
+            "unknown kind {k:?}: use markdown, html, image, diagram or audio"
         ))
     })
 }
@@ -2133,6 +2133,156 @@ mod tests {
                 .await;
             assert_eq!(st, StatusCode::OK);
         }
+    }
+
+    /// A WAV bigger than the old per-file limit has to get in through the
+    /// multipart route (CAI-4#3) and come back out as one Ogg Opus file
+    /// whose stored size is the converted one (CAI-4#8).
+    #[tokio::test]
+    async fn create_audio_converts_on_post_and_put() {
+        let f = Fixture::new();
+        // 11 MiB of 48 kHz stereo PCM: over MAX_FILE_BYTES, under the cap.
+        let wav = crate::audio::sine_wav(48_000, 2, 11.0 * 1024.0 * 1024.0 / 192_000.0);
+        assert!(
+            wav.len() as u64 > limits::MAX_FILE_BYTES,
+            "fixture is only {} bytes",
+            wav.len()
+        );
+        let (st, r) = f
+            .upload(
+                "POST",
+                "/api/v1/artifacts",
+                Some(r#"{"kind":"audio","name":"recording.wav"}"#),
+                &[("part", &wav[..])],
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{r}");
+        let id = r["id"].as_str().unwrap().to_string();
+
+        let conn = db::open(&f.db).unwrap();
+        let rows: Vec<(String, String, i64)> = conn
+            .prepare(
+                "SELECT path, media_type, size FROM revision_files WHERE artifact_id = ?1 ORDER BY path",
+            )
+            .unwrap()
+            .query_map([id.clone()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "recording.ogg");
+        assert_eq!(rows[0].1, "audio/ogg; codecs=opus");
+        let stored = artifact::get_file(&conn, &id, 1, "recording.ogg")
+            .unwrap()
+            .expect("stored file");
+        assert_eq!(rows[0].2 as usize, stored.bytes.len());
+        assert_ne!(stored.bytes.len(), wav.len());
+        assert!(stored.bytes.starts_with(b"OggS"));
+        drop(conn);
+
+        // An edit converts the same way, from any part name, and leaves the
+        // stored path alone.
+        let again = crate::audio::sine_wav(48_000, 2, 0.5);
+        let (st, r) = f
+            .upload(
+                "PUT",
+                &format!("/api/v1/artifacts/{id}"),
+                None,
+                &[("other.wav", &again[..])],
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        let conn = db::open(&f.db).unwrap();
+        let path: String = conn
+            .query_row(
+                "SELECT path FROM revision_files WHERE artifact_id = ?1 AND revision = 2",
+                [id.clone()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(path, "recording.ogg");
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM revision_files WHERE artifact_id = ?1 AND revision = 2",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    /// The refusal must read exactly like the CLI's exit 4 (CAI-4#3).
+    #[tokio::test]
+    async fn create_audio_over_the_input_cap_reuses_the_cli_message() {
+        let f = Fixture::new();
+        let big = vec![0u8; limits::MAX_AUDIO_INPUT_BYTES as usize + 1];
+        let (st, r) = f
+            .upload(
+                "POST",
+                "/api/v1/artifacts",
+                Some(r#"{"kind":"audio","name":"huge.wav"}"#),
+                &[("part", &big[..])],
+            )
+            .await;
+        is_problem(&(st, r.clone()), 422, "rejected_input");
+        let want = limits::check_audio_input(big.len() as u64)
+            .expect_err("over the cap")
+            .to_string();
+        assert_eq!(r["detail"].as_str().unwrap(), want);
+        assert!(want.contains("100 MiB"), "{want}");
+        assert_eq!(
+            f.json("/api/v1/artifacts?limit=200").await["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0,
+            "an over-cap upload stored something"
+        );
+    }
+
+    /// A body past even the transport ceiling never reaches the core check.
+    #[tokio::test]
+    async fn a_body_above_the_transport_ceiling_names_that_ceiling() {
+        let f = Fixture::new();
+        let big = vec![0u8; MAX_UPLOAD_BYTES + 1];
+        let (st, r) = f
+            .upload(
+                "POST",
+                "/api/v1/artifacts",
+                Some(r#"{"kind":"audio","name":"huge.wav"}"#),
+                &[("part", &big[..])],
+            )
+            .await;
+        is_problem(&(st, r.clone()), 422, "rejected_input");
+        assert!(
+            r["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{MAX_UPLOAD_BYTES} byte request limit")),
+            "{r}"
+        );
+    }
+
+    #[tokio::test]
+    async fn identical_audio_submits_share_one_blob() {
+        let f = Fixture::new();
+        let wav = crate::audio::sine_wav(48_000, 2, 0.5);
+        for _ in 0..2 {
+            let (st, r) = f
+                .upload(
+                    "POST",
+                    "/api/v1/artifacts",
+                    Some(r#"{"kind":"audio","name":"t.wav"}"#),
+                    &[("part", &wav[..])],
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "{r}");
+        }
+        let conn = db::open(&f.db).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "conversion is not deterministic within a build");
     }
 
     #[tokio::test]

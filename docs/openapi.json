@@ -15,7 +15,7 @@
           {
             "name": "kind",
             "in": "query",
-            "description": "`markdown`, `html`, `image` or `diagram`.",
+            "description": "`markdown`, `html`, `image`, `diagram` or `audio`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -2106,7 +2106,7 @@
               "string",
               "null"
             ],
-            "description": "Create only, required: `markdown`, `html`, `image` or `diagram`."
+            "description": "Create only, required: `markdown`, `html`, `image`, `diagram` or `audio`."
           },
           "name": {
             "type": [

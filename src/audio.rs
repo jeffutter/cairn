@@ -829,54 +829,64 @@ fn probe_symphonia(bytes: &[u8]) -> Option<Meta> {
 }
 
 // ---------------------------------------------------------------------------
+// Test fixtures
+// ---------------------------------------------------------------------------
+
+// Shared by this crate's unit tests (bundle, api) so a synthetic clip is
+// written one way. Integration tests use the committed fixtures under
+// tests/fixtures instead; nothing here reaches the binary.
+
+/// RIFF/WAVE header for a PCM s16le stream of `data_bytes` bytes.
+#[cfg(test)]
+pub(crate) fn wav_header(data_bytes: usize, channels: usize, rate: u32) -> Vec<u8> {
+    let mut w = Vec::with_capacity(44 + data_bytes);
+    // RIFF header
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data_bytes as u32).to_le_bytes());
+    w.extend_from_slice(b"WAVE");
+    // fmt chunk
+    w.extend_from_slice(b"fmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    w.extend_from_slice(&(channels as u16).to_le_bytes());
+    w.extend_from_slice(&rate.to_le_bytes());
+    let byte_rate = rate * channels as u32 * 2;
+    w.extend_from_slice(&byte_rate.to_le_bytes());
+    let block_align = (channels * 2) as u16;
+    w.extend_from_slice(&block_align.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    // data chunk
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+    w
+}
+
+/// Generate a sine wave WAV file (RIFF/WAVE s16le).
+#[cfg(test)]
+pub(crate) fn sine_wav(rate: u32, channels: usize, secs: f64) -> Vec<u8> {
+    let samples_per_channel = (rate as f64 * secs) as usize;
+    let total_samples = samples_per_channel * channels;
+    let data_size = total_samples * 2; // 16-bit
+
+    let mut w = wav_header(data_size, channels, rate);
+
+    for i in 0..samples_per_channel {
+        let t = i as f64 / rate as f64;
+        let val = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.5 * 32767.0) as i16;
+        for _ch in 0..channels {
+            w.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    w
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// RIFF/WAVE header for a PCM s16le stream of `data_bytes` bytes.
-    fn wav_header(data_bytes: usize, channels: usize, rate: u32) -> Vec<u8> {
-        let mut w = Vec::with_capacity(44 + data_bytes);
-        // RIFF header
-        w.extend_from_slice(b"RIFF");
-        w.extend_from_slice(&(36 + data_bytes as u32).to_le_bytes());
-        w.extend_from_slice(b"WAVE");
-        // fmt chunk
-        w.extend_from_slice(b"fmt ");
-        w.extend_from_slice(&16u32.to_le_bytes());
-        w.extend_from_slice(&1u16.to_le_bytes()); // PCM format
-        w.extend_from_slice(&(channels as u16).to_le_bytes());
-        w.extend_from_slice(&rate.to_le_bytes());
-        let byte_rate = rate * channels as u32 * 2;
-        w.extend_from_slice(&byte_rate.to_le_bytes());
-        let block_align = (channels * 2) as u16;
-        w.extend_from_slice(&block_align.to_le_bytes());
-        w.extend_from_slice(&16u16.to_le_bytes());
-        // data chunk
-        w.extend_from_slice(b"data");
-        w.extend_from_slice(&(data_bytes as u32).to_le_bytes());
-        w
-    }
-
-    /// Generate a sine wave WAV file (RIFF/WAVE s16le).
-    fn sine_wav(rate: u32, channels: usize, secs: f64) -> Vec<u8> {
-        let samples_per_channel = (rate as f64 * secs) as usize;
-        let total_samples = samples_per_channel * channels;
-        let data_size = total_samples * 2; // 16-bit
-
-        let mut w = wav_header(data_size, channels, rate);
-
-        for i in 0..samples_per_channel {
-            let t = i as f64 / rate as f64;
-            let val = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.5 * 32767.0) as i16;
-            for _ch in 0..channels {
-                w.extend_from_slice(&val.to_le_bytes());
-            }
-        }
-        w
-    }
 
     /// A quiet sine WAV carrying one 20 ms 3 kHz pip whose LAST sample is the
     /// clip's last sample, shifted back `shift_back` frames. Content landing in

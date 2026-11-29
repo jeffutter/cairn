@@ -1,13 +1,12 @@
 ---
 source: src/skill.rs
-assertion_line: 389
 expression: generate()
 ---
 ---
 name: cairn
 description: Submit documents, diagrams, images and html pages to cairn for human review, and read and answer the reviewer's Comments. Use when you want a human to review or comment on something you produced.
 cairn_version: 0.2.1
-hash: ddae57722ff2a96f4e0b7b37c7fb416f87265e29c1606c8f13d72aa83beecdaf
+hash: 572f3572317ff3b1c98e3c3b8a1f3e79fdc1504d049b1eea27b52024c211d615
 ---
 
 # cairn
@@ -52,10 +51,12 @@ Cairn infers the Kind from the file extension. When submitting from stdin, pass 
 - `image`: a picture file. Submit it alone, then embed it in markdown.
 - `diagram`: Mermaid (`.mmd`) or SVG source. Pass `--format svg` for SVG. Cairn rejects invalid Mermaid with exit 4.
 - `html`: a single `.html` file or a directory with an `index.html`. Use it for an interactive page or a rendered report.
+- `audio`: a clip (`.wav`, `.mp3`, `.flac`, `.ogg`). Cairn re-encodes it to Ogg Opus before storing, so the Artifact is one `.ogg` whatever you submitted. Retrieve it with `get --out`.
 
 ```sh
 cairn submit diagram.mmd
 cairn submit shot.png
+cairn submit recording.wav
 cairn submit - --kind markdown --name notes
 ```
 
@@ -164,7 +165,7 @@ cairn get [OPTIONS] <TARGET>
 
 - `<TARGET>`: `abc123` or `abc123@2`; defaults to the latest Revision
 - `--section <SECTION>`: Print only this markdown Section ("A > B", children included)
-- `--out <OUT>`: Directory to write an image or html Artifact's files into, or a diagram's rendered diagram.svg
+- `--out <OUT>`: Directory to write an image, html or audio Artifact's files into, or a diagram's rendered diagram.svg
 - `--render`: Print a diagram Artifact as SVG (mermaid is rendered; svg is printed as stored)
 
 #### `cairn view`

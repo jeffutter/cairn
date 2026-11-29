@@ -3381,3 +3381,267 @@ mod output_format {
         assert!(is_json(&String::from_utf8(o.stderr).unwrap()));
     }
 }
+
+mod audio {
+    use super::cairn;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+
+    fn run(db: &Path, args: &[&str]) -> std::process::Output {
+        let mut c = cairn();
+        for v in [
+            "CAIRN_ROLE",
+            "CAIRN_AGENT",
+            "CAIRN_SESSION",
+            "CLAUDE_CODE_SESSION_ID",
+            "CAIRN_DB",
+            "CAIRN_PROJECT",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+        ] {
+            c.env_remove(v);
+        }
+        c.current_dir(std::env::temp_dir());
+        c.arg("--db").arg(db).args(args);
+        c.output().unwrap()
+    }
+
+    fn code(db: &Path, args: &[&str]) -> Option<i32> {
+        run(db, args).status.code()
+    }
+
+    fn ok(db: &Path, args: &[&str]) -> serde_json::Value {
+        let o = run(db, args);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_slice(&o.stdout).unwrap()
+    }
+
+    fn s(p: &Path) -> &str {
+        p.to_str().unwrap()
+    }
+
+    /// A RIFF/WAVE PCM s16le clip, so the CLI tests can hand cairn a `.wav`
+    /// without committing 384 KB of it. The samples are a quiet square wave:
+    /// `audio::convert` refuses a file that is all silence.
+    fn wav(secs: f64, rate: u32) -> Vec<u8> {
+        let n = (rate as f64 * secs) as usize;
+        let data = n * 2;
+        let mut w = Vec::with_capacity(44 + data);
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + data as u32).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes()); // mono
+        w.extend_from_slice(&rate.to_le_bytes());
+        w.extend_from_slice(&(rate * 2).to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(data as u32).to_le_bytes());
+        for i in 0..n {
+            let v: i16 = if i % 32 < 16 { 3000 } else { -3000 };
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        w
+    }
+
+    fn stdin_bytes(db: &Path, args: &[&str], bytes: &[u8]) -> std::process::Output {
+        let mut child = cairn()
+            .arg("--db")
+            .arg(db)
+            .arg("submit")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // An over-cap input makes the child exit mid-read; a broken pipe here is
+        // the point, and callers assert on the exit code.
+        let _ = child.stdin.take().unwrap().write_all(bytes);
+        child.wait_with_output().unwrap()
+    }
+
+    fn stored(db: &Path, id: &str) -> (String, Vec<(String, String, i64)>) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let kind: String = conn
+            .query_row("SELECT kind FROM artifacts WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut st = conn
+            .prepare(
+                "SELECT f.path, f.media_type, f.size FROM revision_files f
+                 JOIN blobs b ON b.sha256 = f.sha256
+                 WHERE f.artifact_id = ?1 AND f.revision = 1 ORDER BY f.path",
+            )
+            .unwrap();
+        let files = st
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        (kind, files)
+    }
+
+    /// CAI-4#1: each accepted extension infers Kind audio with no `--kind`.
+    #[test]
+    fn submit_infers_audio_from_each_extension() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("c.db");
+        let cases: [(&str, &[u8]); 4] = [
+            ("tone.wav", &wav(1.0, 48_000)),
+            ("tone.mp3", include_bytes!("fixtures/tone.mp3")),
+            ("tone.flac", include_bytes!("fixtures/tone.flac")),
+            ("tone.ogg", include_bytes!("fixtures/tone.ogg")),
+        ];
+        for (name, bytes) in cases {
+            let p = d.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            let r = ok(&db, &["submit", s(&p)]);
+            let id = r["id"].as_str().unwrap().to_string();
+            let (kind, files) = stored(&db, &id);
+            assert_eq!(kind, "audio", "{name} did not infer audio");
+            assert_eq!(files.len(), 1, "{name} stored {} files", files.len());
+            assert_eq!(files[0].0, "tone.ogg", "{name} path");
+            assert_eq!(files[0].1, "audio/ogg; codecs=opus", "{name} media type");
+            assert_ne!(
+                files[0].2 as usize,
+                bytes.len(),
+                "{name} stored as submitted"
+            );
+        }
+    }
+
+    /// CAI-4#1 second half and #4: stdin needs `--kind` and `--name`, and the
+    /// name's stem is what the stored Ogg keeps.
+    #[test]
+    fn submit_from_stdin_and_get_writes_the_ogg() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("c.db");
+        let o = stdin_bytes(
+            &db,
+            &["-", "--kind", "audio", "--name", "x"],
+            &wav(1.0, 48_000),
+        );
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let id: String = serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (kind, files) = stored(&db, &id);
+        assert_eq!(kind, "audio");
+        assert_eq!(files[0].0, "x.ogg");
+
+        // `get --out` writes the converted file; `get` alone does not print it.
+        assert_eq!(code(&db, &["get", &id]), Some(2));
+        let out = d.path().join("out");
+        let l = ok(&db, &["get", &id, "--out", s(&out)]);
+        assert_eq!(l["files"][0]["path"], "x.ogg");
+        assert_eq!(l["files"][0]["media_type"], "audio/ogg; codecs=opus");
+        let written = std::fs::read(out.join("x.ogg")).unwrap();
+        assert_eq!(written.len() as i64, files[0].2);
+        assert_eq!(&written[..4], b"OggS");
+    }
+
+    #[test]
+    fn get_help_names_audio() {
+        let out = cairn().args(["get", "--help"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("audio"), "{text}");
+    }
+
+    /// The transport cap is checked before anything is decoded, and the CLI
+    /// says so with the same message the API returns as a 422 (CAI-4#3).
+    #[test]
+    fn over_cap_stdin_submit_exits_four_naming_the_cap() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("c.db");
+        let big = vec![0u8; 100 * 1024 * 1024 + 1];
+        let o = stdin_bytes(&db, &["-", "--kind", "audio", "--name", "big"], &big);
+        assert_eq!(o.status.code(), Some(4));
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("100 MiB"), "{err}");
+        assert!(err.contains("104857601"), "{err}");
+        assert_eq!(
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    /// A file over the cap is refused from metadata, without reading it.
+    #[test]
+    fn over_cap_file_submit_exits_four() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("c.db");
+        let p: PathBuf = d.path().join("huge.wav");
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(100 * 1024 * 1024 + 1).unwrap();
+        drop(f);
+        let o = run(&db, &["submit", s(&p)]);
+        assert_eq!(o.status.code(), Some(4));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("100 MiB"),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    /// Round trip is known-broken for v1: the file `get` writes is Ogg Opus,
+    /// which `convert` refuses to re-encode. Pinned as an error, not a panic.
+    #[test]
+    fn resubmitting_a_retrieved_clip_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("c.db");
+        let p = d.path().join("tone.wav");
+        std::fs::write(&p, wav(1.0, 48_000)).unwrap();
+        let id = ok(&db, &["submit", s(&p)])["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let out = d.path().join("out");
+        ok(&db, &["get", &id, "--out", s(&out)]);
+        let back = out.join("tone.ogg");
+        let e = run(&db, &["submit", s(&back)]);
+        assert_eq!(e.status.code(), Some(4));
+        assert!(
+            String::from_utf8_lossy(&e.stderr).contains("Ogg Opus input is not supported"),
+            "{}",
+            String::from_utf8_lossy(&e.stderr)
+        );
+    }
+
+    /// A non-audio Kind still cannot cross the per-file limit, and now says so
+    /// after the read rather than during it (CAI-4 decision 4).
+    #[test]
+    fn oversized_markdown_still_names_the_per_file_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("c.db");
+        let p = d.path().join("big.md");
+        std::fs::write(&p, vec![b'a'; 10 * 1024 * 1024 + 1]).unwrap();
+        let o = run(&db, &["submit", s(&p)]);
+        assert_eq!(o.status.code(), Some(4));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("per-file limit of 10 MiB"),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
