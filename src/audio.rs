@@ -603,6 +603,9 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     let mut appended: usize = 0;
     let mut segment_appended: usize = 0;
     let mut segment_granule: u64 = 0;
+    // The last granule position that declared something usable; an interior page
+    // carrying -1 (u64::MAX) must not collapse or widen the length gate.
+    let mut gate_granule: u64 = 0;
     let mut fed_samples: usize = 0;
     let mut has_nonzero = false;
     let mut audio_packets = 0usize;
@@ -655,6 +658,7 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
             dropped = 0;
             segment_appended = 0;
             segment_granule = 0;
+            gate_granule = 0;
             base = GranuleBase::new(in_pre_skip);
             first_page_done = false;
             samples_on_first_page = 0;
@@ -677,6 +681,9 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         decoded_total += n;
         check_decode_bound(decoded_total)?;
         segment_granule = p.absgp_page();
+        if base.content_through(segment_granule).is_some() {
+            gate_granule = segment_granule;
+        }
 
         // Observe the first completed audio page once per segment to learn the
         // stream's initial granule offset (RFC 7845 section 4.5). The observation
@@ -702,9 +709,7 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         // starting point (section 4.5). Earlier segments' samples ride along as
         // the file-level base. Anything the decoder gives back past the
         // declaration is trailing padding rather than content.
-        let seg_allowed =
-            base.content_through(segment_granule)
-                .unwrap_or(appended.saturating_sub(segment_appended) as u64) as usize;
+        let seg_allowed = base.content_through(gate_granule).unwrap_or_default() as usize;
         let allowed = appended.saturating_sub(segment_appended) + seg_allowed;
         let want = allowed.saturating_sub(appended).min(n - skip);
         let from = skip * channels;
@@ -2521,6 +2526,104 @@ mod tests {
         assert!(
             e.to_string().contains("unreadable") || e.to_string().contains("no usable end granule"),
             "should name the unreadable-container condition: {e}"
+        );
+    }
+
+    #[test]
+    fn interior_unset_granule_page_does_not_report_truncation() {
+        // A page whose granule position is -1 (u64::MAX) in the MIDDLE of a
+        // stream must not collapse the length gate to zero. The stream decodes
+        // in full; convert should succeed with exit 0.
+        let pkts = audio_packets_of(&cairn_opus(1.0));
+        let mut w = PacketWriter::new(Cursor::new(Vec::new()));
+        w.write_packet(opus_head(2, 0), SERIAL_A, PacketWriteEndInfo::EndPage, 0)
+            .unwrap();
+        w.write_packet(
+            build_opus_tags("someone-else"),
+            SERIAL_A,
+            PacketWriteEndInfo::EndPage,
+            0,
+        )
+        .unwrap();
+        for (i, p) in pkts.iter().enumerate() {
+            let end = if i + 1 == pkts.len() {
+                PacketWriteEndInfo::EndStream
+            } else {
+                PacketWriteEndInfo::EndPage
+            };
+            let gp = if i == 5 {
+                u64::MAX // unset granule on an interior page
+            } else {
+                312 + (i as u64 + 1) * 960
+            };
+            w.write_packet(p.clone(), SERIAL_A, end, gp).unwrap();
+        }
+        let stream = w.into_inner().into_inner();
+        let result = convert(&stream, &Options::default());
+        assert!(
+            result.is_ok(),
+            "interior unset-granule page should not cause an error: {:?}",
+            result.err().map(|e| e.to_string())
+        );
+        let ogg_bytes = result.unwrap();
+        let meta = probe(&ogg_bytes).expect("probe should succeed");
+        // 1.0 s at 48 kHz = 48000 samples; within one frame (960 samples = 0.02 s).
+        assert!(
+            (meta.duration_secs - 1.0).abs() < 0.02,
+            "duration {} not close to 1.0",
+            meta.duration_secs
+        );
+    }
+
+    #[test]
+    fn chained_interior_unset_granule_page_stores_correct_length() {
+        // In a chained (two-segment) file, an interior page with an unset
+        // granule in segment B must not double-count segment A's samples.
+        // Assert exit 0 and a joined length within one frame of the sum.
+        let seg_a = opus_reserial(&cairn_opus(0.5), SERIAL_A);
+        // Build segment B manually with an interior -1 granule.
+        let pkts_b = audio_packets_of(&cairn_opus(0.5));
+        let mut wb = PacketWriter::new(Cursor::new(Vec::new()));
+        wb.write_packet(opus_head(2, 0), SERIAL_B, PacketWriteEndInfo::EndPage, 0)
+            .unwrap();
+        wb.write_packet(
+            build_opus_tags("chain-b"),
+            SERIAL_B,
+            PacketWriteEndInfo::EndPage,
+            0,
+        )
+        .unwrap();
+        let mid = pkts_b.len() / 2;
+        for (i, p) in pkts_b.iter().enumerate() {
+            let end = if i + 1 == pkts_b.len() {
+                PacketWriteEndInfo::EndStream
+            } else {
+                PacketWriteEndInfo::EndPage
+            };
+            let gp = if i == mid {
+                u64::MAX // unset granule on a middle page of segment B
+            } else {
+                312 + (i as u64 + 1) * 960
+            };
+            wb.write_packet(p.clone(), SERIAL_B, end, gp).unwrap();
+        }
+        let seg_b = wb.into_inner().into_inner();
+        let mut chained = seg_a;
+        chained.extend_from_slice(&seg_b);
+
+        let result = convert(&chained, &Options::default());
+        assert!(
+            result.is_ok(),
+            "chained interior unset-granule page should not error: {:?}",
+            result.err().map(|e| e.to_string())
+        );
+        let ogg_bytes = result.unwrap();
+        let meta = probe(&ogg_bytes).expect("probe should succeed");
+        // Expected: 0.5 + 0.5 = 1.0 s; within one frame (0.02 s).
+        assert!(
+            (meta.duration_secs - 1.0).abs() < 0.02,
+            "chained duration {} not close to 1.0",
+            meta.duration_secs
         );
     }
 
