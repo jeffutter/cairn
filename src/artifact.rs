@@ -585,6 +585,63 @@ pub fn get_file(
     .map_err(db_err)
 }
 
+/// Lightweight file metadata without loading blob bytes.
+pub struct FileInfo {
+    pub path: String,
+    pub media_type: String,
+    pub size: i64,
+    pub sha256: String,
+}
+
+/// Metadata for one file of a Revision, without reading the blob body.
+pub fn file_info(
+    conn: &Connection,
+    id: &str,
+    revision: i64,
+    path: &str,
+) -> Result<Option<FileInfo>, Error> {
+    conn.query_row(
+        "SELECT f.path, f.media_type, f.size, f.sha256 FROM revision_files f
+         WHERE f.artifact_id = ?1 AND f.revision = ?2 AND f.path = ?3",
+        params![id, revision, path],
+        |r| {
+            Ok(FileInfo {
+                path: r.get(0)?,
+                media_type: r.get(1)?,
+                size: r.get(2)?,
+                sha256: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+/// Read bytes `[offset..offset+len)` from a blob identified by its sha256,
+/// using SQLite Incremental I/O so only the relevant overflow pages are touched.
+pub fn read_blob_slice(
+    conn: &Connection,
+    sha256: &str,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, Error> {
+    let rowid: i64 = conn
+        .query_row("SELECT rowid FROM blobs WHERE sha256 = ?1", [sha256], |r| r.get(0))
+        .optional()
+        .map_err(db_err)?
+        .ok_or_else(|| Error::NotFound(format!("no blob {sha256}")))?;
+    let mut blob = conn
+        .blob_open("main", "blobs", "bytes", rowid, true)
+        .map_err(db_err)?;
+    use std::io::{Read, Seek, SeekFrom};
+    blob.seek(SeekFrom::Start(offset))
+        .map_err(|e| Error::Unexpected(format!("blob seek: {e}")))?;
+    let mut buf = vec![0u8; len];
+    blob.read_exact(&mut buf)
+        .map_err(|e| Error::Unexpected(format!("blob read: {e}")))?;
+    Ok(buf)
+}
+
 /// Content of the single file of an Artifact's Revision (latest by default).
 pub fn get(conn: &Connection, id: &str, revision: Option<i64>) -> Result<Vec<u8>, Error> {
     let exists: bool = conn

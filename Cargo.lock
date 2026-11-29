@@ -195,6 +195,7 @@ dependencies = [
  "clap",
  "getrandom",
  "http-body-util",
+ "http-range-header",
  "insta",
  "maud",
  "ogg",
@@ -505,6 +506,12 @@ dependencies = [
  "http-body",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "http-range-header"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9da4ef94fe6551507165b22e3685e13c3bb5fbcabb64d38615c80b44c85d2be"
 
 [[package]]
 name = "httparse"

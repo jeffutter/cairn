@@ -17,13 +17,15 @@ percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 roxmltree = "0.21.2"
 rquickjs = "0.14"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "blob"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "sync", "time", "io-util"] }
 utoipa = "6.0.0"
+# HTTP Range header parsing (RFC 9110 §14.2); MIT, zero deps.
+http-range-header = "1"
 
 [dev-dependencies]
 insta = "1"

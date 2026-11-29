@@ -43,6 +43,16 @@ Everything an Agent supplies is untrusted. The model is in [ADR 0005](adr/0005-s
 
 The spike in `.wayfinder/assets/web-safety-spike/` verified these in Chromium: relative, absolute-path and `data:` images load in the sandboxed frame; remote images, `fetch` and parent or storage access are blocked; a script in an SVG opened directly runs only if the CSP sandbox allows scripts. Not verified: other browsers and the iframe `csp` attribute.
 
+### Byte ranges (RFC 9110 §14.2)
+
+The content port honours a single byte range on a GET for stored files (image, html, audio, svg-diagram): a valid request answers 206 with `Content-Range`, `Accept-Ranges: bytes` and only the requested slice; an unsatisfiable range answers 416 with `Content-Range: */size`; a malformed header is ignored and the whole file is served as before.
+
+Unsupported:
+- Multi-ranges (`bytes=0-4,10-14`) serve the full body.
+- `If-Range` and conditional range preconditions (`If-Unmodified-Since`, `If-Match`) are not evaluated.
+- Mermaid-rendered SVGs always serve the full body (the rendered output has no stable byte layout).
+- The UI-port download route (`GET /artifacts/{id}/revisions/{n}/files/{path}`) does not support ranges; it always sends the full file as an attachment.
+
 ## Theming
 
 The UI follows the viewer's `prefers-color-scheme` with plain CSS: a light palette by default and a dark override of the same variables (`color-scheme: light dark` on `:root`). No script is involved. Markdown is rendered by cairn, so it uses the same variables. Agent html runs on the content origin and sees the browser's own `prefers-color-scheme` inside its iframe, so no message passes between origins and the sandbox and CSP are unchanged (ADR 0005); html written for light only shows a light canvas inside a frame. Images, svg and Mermaid diagrams are authored for light backgrounds, so they keep a light backing (`--media`) in both schemes.

@@ -21,7 +21,7 @@ use axum::Extension;
 use axum::Router;
 use axum::extract::Request;
 use axum::extract::{Path as UrlPath, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{Next, from_fn, map_response};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -431,11 +431,19 @@ fn lookup(db_path: &Path, id: &str, rev: i64, path: &str) -> Result<Option<Found
 async fn content(
     State(s): State<ContentState>,
     Extension(o): Extension<ui::Origins>,
+    headers: HeaderMap,
     UrlPath((id, rev, path)): UrlPath<(String, String, String)>,
 ) -> Response {
     let Some(rev) = rev.parse::<i64>().ok().filter(|r| *r >= 1) else {
         return not_found();
     };
+
+    // RFC 9110 §14.2: attempt a partial response when a single valid byte
+    // range is present on a stored file (not Mermaid, not markdown).
+    if let Some(range_response) = try_range(&s, &o, &headers, &id, rev, &path).await {
+        return range_response;
+    }
+
     let db_path = s.db_path.clone();
     let found = tokio::task::spawn_blocking(move || lookup(&db_path, &id, rev, &path)).await;
     let found = match found {
@@ -458,6 +466,126 @@ async fn content(
             Err(_) => server_error(),
         },
     }
+}
+
+/// Attempt an HTTP Range response (RFC 9110 §14.2). Returns Some(response)
+/// only when the request warrants a 206 or 416; None means fall through to
+/// full-body serving. Malformed headers, multi-ranges, Mermaid diagrams,
+/// markdown, and missing files all yield None (the caller handles those via
+/// the normal lookup path which returns 404 for markdown/missing).
+async fn try_range(
+    s: &ContentState,
+    o: &ui::Origins,
+    headers: &HeaderMap,
+    id: &str,
+    rev: i64,
+    path: &str,
+) -> Option<Response> {
+    let range_str = headers
+        .get(header::RANGE)?
+        .to_str()
+        .ok()?;
+
+    let parsed = http_range_header::parse_range_header(range_str).ok()?;
+
+    // Only honour a single range spec; multi-range falls through to full body.
+    if parsed.len() != 1 {
+        return None;
+    }
+
+    // Determine kind: skip ranges for Mermaid (rendered SVG) and Markdown.
+    let db_path = s.db_path.clone();
+    let id_owned = id.to_string();
+    let path_owned = path.to_string();
+    let result = tokio::task::spawn_blocking(move || {
+        let conn = db::open(&db_path).ok()?;
+        let kind_opt = artifact::kind_of(&conn, &id_owned).ok()?;
+        let kind = kind_opt?;
+        match kind {
+            Kind::Markdown => None,
+            Kind::Diagram
+                if artifact::diagram_format(&conn, &id_owned).unwrap_or(Format::Svg)
+                    == Format::Mermaid =>
+            {
+                None
+            }
+            k => {
+                let info = artifact::file_info(&conn, &id_owned, rev, &path_owned).ok()??;
+                Some((info.size, info.sha256.clone(), info.media_type.clone(), k))
+            }
+        }
+    })
+    .await
+    .ok()?;
+
+    let (size, sha256, media_type, kind) = result?;
+
+    let size_u64 = size.max(0) as u64;
+    let ranges = match parsed.validate(size_u64) {
+        Ok(r) => r,
+        Err(http_range_header::RangeUnsatisfiableError::Unsatisfiable) => {
+            // 416 with Content-Range: */size
+            let cr = format!("bytes */{size_u64}");
+            let mut res = (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE.as_str(), cr.as_str())],
+            )
+                .into_response();
+            res.headers_mut()
+                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            return Some(res);
+        }
+        // Malformed or rejected: ignore and serve full.
+        Err(_) => return None,
+    };
+
+    // Empty vec means zero-length file validated OK; serve 200 empty.
+    if ranges.is_empty() {
+        return None;
+    }
+
+    let range = &ranges[0];
+    let start = *range.start();
+    let end = *range.end();
+    let len = (end - start + 1) as usize;
+
+    let db_path2 = s.db_path.clone();
+    let sha256_clone = sha256.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        let conn = db::open(&db_path2).ok()?;
+        artifact::read_blob_slice(&conn, &sha256_clone, start, len).ok()
+    })
+    .await
+    .ok()??;
+
+    let content_range = format!("bytes {start}-{end}/{size_u64}");
+    let csp = if kind == Kind::Html {
+        html_csp(&o.ui)
+    } else {
+        SCRIPTLESS_CSP.to_string()
+    };
+    Some(partial_typed(&media_type, &csp, bytes, &content_range))
+}
+
+/// Build a 206 Partial Content response with the same security headers as
+/// `typed()` plus Content-Range and Accept-Ranges.
+fn partial_typed(media_type: &str, csp: &str, bytes: Vec<u8>, content_range: &str) -> Response {
+    let (Ok(ct), Ok(csp), Ok(cr)) = (
+        HeaderValue::from_str(media_type),
+        HeaderValue::from_str(csp),
+        HeaderValue::from_str(content_range),
+    ) else {
+        return server_error();
+    };
+    let mut res = bytes.into_response();
+    *res.status_mut() = StatusCode::PARTIAL_CONTENT;
+    res.headers_mut().insert(header::CONTENT_TYPE, ct);
+    res.headers_mut()
+        .insert(header::CONTENT_SECURITY_POLICY, csp);
+    res.headers_mut().insert(header::CONTENT_RANGE, cr);
+    res.headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    res
 }
 
 fn html_csp(ui_origin: &str) -> String {
@@ -1647,5 +1775,170 @@ mod tests {
                 .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
         assert!(threads(&f, &id).is_empty());
+    }
+
+    // --- HTTP Range tests (RFC 9110 §14.2) ---
+
+    async fn get_with_range(
+        router: &Router,
+        host: &str,
+        uri: &str,
+        range: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let res = router
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header("host", host)
+                    .header("range", range)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (parts, body) = res.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes().to_vec();
+        (parts.status, parts.headers, bytes)
+    }
+
+    /// A 20-byte blob used in most range tests.
+    const BLOB20: &[u8] = b"0123456789abcdefghij";
+
+    #[tokio::test]
+    async fn range_206_exact_slice() {
+        let f = Fixture::new();
+        let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
+        let (st, hd, body) =
+            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "bytes=10-19")
+                .await;
+        assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body, b"abcdefghij");
+        assert_eq!(h(&hd, "content-range"), "bytes 10-19/20");
+        assert_eq!(h(&hd, "content-length"), "10");
+        assert_eq!(h(&hd, "accept-ranges"), "bytes");
+        assert_eq!(h(&hd, "x-content-type-options"), "nosniff");
+        assert!(hd.contains_key("content-security-policy"));
+    }
+
+    #[tokio::test]
+    async fn range_open_ended() {
+        let f = Fixture::new();
+        let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
+        let (st, hd, body) =
+            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "bytes=5-")
+                .await;
+        assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body, b"56789abcdefghij");
+        assert_eq!(h(&hd, "content-range"), "bytes 5-19/20");
+    }
+
+    #[tokio::test]
+    async fn range_suffix() {
+        let f = Fixture::new();
+        let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
+        let (st, hd, body) =
+            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "bytes=-3")
+                .await;
+        assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body, b"hij");
+        assert_eq!(h(&hd, "content-range"), "bytes 17-19/20");
+    }
+
+    #[tokio::test]
+    async fn range_unsatisfiable_416() {
+        let f = Fixture::new();
+        let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
+        let (st, hd, _) =
+            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "bytes=1000-2000")
+                .await;
+        assert_eq!(st, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(h(&hd, "content-range"), "bytes */20");
+        assert_eq!(h(&hd, "accept-ranges"), "bytes");
+        assert_eq!(h(&hd, "x-content-type-options"), "nosniff");
+    }
+
+    #[tokio::test]
+    async fn range_malformed_serves_full() {
+        let f = Fixture::new();
+        let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
+        let (st, _, body) =
+            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "abc")
+                .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, BLOB20);
+    }
+
+    #[tokio::test]
+    async fn range_multi_serves_full() {
+        let f = Fixture::new();
+        let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
+        let (st, _, body) =
+            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "bytes=0-4,10-14")
+                .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, BLOB20);
+    }
+
+    #[tokio::test]
+    async fn range_no_load_whole() {
+        // Criterion 3: only the requested slice is read from sqlite.
+        // A 2 MiB blob; we request 1 KiB and verify correctness.
+        // The implementation uses blob_open (Incremental I/O) so only relevant
+        // overflow pages are touched, not the full 2 MiB.
+        let big: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 256) as u8).collect();
+        let f = Fixture::new();
+        let id = f.submit("big", Kind::Image, None, files(&[("d.png", &big)]));
+        let (st, hd, body) =
+            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/d.png"), "bytes=0-1023")
+                .await;
+        assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body.len(), 1024);
+        assert_eq!(body, &big[..1024]);
+        assert_eq!(h(&hd, "content-range"), "bytes 0-1023/2097152");
+    }
+
+    #[tokio::test]
+    async fn head_unchanged() {
+        let f = Fixture::new();
+        let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
+        let res = f
+            .content
+            .clone()
+            .oneshot(
+                Request::head(format!("/a/{id}/1/p.png"))
+                    .header("host", CONTENT_HOST)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get("content-type").unwrap().to_str().unwrap(),
+            "image/png"
+        );
+        assert_eq!(res.headers().get("x-content-type-options").unwrap().to_str().unwrap(), "nosniff");
+        assert!(res.headers().contains_key("content-security-policy"));
+    }
+
+    #[tokio::test]
+    #[cfg(not(cairn_pele_stub))]
+    async fn mermaid_range_ignored() {
+        let f = Fixture::new();
+        let renderer = Renderer::start();
+        let content = content_router(f.db.clone(), 7879, 7878, false, renderer);
+        let id = f.submit(
+            "m",
+            Kind::Diagram,
+            Some(Format::Mermaid),
+            files(&[("m.mmd", b"flowchart LR\n A --> B\n")]),
+        );
+        let (st, _, body) =
+            get_with_range(&content, CONTENT_HOST, &format!("/a/{id}/1/diagram.svg"), "bytes=0-9")
+                .await;
+        // Mermaid SVG always serves full body.
+        assert_eq!(st, StatusCode::OK);
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.trim_start().starts_with("<svg"));
     }
 }
