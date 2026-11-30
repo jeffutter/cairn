@@ -3,7 +3,7 @@
   "info": {
     "title": "Cairn API",
     "description": "The Cairn JSON API. Loopback only, no auth, no CORS; a write carrying a foreign Origin is refused.",
-    "version": "0.2.1"
+    "version": "0.3.0"
   },
   "paths": {
     "/api/v1/artifacts": {
