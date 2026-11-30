@@ -48,6 +48,13 @@ impl Kind {
         }
     }
 
+    /// Whether a markdown Artifact may embed one of this Kind. The embedding
+    /// page picks the element from the Kind, so both the submit check and the
+    /// renderer read this one list.
+    pub fn embeddable(self) -> bool {
+        matches!(self, Kind::Image | Kind::Diagram | Kind::Audio)
+    }
+
     /// Media type for one file of this Kind, from an allowlist keyed by the
     /// file's extension. Never sniffed from content.
     pub fn media_type(self, path: &str) -> Result<&'static str, Error> {

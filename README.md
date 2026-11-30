@@ -92,7 +92,7 @@ cairn keeps `cairn serve` running on port 7878, with agent content on 7879. On m
 
 | Kind | Source | Notes |
 | --- | --- | --- |
-| markdown | `.md` | Section-level comments. Images are embedded by pointing at other artifacts with `cairn:<id>`. |
+| markdown | `.md` | Section-level comments. Images, diagrams and audio clips are embedded by pointing at other artifacts with `![alt](cairn:<id>)`. |
 | html | one `.html` file or a directory with `index.html` | Runs in a sandboxed frame and must be self-contained. |
 | image | png, jpeg, gif, webp | |
 | diagram | `.mmd` (Mermaid) or `.svg` | Cairn renders Mermaid to SVG itself. |

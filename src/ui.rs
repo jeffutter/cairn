@@ -240,8 +240,8 @@ fn clip_seconds(conn: &Connection, id: &str, rev: i64, path: &str) -> Option<f64
     crate::audio::duration(&file.bytes)
 }
 
-/// Resolve each `cairn:` image of `text`: `id@n` to that Revision, `id` to the
-/// target's current latest. The target must exist and be an image or diagram.
+/// Resolve each `cairn:` embed of `text`: `id@n` to that Revision, `id` to the
+/// target's current latest. The target must exist and be of an embeddable Kind.
 fn resolve_embeds(conn: &Connection, origin: &str, text: &str) -> Result<Embeds, Error> {
     let mut out = Embeds::new();
     for ev in Parser::new_ext(text, md_options()) {
@@ -254,19 +254,16 @@ fn resolve_embeds(conn: &Connection, origin: &str, text: &str) -> Result<Embeds,
         if out.contains_key(dest_url.as_ref()) {
             continue;
         }
-        let url = match artifact::parse_target(rest) {
+        let target = match artifact::parse_target(rest) {
             Ok((id, rev)) => match viewing_rev(conn, &id, rev)? {
-                Some(n) => match content_path(conn, &id, n)? {
-                    Some((Kind::Image | Kind::Diagram, path)) => {
-                        Some(content_url(origin, &id, n, &path))
-                    }
-                    _ => None,
-                },
+                Some(n) => content_path(conn, &id, n)?
+                    .filter(|(kind, _)| kind.embeddable())
+                    .map(|(kind, path)| (kind, content_url(origin, &id, n, &path))),
                 None => None,
             },
             Err(_) => None,
         };
-        out.insert(dest_url.to_string(), url);
+        out.insert(dest_url.to_string(), target);
     }
     Ok(out)
 }
@@ -709,15 +706,10 @@ fn load_page(
                     .as_ref()
                     .and_then(|p| clip_seconds(conn, id, viewing, p));
                 let dur = clip_time(secs.unwrap_or(f64::NAN)).unwrap_or_else(|| "-".into());
-                let link = src.clone();
                 html! {
                     div.audioframe {
                         span.pill { (dur) }
-                        audio controls preload="metadata" src=(src) aria-label=(name) {}
-                    }
-                    p.mut.audio-nosupport {
-                        "Your browser cannot play Ogg Opus. "
-                        a href=(link) { "Download the clip" } "."
+                        (audio_player(&src, &name, None))
                     }
                 }
             }
@@ -1243,18 +1235,56 @@ fn md_options() -> Options {
         | Options::ENABLE_STRIKETHROUGH
 }
 
-/// `cairn:` image destinations of a document mapped to the content URL they
-/// show, or `None` when the target is gone or cannot be shown. Keyed by the
-/// destination string, not by position: the `embeds` table is parsed with
-/// other markdown options, so its ordinals need not line up with the renderer's.
-type Embeds = HashMap<String, Option<String>>;
+/// `cairn:` destinations of a document mapped to the target's Kind and the
+/// content URL that shows it, or `None` when the target is gone or cannot be
+/// shown. Keyed by the destination string, not by position: the `embeds` table
+/// is parsed with other markdown options, so its ordinals need not line up with
+/// the renderer's.
+type Embeds = HashMap<String, Option<EmbedTarget>>;
 
-fn embed_html(url: Option<&str>, alt: &str) -> String {
-    match url {
-        Some(u) => html! { img src=(u) alt=(alt); },
+/// The Kind and content URL of one resolved embed target.
+type EmbedTarget = (Kind, String);
+
+/// The one audio player of the UI. Phrasing content only, because an embed
+/// renders inside a paragraph. The content inside `<audio>` shows only in a
+/// browser without the element; the sentence after it covers one that cannot
+/// decode Opus, and `app.js` hides it otherwise. `preserve_id` marks a player
+/// inside the polled region, so a swap moves the element instead of replacing
+/// it and playback continues.
+fn audio_player(src: &str, label: &str, preserve_id: Option<&str>) -> Markup {
+    html! {
+        audio controls preload="metadata" src=(src) aria-label=(label)
+            id=[preserve_id] hx-preserve[preserve_id.is_some()] {
+            "Your browser has no audio player. "
+            a href=(src) { "Download the clip" } "."
+        }
+        span.mut.audio-nosupport {
+            "Your browser cannot play Ogg Opus. "
+            a href=(src) { "Download the clip" } "."
+        }
+    }
+}
+
+/// The element for one embed, chosen by the target's Kind. `nth` counts the
+/// earlier players of the same URL in the document, which keeps ids unique.
+fn embed_html(target: Option<&EmbedTarget>, alt: &str, nth: usize) -> String {
+    match target {
+        Some((Kind::Audio, url)) => {
+            // The URL names id and Revision, so a new target Revision gets a
+            // new element rather than the preserved old one.
+            let id = format!("clip-{}-{nth}", short_hash(url));
+            let label = if alt.is_empty() { "audio clip" } else { alt };
+            html! {
+                span.audio-embed {
+                    @if !alt.is_empty() { span.mut.small { (alt) } }
+                    (audio_player(url, label, Some(&id)))
+                }
+            }
+        }
+        Some((_, url)) => html! { img src=(url) alt=(alt); },
         None => html! {
-            span.embed-missing role="img" aria-label={ "missing image: " (alt) } {
-                (alt) " (missing image)"
+            span.embed-missing role="img" aria-label={ "missing embed: " (alt) } {
+                (alt) " (missing embed)"
             }
         },
     }
@@ -1273,8 +1303,8 @@ struct Block {
 
 /// Markdown to HTML, safe to embed, split into top-level blocks: raw HTML is
 /// dropped, images become their alt text except `cairn:` embeds, which become
-/// an `<img>` from the content origin (or a placeholder when `embeds` has no
-/// URL for them), links with other than http, https, mailto or relative targets
+/// an `<img>` or an audio player from the content origin (or a placeholder when
+/// `embeds` has no target for them), links with other than http, https, mailto or relative targets
 /// lose their `href`, and every link gets `rel="noopener noreferrer"`.
 /// Top-level headings get `id="s<n>"` (1-based, in the order
 /// `sections::parse` lists them) for the outline.
@@ -1294,7 +1324,9 @@ fn render_blocks(src: &str, embeds: &Embeds) -> Vec<Block> {
     let mut cur: Vec<Event> = Vec::new();
     let mut blocks = Vec::new();
     // Inside an embed's alt text: (resolved, alt so far, nested image depth).
-    let mut embed: Option<(Option<&str>, String, usize)> = None;
+    let mut embed: Option<(Option<&EmbedTarget>, String, usize)> = None;
+    // Embeds already rendered per URL, for unique player ids.
+    let mut shown: HashMap<&str, usize> = HashMap::new();
     // Inside a plain image: its alt text shows, its tags do not.
     for (ev, range) in Parser::new_ext(src, md_options()).into_offset_iter() {
         if nest == 0 {
@@ -1317,17 +1349,24 @@ fn render_blocks(src: &str, embeds: &Embeds) -> Vec<Block> {
                 match &mut embed {
                     Some((_, _, d)) => *d += 1,
                     None if dest_url.starts_with(embeds::SCHEME) => {
-                        let url = embeds.get(dest_url.as_ref()).and_then(|u| u.as_deref());
-                        embed = Some((url, String::new(), 0));
+                        let target = embeds.get(dest_url.as_ref()).and_then(Option::as_ref);
+                        embed = Some((target, String::new(), 0));
                     }
                     None => {}
                 }
                 None
             }
             Event::End(TagEnd::Image) => match embed.take() {
-                Some((url, alt, 0)) => Some(Event::Html(embed_html(url, &alt).into())),
-                Some((url, alt, d)) => {
-                    embed = Some((url, alt, d - 1));
+                Some((target, alt, 0)) => {
+                    let nth = target.map_or(0, |(_, url)| {
+                        let n = shown.entry(url.as_str()).or_default();
+                        *n += 1;
+                        *n - 1
+                    });
+                    Some(Event::Html(embed_html(target, &alt, nth).into()))
+                }
+                Some((target, alt, d)) => {
+                    embed = Some((target, alt, d - 1));
                     None
                 }
                 None => None,
@@ -1558,7 +1597,7 @@ mod tests {
         let mut e = Embeds::new();
         e.insert(
             "cairn:a".into(),
-            Some("http://127.0.0.1:1/a/a/1/p.png".into()),
+            Some((Kind::Image, "http://127.0.0.1:1/a/a/1/p.png".into())),
         );
         let out = render_blocks("![x & `c`](cairn:a) ![y](cairn:gone)", &e)
             .into_iter()
@@ -1569,7 +1608,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("class=\"embed-missing\"") && out.contains("y (missing image)"),
+            out.contains("class=\"embed-missing\"") && out.contains("y (missing embed)"),
             "{out}"
         );
     }

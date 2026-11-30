@@ -13,7 +13,7 @@ An immutable, complete version of an Artifact's content, produced by each edit. 
 The set of files that makes up one html Revision: an entry page plus its images and other assets.
 
 **Embed**
-A markdown Artifact showing an image or diagram Artifact by pointing at it. The markdown itself holds no image files.
+A markdown Artifact showing an image, diagram or audio Artifact by pointing at it. The target's resolved Kind decides how it is shown: a picture, or an audio player. The markdown holds only references, never image or audio files.
 
 **Comment**
 A remark on one Revision of an Artifact, optionally pointing at a part of it (a line range, or for markdown a section). Written by a Reviewer or an Agent. Never edited after posting.

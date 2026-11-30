@@ -6,9 +6,9 @@ import assert from "node:assert/strict";
 const src = readFileSync(new URL("./main.js", import.meta.url), "utf8");
 const from = src.indexOf("function blocksOf"), to = src.indexOf("// Cairn review panel");
 assert(from > 0 && to > from, "markers not found in main.js");
-const { blocksOf, splitAtEmbeds, placeThreads, settleComments, withComments,
+const { blocksOf, splitAtEmbeds, withClipKeys, placeThreads, settleComments, withComments,
   cacheTag, cacheRel, parseFfplayClock, exitReason, playerArgv, pickPlayer, evictionPlan, fmtTime } =
-  new Function(`const CACHE = "data/cairn-cache"; ${src.slice(from, to)}; return { blocksOf, splitAtEmbeds, placeThreads, settleComments, withComments, cacheTag, cacheRel, parseFfplayClock, exitReason, playerArgv, pickPlayer, evictionPlan, fmtTime };`)();
+  new Function(`const CACHE = "data/cairn-cache"; ${src.slice(from, to)}; return { blocksOf, splitAtEmbeds, withClipKeys, placeThreads, settleComments, withComments, cacheTag, cacheRel, parseFfplayClock, exitReason, playerArgv, pickPlayer, evictionPlan, fmtTime };`)();
 
 // Mirrors loadDetail: embed parts keep their span and gain pic.
 const build = (md, embeds, heads) => splitAtEmbeds(md, embeds, heads).map((p) => (p.embed ? { ...p, pic: null } : p));
@@ -68,6 +68,37 @@ assert.equal(r.byPart.size, 0); assert.equal(r.rest.length, 2);
   assert.equal(m.detail.notice, "N. Comments unavailable: db busy");
   assert.equal(withComments({ id: "a" }, bad).detail.notice, "Comments unavailable: db busy");
   assert.ok((await settleComments(Promise.resolve("not json"))).error, "bad JSON settles with an error");
+}
+
+// Audio embeds: own-line splits; inline, list-item and reference-style ones append a row after
+// their Block, whose text is unchanged. Inline images stay in the text only.
+{
+  const audio = (line) => ({ line, kind: "audio", target_id: "clip", target_revision: 1, dangling: false });
+  const shape = (ps) => ps.map((p) => (p.embed ? ["embed", p.start] : [p.start, p.end]));
+  let ps = splitAtEmbeds(["a", "", "![m](cairn:clip)", "", "b"].join("\n"), [audio(3)]);
+  assert.deepEqual(shape(ps), [[1, 1], ["embed", 3], [5, 5]]);
+
+  const src = ["intro ![m](cairn:clip) text", "more", "", "- one", "- two ![n](cairn:clip)", "", "![r][x]", "", "[x]: cairn:clip"].join("\n");
+  ps = splitAtEmbeds(src, [audio(1), audio(5), audio(7)]);
+  assert.deepEqual(shape(ps), [[1, 2], ["embed", 1], [4, 5], ["embed", 5], [7, 7], ["embed", 7], [9, 9]]);
+  assert.equal(ps[0].text, "intro ![m](cairn:clip) text\nmore");
+  r = placeThreads([th("line", { line_start: 1 }), th("item", { line_start: 5 })], ps, 2);
+  assert.equal(at(r, "line"), 0); assert.equal(at(r, "item"), 2);
+
+  // Under a heading, the inline row follows the heading's section Block.
+  ps = splitAtEmbeds("# A ![m](cairn:clip)\nx", [audio(1)], [{ line: 1, path: "A" }]);
+  assert.deepEqual(shape(ps), [[1, 1], ["embed", 1], [2, 2]]); assert.equal(ps[0].section, "A");
+
+  ps = splitAtEmbeds("see ![i](cairn:pic) here", [{ line: 1, kind: "image" }]);
+  assert.deepEqual(shape(ps), [[1, 1]]);
+
+  // Keys tell rows of one Revision apart; images and deleted targets get none.
+  const part = (embed) => ({ embed });
+  const keys = withClipKeys([
+    { text: "t" }, part(audio(1)), part({ kind: "image", target_id: "pic", target_revision: 1 }),
+    part(audio(2)), part({ ...audio(3), target_revision: 2 }), part({ kind: null, dangling: true }),
+  ]).map((p) => p.clipKey);
+  assert.deepEqual(keys, [undefined, "clip@1#0", undefined, "clip@1#1", "clip@2#0", undefined]);
 }
 
 console.log("placement ok");

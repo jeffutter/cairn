@@ -114,6 +114,23 @@ fn embeds_are_re_resolved_on_each_markdown_revision() {
 }
 
 #[test]
+fn audio_can_be_embedded() {
+    let fx = Fx::new();
+    let clip = fx.submit("tone.opus", include_bytes!("fixtures/tone.opus"));
+    let o = fx.md(&format!(
+        "![take one](cairn:{clip})\n\n![b](cairn:{clip}@1)\n"
+    ));
+    assert_eq!(o.status.code(), Some(0), "{}", msg(&o));
+    let md = id_of(&serde_json::from_slice(&o.stdout).unwrap());
+    let e = fx.embeds(&md, 1);
+    assert_eq!((e[0].target_revision, e[0].pinned), (1, false));
+    assert_eq!((e[1].target_revision, e[1].pinned), (1, true));
+    let listed = ok(&fx.db, &["--json", "embeds", &md]);
+    assert_eq!(listed["embeds"][0]["kind"], "audio");
+    assert_eq!(listed["embeds"][0]["alt"], "take one");
+}
+
+#[test]
 fn bad_targets_exit_four_and_leave_nothing_behind() {
     let fx = Fx::new();
     let img = fx.submit("p.png", &[1]);
@@ -124,6 +141,10 @@ fn bad_targets_exit_four_and_leave_nothing_behind() {
         (format!("![a](cairn:{img}@9)"), "no revision 9"),
         (format!("![a](cairn:{md_target})"), "markdown Artifact"),
         (format!("![a](cairn:{html})"), "html Artifact"),
+        (
+            format!("![a](cairn:{html})"),
+            "only image, diagram and audio can be embedded",
+        ),
     ] {
         let before = fx.count("SELECT COUNT(*) FROM artifacts");
         let o = fx.md(&text);

@@ -1,5 +1,6 @@
-//! Markdown embeds: `![alt](cairn:ID)` / `![alt](cairn:ID@N)` show an image or
-//! diagram Artifact inside a markdown Artifact.
+//! Markdown embeds: `![alt](cairn:ID)` / `![alt](cairn:ID@N)` show an image,
+//! diagram or audio Artifact inside a markdown Artifact. The target's Kind, not
+//! the syntax, decides how it is shown.
 //!
 //! Each reference is validated and resolved when a markdown Revision is
 //! written, and recorded in the `embeds` table. The stored markdown text is
@@ -7,7 +8,8 @@
 //! deleting an embedded Artifact is allowed, and the dangling row lets the UI
 //! show a placeholder. A reference the previous Revision already recorded is
 //! carried forward if its target has since gone, so it cannot block later
-//! edits; new references are always validated. Only image syntax counts; other URL schemes are ignored.
+//! edits; new references are always validated. Only image syntax counts (whatever
+//! the target's Kind); other URL schemes are ignored.
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -16,6 +18,7 @@ use serde::Serialize;
 use crate::artifact::parse_target;
 use crate::db::db_err;
 use crate::error::Error;
+use crate::kind::Kind;
 
 pub(crate) const SCHEME: &str = "cairn:";
 
@@ -25,7 +28,7 @@ pub struct Ref {
     pub target_id: String,
     /// `Some(n)` when the reference is pinned with `@n`.
     pub pinned: Option<i64>,
-    /// The image's alt text (plain text of its label).
+    /// The alt text (plain text of the label).
     pub alt: String,
     /// 1-based line of the reference in the source text.
     pub line: usize,
@@ -42,7 +45,8 @@ pub struct Embed {
     pub pinned: bool,
 }
 
-/// The `cairn:` image references of `text`, in document order. A parser (not
+/// The `cairn:` references of `text` written in image syntax, in document
+/// order; the target may be an image, diagram or audio Artifact. A parser (not
 /// a regex) so code spans, fences and reference-style images behave.
 pub fn extract(text: &str) -> Result<Vec<Ref>, Error> {
     let mut out = Vec::new();
@@ -135,9 +139,9 @@ pub fn record(
         let resolved: Option<i64> = match kind {
             None => None,
             Some(kind) => {
-                if kind != "image" && kind != "diagram" {
+                if !Kind::parse(&kind)?.embeddable() {
                     return Err(Error::Rejected(format!(
-                        "embed {shown} is a {kind} Artifact; only image and diagram can be embedded"
+                        "embed {shown} is a {kind} Artifact; only image, diagram and audio can be embedded"
                     )));
                 }
                 match r.pinned {
@@ -186,7 +190,7 @@ pub fn record(
     Ok(())
 }
 
-/// One `cairn:` image reference of a markdown Revision, resolved at call time.
+/// One `cairn:` reference of a markdown Revision, resolved at call time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct ResolvedEmbed {
     pub ordinal: i64,
@@ -207,7 +211,7 @@ pub struct ResolvedEmbed {
     pub dangling: bool,
 }
 
-/// The `cairn:` image references of markdown `text`, resolved against the
+/// The `cairn:` references of markdown `text`, resolved against the
 /// database now. Unlike [`for_revision`] this reads the text, so it reports
 /// alt and line, and an unpinned reference follows the target's latest.
 pub fn resolve(conn: &Connection, text: &str) -> Result<Vec<ResolvedEmbed>, Error> {

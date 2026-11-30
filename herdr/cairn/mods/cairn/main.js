@@ -85,24 +85,46 @@ function blocksOf(lines, from, to) {
 
 // Splits markdown into Block text parts, own-line embeds (the lines `cairn embeds` reports) and, when
 // `headings` is given, the heading's own Block carries {section: path}. Every text part has its exact start/end lines.
-// An embed sharing its line with other text stays in the text (herdr draws no inline images).
+// An image sharing its line with other text stays in the text (herdr draws no inline images). An
+// audio embed that is not on its own line (inline, in a list item, reference style) also stays in
+// the text, and gets an embed part right after the Block holding its line, so it can be played.
 function splitAtEmbeds(md, embeds, headings = []) {
   const lines = md.split("\n"), parts = []; let from = 0, section = null;
+  const ownLine = (e) => /^\s*!\[[^\]]*\]\(cairn:[^)]*\)\s*$/.test(lines[e.line - 1] ?? "");
+  const embedPart = (e) => ({ embed: e, start: e.line, end: e.line });
+  const inlineClips = embeds.filter((e) => e.kind === "audio" && !ownLine(e));
   const events = [
-    ...embeds.filter((e) => /^\s*!\[[^\]]*\]\(cairn:[^)]*\)\s*$/.test(lines[e.line - 1] ?? "")).map((e) => ({ line: e.line, embed: e })),
+    ...embeds.filter(ownLine).map((e) => ({ line: e.line, embed: e })),
     ...headings.map((h) => ({ line: h.line, path: h.path })),
   ].sort((a, b) => a.line - b.line);
   const flush = (to) => {
-    if (to > from) blocksOf(lines, from, to).forEach((b, k) => parts.push({ ...b, ...(k === 0 && section !== null ? { section } : {}) }));
+    if (to > from) blocksOf(lines, from, to).forEach((b, k) => {
+      parts.push({ ...b, ...(k === 0 && section !== null ? { section } : {}) });
+      parts.push(...inlineClips.filter((e) => e.line >= b.start && e.line <= b.end).map(embedPart));
+    });
     section = null;
   };
   for (const ev of events) {
     flush(ev.line - 1);
-    if (ev.embed) { parts.push({ embed: ev.embed, start: ev.line, end: ev.line }); from = ev.line; }
+    if (ev.embed) { parts.push(embedPart(ev.embed)); from = ev.line; }
     else { from = ev.line - 1; section = ev.path; }
   }
   flush(lines.length);
   return parts;
+}
+
+// Gives each playable audio embed part a clipKey, `id@rev#k`, where k counts the earlier parts
+// showing the same Revision, so two rows of one clip are told apart. (An audio Artifact's own
+// page uses `id@rev`.)
+function withClipKeys(parts) {
+  const seen = new Map();
+  return parts.map((p) => {
+    const e = p.embed;
+    if (!e || e.kind !== "audio" || e.dangling) return p;
+    const ref = `${e.target_id}@${e.target_revision}`, k = seen.get(ref) ?? 0;
+    seen.set(ref, k + 1);
+    return { ...p, clipKey: `${ref}#${k}` };
+  });
 }
 
 // Splits Threads into those drawn right after a markdown part and the rest (drawn at the bottom).
@@ -244,7 +266,7 @@ export default class Cairn extends View {
     this.refresh(cx);
     cx.timer.every(POLL_MS, (cx) => this.refresh(cx));
     // Audio player state.
-    this.audio = null;   // {id, rev, term, dur, pos, offset, playing, reason, startedAt, run, file}
+    this.audio = null;   // the one player: {key, id, rev, term, dur, pos, offset, playing, reason, startedAt, run, file}
     this.player = null;  // {kind: "ffplay"|"approx"|"open", probedContext: string|null}
     this.durations = new Map(); // id@rev -> seconds
     this.seek = SliderState.new({ min: 0, max: 100, step: 1 });
@@ -417,7 +439,7 @@ export default class Cairn extends View {
     if (!item) return;
     const rev = item.latest_revision;
     const comments = settleComments(this.cairn(["--json", "comment", "list", id, "--all"], loc));
-    const detail = { id, rev, kind: item.kind, body: null, parts: null, pic: null, file: null, dur: null };
+    const detail = { id, rev, kind: item.kind, body: null, parts: null, pic: null, clip: null };
     if (item.kind === "image" || item.kind === "diagram") {
       detail.pic = await this.fetchPic(id, rev, loc).catch(() => null);
       // A diagram that will not render still shows its source.
@@ -440,41 +462,26 @@ export default class Cairn extends View {
       detail.parts = [];
       for (const p of splitAtEmbeds(detail.body, embeds, sections.map((s) => ({ line: s.line, path: s.path })))) {
         const e = p.embed;
+        if (!e) { detail.parts.push(p); continue; }
         // A dangling or unfetchable target gets a placeholder; it never fails the page.
-        const pic = e && !e.dangling ? await this.fetchPic(e.target_id, e.target_revision, loc).catch(() => null) : null;
-        detail.parts.push(e ? { ...p, pic } : p);
+        if (e.dangling) detail.parts.push({ ...p, pic: null });
+        else if (e.kind === "audio") detail.parts.push({ ...p, clip: await this.loadClip(e.target_id, e.target_revision, loc) });
+        else detail.parts.push({ ...p, pic: await this.fetchPic(e.target_id, e.target_revision, loc).catch(() => null) });
       }
+      detail.parts = withClipKeys(detail.parts);
     } else if (item.kind === "audio") {
-      // Probe player once per context; fetch file and get duration.
-      await this.probePlayer(loc).catch(() => {});
-      const rung = pickPlayer({ remote: Boolean(loc.on), hasFfplay: this.player?.kind === "ffplay" });
-      if (rung.rung !== "open") {
-        detail.file = await this.fetchFile(id, rev, loc).catch(() => null);
-        if (detail.file) {
-          detail.dur = await this.getDuration(detail.file.abs);
-          this.evictCache().catch(() => {});
-        }
-      }
-      // Initialize audio state for this artifact (preserves position if same id@rev).
-      if (!this.audio || this.audio.id !== id || this.audio.rev !== rev) {
-        await this.halt();
-        this.audio = {
-          id, rev,
-          term: null,
-          dur: detail.dur ?? null,
-          pos: 0, offset: 0,
-          playing: false,
-          reason: rung.reason ?? (detail.file ? null : "Could not fetch the audio file."),
-          startedAt: 0,
-          run: 0, // bumped by halt(); async work from an earlier run is stale
-          file: detail.file?.abs ?? null,
-        };
-      }
+      detail.clip = await this.loadClip(id, rev, loc);
     }
     // Await the Threads before the context check so detail and threads are assigned in one
     // synchronous step; a render between them would pair new parts with stale Threads.
     const settled = await comments;
     if (key() !== context || this.view !== id) return;
+    // Only after that check, so a stale load cannot touch another page's player. A reload keeps
+    // a player whose key is still on the page; one with nothing to play is rebuilt.
+    if (detail.kind === "audio") {
+      const clipKey = `${id}@${rev}`;
+      if (this.audio?.key !== clipKey || !this.audio.file) this.selectClip(detail.clip, clipKey);
+    } else if (this.audio && !detail.parts?.some((p) => p.clipKey === this.audio.key)) this.killAudio();
     const merged = withComments(detail, settled);
     this.detail = merged.detail;
     this.threads = merged.threads;
@@ -528,6 +535,46 @@ export default class Cairn extends View {
     let hasFfplay = false;
     try { const r = await exec("sh", ["-c", "command -v ffplay"], { cwd: loc.cwd, on: loc.on }); hasFfplay = r.code === 0; } catch {}
     this.player = { kind: pickPlayer({ remote: Boolean(loc.on), hasFfplay }).rung, probedContext: this.context };
+  }
+
+  // Fetches what playing id@rev needs: {id, rev, file, dur, reason}. `file` is null when it cannot
+  // be played here, and `reason` then says why.
+  async loadClip(id, rev, loc) {
+    // Probe the player once per context.
+    await this.probePlayer(loc).catch(() => {});
+    const rung = pickPlayer({ remote: Boolean(loc.on), hasFfplay: this.player?.kind === "ffplay" });
+    const f = rung.rung === "open" ? null : await this.fetchFile(id, rev, loc).catch(() => null);
+    const dur = f ? await this.getDuration(f.abs) : null;
+    if (f) this.evictCache().catch(() => {});
+    return { id, rev, file: f?.abs ?? null, dur, reason: rung.reason ?? (f ? null : "Could not fetch the audio file.") };
+  }
+
+  // Makes `clip` the one player, stopped at 0. The returned promise settles when the previous
+  // player has been killed.
+  selectClip(clip, key) {
+    const killed = this.halt();
+    this.audio = {
+      ...clip, key,
+      term: null,
+      pos: 0, offset: 0,
+      playing: false,
+      startedAt: 0,
+      run: 0, // bumped by halt(); async work from an earlier run is stale
+    };
+    this.seek.set_value(0);
+    return killed;
+  }
+
+  // Play on an embed row: it takes the player over from whichever row had it.
+  playClip(clip, key, cx) {
+    if (checking()) return;
+    const killed = this.selectClip(clip, key), a = this.audio;
+    cx.spawn(async (cx) => {
+      await killed;
+      if (this.audio === a) await this.playFrom(0);
+      cx.notify();
+    });
+    cx.notify();
   }
 
   // Duration via ffprobe, memoized by id@rev (revisions are immutable).
@@ -675,6 +722,25 @@ export default class Cairn extends View {
     return div().flex_none().rounded(6).overflow_hidden().border_1().border_color(t.border).bg("#ffffff").w(w).h(h).child(image(pic.path).flex_none().w(w).h(h));
   }
 
+  audioButton(id, label, t, on) {
+    return div().id(id).px(7).py(3).rounded(5).cursor_pointer()
+      .text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => on(cx)).child(label);
+  }
+
+  // One embedded clip in a markdown page: caption, then either the transport (the row that holds
+  // the player), a Play button, or why it cannot be played here.
+  clipRow(p, i, t) {
+    const { clip, embed } = p, active = this.audio?.key === p.clipKey;
+    return v_flex().flex_none().gap(4)
+      .child(h_flex().gap(8).items_center()
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(embed.alt || embed.target_id))
+        .when(!active, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(fmtTime(clip.dur))))
+        .when(!active && Boolean(clip.file), (e) => e.child(this.audioButton(`cairn-clip-${i}-play`, "\u25B6 Play", t, (cx) => this.playClip(clip, p.clipKey, cx)))))
+      .when(!active && !clip.file, (e) => e.child(div().text_size(11).text_color(t.dim).child(clip.reason)))
+      .when(active, (e) => e.children(this.audioBlock(t)));
+  }
+
   audioBlock(t) {
     const a = this.audio;
     if (!a) return [div().text_size(11).text_color(t.dim).child("Loading\u2026")];
@@ -683,9 +749,7 @@ export default class Cairn extends View {
     if (!a.file) {
       return [div().text_size(11).text_color(t.dim).child(a.reason)];
     }
-    const btn = (id, label, on) => div().id(id).px(7).py(3).rounded(5).cursor_pointer()
-      .text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => on(cx)).child(label);
+    const btn = (id, label, on) => this.audioButton(id, label, t, on);
     const durStr = fmtTime(a.dur);
     const posStr = fmtTime(a.pos);
     return [
@@ -781,7 +845,7 @@ export default class Cairn extends View {
           .when(!d, (e) => e.child(div().text_color(t.dim).child(this.error || "Loading…")))
           .when(Boolean(d?.notice), (e) => e.child(div().text_size(11).text_color(t.dim).child(d.notice)))
           .when(d && d.kind === "markdown", (e) => e.children((d.parts ?? []).map((p, i) => withThreads(i, p.embed
-            ? (p.pic ? this.picElement(p.pic, t) : div().text_size(11).text_color(t.dim).child(`[embedded ${p.embed.target_id}${p.embed.dangling ? " (deleted)" : " cannot be shown here"}${p.embed.alt ? `: ${p.embed.alt}` : ""}]`))
+            ? (p.clip ? this.clipRow(p, i, t) : p.pic ? this.picElement(p.pic, t) : div().text_size(11).text_color(t.dim).child(`[embedded ${p.embed.target_id}${p.embed.dangling ? " (deleted)" : " cannot be shown here"}${p.embed.alt ? `: ${p.embed.alt}` : ""}]`))
             : h_flex().gap(6).items_start()
                 .child(div().flex_1().min_w(0).child(codeFence(p.text) ? this.codeBlock(codeFence(p.text), t) : TextView.markdown(`cairn-md-${i}`, p.text).selectable()))
                 .when(Boolean(item), (e) => e.child(div().id(`cairn-blk-${i}`).flex_none().px(7).py(3).rounded(5).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))

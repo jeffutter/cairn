@@ -730,7 +730,7 @@
     "/api/v1/artifacts/{id}/embeds": {
       "get": {
         "tags": [],
-        "summary": "The `cairn:` image embeds of a markdown Artifact, resolved now.",
+        "summary": "The `cairn:` embeds of a markdown Artifact, resolved now.",
         "operationId": "get_embeds",
         "parameters": [
           {
@@ -1803,7 +1803,7 @@
       },
       "ResolvedEmbed": {
         "type": "object",
-        "description": "One `cairn:` image reference of a markdown Revision, resolved at call time.",
+        "description": "One `cairn:` reference of a markdown Revision, resolved at call time.",
         "required": [
           "ordinal",
           "line",

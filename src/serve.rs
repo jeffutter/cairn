@@ -1642,6 +1642,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn audio_embeds_render_a_player_and_survive_polls() {
+        let f = Fixture::new();
+        let tone: &[u8] = include_bytes!("../tests/fixtures/tone.opus");
+        let clip = f.submit("memo", Kind::Audio, None, files(&[("a.opus", tone)]));
+        let doc = md(
+            &f,
+            "doc",
+            &format!(
+                "![the & bridge](cairn:{clip})\n\nagain ![](cairn:{clip}) inline\n\n\
+                 <audio src=\"https://evil.example/x.ogg\"></audio>\n"
+            ),
+        );
+        let (_, _, body) = get(&f.ui, UI_HOST, &format!("/a/{doc}")).await;
+        let page = text(&body);
+        let tags: Vec<&str> = page
+            .match_indices("<audio")
+            .map(|(i, _)| &page[i..i + page[i..].find('>').unwrap()])
+            .collect();
+        assert_eq!(tags.len(), 2, "{page}");
+        let src = format!("src=\"{ORIGIN}/a/{clip}/1/memo.ogg\"");
+        for t in &tags {
+            for want in [
+                "controls",
+                "preload=\"metadata\"",
+                &src,
+                "hx-preserve",
+                " id=\"clip-",
+            ] {
+                assert!(t.contains(want), "{want}: {t}");
+            }
+        }
+        let id = |t: &str| {
+            let rest = &t[t.find(" id=\"").unwrap() + 5..];
+            rest[..rest.find('"').unwrap()].to_string()
+        };
+        assert_ne!(id(tags[0]), id(tags[1]));
+        // The alt text is a visible caption and the label, escaped.
+        assert!(page.contains(">the &amp; bridge</span>"), "{page}");
+        assert!(page.contains("aria-label=\"the &amp; bridge\""), "{page}");
+        assert!(page.contains("aria-label=\"audio clip\""), "{page}");
+        assert!(page.contains("Download the clip") && !page.contains("<img"));
+        assert!(!page.contains("evil.example"), "{page}");
+        // The polled fragment carries the same ids, so htmx keeps the elements.
+        let (_, _, body) = get(&f.ui, UI_HOST, &format!("/a/{doc}@1/live")).await;
+        let live = text(&body);
+        for t in &tags {
+            assert!(live.contains(&format!("id=\"{}\"", id(t))), "{t}: {live}");
+        }
+        let (st, _) = post(&f.ui, UI_HOST, &format!("/a/{clip}/delete"), "", true).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, _, body) = get(&f.ui, UI_HOST, &format!("/a/{doc}")).await;
+        let page = text(&body);
+        assert_eq!(page.matches("class=\"embed-missing\"").count(), 2, "{page}");
+        assert!(page.contains("(missing embed)"), "{page}");
+        assert!(!page.contains("<audio"), "{page}");
+    }
+
+    #[tokio::test]
     async fn delete_from_the_list() {
         let f = Fixture::new();
         let a = md(&f, "keep", "# A\n");

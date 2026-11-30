@@ -514,7 +514,7 @@ async fn get_outline(
     Ok(json(&outline))
 }
 
-/// The `cairn:` image embeds of a markdown Artifact, resolved now.
+/// The `cairn:` embeds of a markdown Artifact, resolved now.
 #[utoipa::path(
     get, path = "/api/v1/artifacts/{id}/embeds",
     params(("id" = String, Path, description = "Bare Artifact id"), OutlineParams),

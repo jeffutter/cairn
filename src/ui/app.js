@@ -67,13 +67,26 @@
     window.alert(e.detail.xhr.responseText || "request failed");
   });
 
-  // Hide the fallback sentence when the browser can play Ogg Opus.
-  var audios = document.querySelectorAll("audio");
-  for (var i = 0; i < audios.length; i++) {
-    if (audios[i].canPlayType('audio/ogg; codecs="opus"')) {
-      var sib = audios[i].closest(".audioframe");
-      sib = sib && sib.nextElementSibling;
-      if (sib && sib.classList.contains("audio-nosupport")) sib.hidden = true;
+  // Hide each player's fallback sentence when the browser can play Ogg Opus.
+  // htmx:load covers players that arrive in a swap.
+  function hideNoSupport() {
+    var audios = document.querySelectorAll("audio");
+    for (var i = 0; i < audios.length; i++) {
+      var sib = audios[i].nextElementSibling;
+      if (sib && sib.classList.contains("audio-nosupport") &&
+          audios[i].canPlayType('audio/ogg; codecs="opus"')) sib.hidden = true;
     }
   }
+  document.addEventListener("htmx:load", hideNoSupport);
+  hideNoSupport();
+
+  // Chrome draws the native controls of a player blank after htmx moves it with
+  // moveBefore (hx-preserve). Rebuilding them does not interrupt playback.
+  document.addEventListener("htmx:afterSwap", function () {
+    var kept = document.querySelectorAll("audio[hx-preserve]");
+    for (var i = 0; i < kept.length; i++) {
+      kept[i].controls = false;
+      kept[i].controls = true;
+    }
+  });
 })();

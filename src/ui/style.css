@@ -70,6 +70,9 @@ textarea{display:block;color:var(--fg);background:var(--card);width:100%;font:in
 .audioframe{flex:1;min-height:60vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:20px}
 .audioframe audio{width:min(640px,100%)}
 .audio-nosupport{text-align:center;padding:0 20px}
+.audio-embed{display:flex;flex-direction:column;align-items:flex-start;gap:4px;margin:4px 0}
+.audio-embed audio{width:min(640px,100%)}
+.audio-embed .audio-nosupport{text-align:left;padding:0}
 .hdract{margin-left:auto;display:flex;gap:12px;align-items:center}
 dialog{width:min(560px,92vw);color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:8px}
 dialog::backdrop{background:rgba(0,0,0,.5)}
