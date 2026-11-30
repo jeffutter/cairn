@@ -148,17 +148,24 @@ function cacheTag(on) { return on ? `${on.replace(/[^\w.-]/g, "_")}-` : ""; }
 function cacheRel(tag, id, rev) { return `${CACHE}/${tag}${id}@${rev}`; }
 
 function parseFfplayClock(text) {
-  const norm = text.replace(/\r/g, "\n");
-  const ms = [...norm.matchAll(/(\d+\.?\d*)\s+M-A/g)];
-  if (ms.length) return parseFloat(ms[ms.length - 1][1]);
-  const dur = /Duration:\s*(\d+):(\d{2}):(\d{2}\.\d+)/.exec(norm);
-  if (dur) return parseInt(dur[1]) * 3600 + parseInt(dur[2]) * 60 + parseFloat(dur[3]);
-  return null;
+  const ms = [...text.replace(/\r/g, "\n").matchAll(/(\d+\.?\d*)\s+M-A/g)];
+  return ms.length ? parseFloat(ms[ms.length - 1][1]) : null;
 }
 
+// Why a player that exited on its own failed, or null if it played to the end. ffplay exits 0
+// even when it cannot open a device, so the screen is checked first.
+function exitReason(screen, played, dur) {
+  const err = screen.replace(/\r/g, "\n").split("\n")
+    .find((l) => /SDL_OpenAudio.*Couldn't|audio open failed|Failed to open|No more combinations/i.test(l));
+  if (err) return err.trim().slice(0, 120);
+  return dur != null && played < dur - 1 ? "Playback stopped unexpectedly." : null;
+}
+
+// ffplay's -ss only reaches the container page before the target (5 s apart in cairn's Ogg
+// files); atrim drops the rest, so playback starts exactly at the offset.
 function playerArgv(bin, file, offset) {
   const parts = [bin, "-nodisp", "-autoexit"];
-  if (offset > 0) parts.push("-ss", String(offset));
+  if (offset > 0) parts.push("-ss", String(offset), "-af", `atrim=start=${offset}`);
   parts.push(file);
   return ["sh", "-c", 'exec "$@"', "sh", ...parts];
 }
@@ -208,6 +215,7 @@ function ago(iso) {
   return `${Math.floor(s / 86400)}d`;
 }
 
+
 export default class Cairn extends View {
   init(_props, cx) {
     this.items = []; this.seen = null; this.context = null; this.bin = null; this.parked = new Map();
@@ -236,7 +244,7 @@ export default class Cairn extends View {
     this.refresh(cx);
     cx.timer.every(POLL_MS, (cx) => this.refresh(cx));
     // Audio player state.
-    this.audio = null;   // {id, rev, term, dur, pos, offset, playing, reason, approxSince, file}
+    this.audio = null;   // {id, rev, term, dur, pos, offset, playing, reason, startedAt, run, file}
     this.player = null;  // {kind: "ffplay"|"approx"|"open", probedContext: string|null}
     this.durations = new Map(); // id@rev -> seconds
     this.seek = SliderState.new({ min: 0, max: 100, step: 1 });
@@ -449,7 +457,7 @@ export default class Cairn extends View {
       }
       // Initialize audio state for this artifact (preserves position if same id@rev).
       if (!this.audio || this.audio.id !== id || this.audio.rev !== rev) {
-        if (this.audio?.term) await this.killTerminal();
+        await this.halt();
         this.audio = {
           id, rev,
           term: null,
@@ -457,7 +465,8 @@ export default class Cairn extends View {
           pos: 0, offset: 0,
           playing: false,
           reason: rung.reason ?? (detail.file ? null : "Could not fetch the audio file."),
-          approxSince: 0,
+          startedAt: 0,
+          run: 0, // bumped by halt(); async work from an earlier run is stale
           file: detail.file?.abs ?? null,
         };
       }
@@ -534,48 +543,49 @@ export default class Cairn extends View {
     return dur;
   }
 
-  // Start playback from `offset` seconds. Kills any live terminal first.
+  // Detaches the player synchronously, so a tick or launch still awaiting hc sees that it is
+  // stale and leaves the state alone. The returned promise settles when the kill has run.
+  halt() {
+    const a = this.audio;
+    if (!a) return Promise.resolve();
+    const term = a.term;
+    a.run += 1; a.term = null; a.playing = false;
+    return term && !checking() ? hc(["kill", term]).catch(() => {}) : Promise.resolve();
+  }
+
+  // Start playback from `offset` seconds, replacing any live player.
   async playFrom(offset) {
-    if (checking() || !this.audio?.file) return;
-    await this.killTerminal();
-    const bin = this.player?.kind === "ffplay" ? "ffplay" : "ffplay";
-    const argv = playerArgv(bin, this.audio.file, offset || 0);
+    const a = this.audio;
+    if (checking() || !a?.file) return;
+    const killed = this.halt(), run = a.run;
+    const current = () => this.audio === a && a.run === run;
+    a.offset = a.pos = offset; a.reason = null;
+    await killed;
+    if (!current()) return;
     try {
-      const r = await hc(["run", "--bg", "--json", "--label", "cairn=audio", "--no-parent", "--", ...argv]);
-      const addr = JSON.parse(r.stdout).address;
-      this.audio.term = addr;
-      this.audio.offset = offset || 0;
-      this.audio.pos = offset || 0;
-      this.audio.playing = true;
-      this.audio.approxSince = Date.now();
-      this.audio.reason = null;
+      const r = await hc(["run", "--bg", "--json", "--label", "cairn=audio", "--no-parent", "--", ...playerArgv("ffplay", a.file, offset)]);
+      const term = JSON.parse(r.stdout).address;
+      // Paused, stopped, re-seeked or left while launching: this player is unwanted.
+      if (!current()) { await hc(["kill", term]); return; }
+      a.term = term; a.playing = true; a.startedAt = Date.now();
     } catch (e) {
-      this.audio.reason = `Could not start player: ${String(e.message ?? e).split("\n")[0]}`;
-      this.audio.playing = false;
+      if (current()) a.reason = `Could not start player: ${String(e.message ?? e).split("\n")[0]}`;
     }
   }
 
-  async killTerminal() {
-    if (!this.audio?.term) return;
-    try { await hc(["kill", this.audio.term]); } catch {}
-    this.audio.term = null;
-  }
-
   stopAudio(cx) {
-    if (checking()) return;
-    cx.spawn(async () => {
-      await this.killTerminal();
-      if (this.audio) { this.audio.playing = false; this.audio.pos = 0; }
-    });
+    if (checking() || !this.audio) return;
+    this.halt();
+    this.audio.offset = this.audio.pos = 0;
+    this.seek.set_value(0);
+    cx.notify();
   }
 
   pauseAudio(cx) {
-    if (checking()) return;
-    const pos = this.audio?.pos ?? 0;
-    cx.spawn(async () => {
-      await this.killTerminal();
-      if (this.audio) { this.audio.playing = false; this.audio.offset = pos; }
-    });
+    if (checking() || !this.audio) return;
+    this.halt();
+    this.audio.offset = this.audio.pos;
+    cx.notify();
   }
 
   seekTo(secs, cx) {
@@ -583,44 +593,35 @@ export default class Cairn extends View {
     cx.spawn(async () => { await this.playFrom(Math.max(0, secs)); });
   }
 
-  // Kill audio when leaving the detail view so sound doesn't follow you out.
+  // Kill audio and forget the player when leaving the detail view, so sound doesn't follow you
+  // out and coming back starts clean.
   killAudio() {
-    if (!this.audio?.term) return;
-    const term = this.audio.term;
+    this.halt();
     this.audio = null;
-    if (!checking()) { try { hc(["kill", term]); } catch {} }
   }
 
   tickAudio(cx) {
-    if (!this.audio?.playing || checking()) return;
     const a = this.audio;
+    if (!a?.playing || checking()) return;
+    const run = a.run, term = a.term;
+    const current = () => this.audio === a && a.run === run;
     cx.spawn(async (cx) => {
       try {
-        // Check if terminal is still alive.
-        const gr = await hc(["get", a.term, "--json"]);
-        const info = JSON.parse(gr.stdout);
-        if (info.state !== "live") {
-          // Process ended. If near the end, it finished naturally.
-          if (a.dur != null && a.pos >= a.dur - 0.5) {
-            a.playing = false; a.pos = a.dur;
-          } else {
-            // Extract error reason from screen output.
-            a.playing = false;
-            try {
-              const rr = await hc(["read", a.term, "--lines", "20"]);
-              const lines = rr.stdout.replace(/\r/g, "\n").split("\n").filter(l => l.trim());
-              const errLine = lines.find(l => /SDL_OpenAudio.*Couldn't|audio open failed|Failed to open|No more combinations/i.test(l))
-                ?? lines[lines.length - 1] ?? "Playback stopped unexpectedly.";
-              a.reason = errLine.trim().slice(0, 120);
-            } catch { a.reason = "Playback stopped unexpectedly."; }
-          }
-          cx.notify(); return;
+        const info = JSON.parse((await hc(["get", term, "--json"])).stdout);
+        const live = info.state === "live";
+        const screen = (await hc(["read", term, "--lines", live ? "5" : "20"])).stdout;
+        if (!current()) return;
+        const elapsed = a.offset + (Date.now() - a.startedAt) / 1000;
+        const clock = parseFfplayClock(screen);
+        if (live) {
+          a.pos = clock ?? elapsed;
+        } else {
+          // The last tick can trail the end by a whole interval, so elapsed time counts too.
+          a.reason = exitReason(screen, Math.max(clock ?? 0, elapsed), a.dur);
+          a.term = null; a.playing = false;
+          if (a.reason) a.offset = a.pos;
+          else { a.pos = a.dur ?? a.pos; a.offset = 0; }
         }
-        // Read position from ffplay's clock.
-        const rr = await hc(["read", a.term, "--lines", "5"]);
-        const clock = parseFfplayClock(rr.stdout);
-        if (clock != null) a.pos = clock;
-        else a.pos = a.offset + (Date.now() - a.approxSince) / 1000;
         if (a.dur > 0) this.seek.set_value(Math.min(100, (a.pos / a.dur) * 100));
         cx.notify();
       } catch { /* transient hc failure, skip tick */ }
@@ -677,8 +678,9 @@ export default class Cairn extends View {
   audioBlock(t) {
     const a = this.audio;
     if (!a) return [div().text_size(11).text_color(t.dim).child("Loading\u2026")];
-    // If there's a reason (no player, remote space, dead device), show it as one dim line.
-    if (a.reason && !a.playing) {
+    // Nothing to play (no player, remote space, failed fetch): the reason alone. A failure of a
+    // playable clip keeps the controls, with the reason under them.
+    if (!a.file) {
       return [div().text_size(11).text_color(t.dim).child(a.reason)];
     }
     const btn = (id, label, on) => div().id(id).px(7).py(3).rounded(5).cursor_pointer()

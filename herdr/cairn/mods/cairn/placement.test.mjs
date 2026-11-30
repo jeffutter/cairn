@@ -7,8 +7,8 @@ const src = readFileSync(new URL("./main.js", import.meta.url), "utf8");
 const from = src.indexOf("function blocksOf"), to = src.indexOf("// Cairn review panel");
 assert(from > 0 && to > from, "markers not found in main.js");
 const { blocksOf, splitAtEmbeds, placeThreads, settleComments, withComments,
-  cacheTag, cacheRel, parseFfplayClock, playerArgv, pickPlayer, evictionPlan, fmtTime } =
-  new Function(`const CACHE = "data/cairn-cache"; ${src.slice(from, to)}; return { blocksOf, splitAtEmbeds, placeThreads, settleComments, withComments, cacheTag, cacheRel, parseFfplayClock, playerArgv, pickPlayer, evictionPlan, fmtTime };`)();
+  cacheTag, cacheRel, parseFfplayClock, exitReason, playerArgv, pickPlayer, evictionPlan, fmtTime } =
+  new Function(`const CACHE = "data/cairn-cache"; ${src.slice(from, to)}; return { blocksOf, splitAtEmbeds, placeThreads, settleComments, withComments, cacheTag, cacheRel, parseFfplayClock, exitReason, playerArgv, pickPlayer, evictionPlan, fmtTime };`)();
 
 // Mirrors loadDetail: embed parts keep their span and gain pic.
 const build = (md, embeds, heads) => splitAtEmbeds(md, embeds, heads).map((p) => (p.embed ? { ...p, pic: null } : p));
@@ -78,12 +78,20 @@ console.log("placement ok");
 {
   const stream = "ffplay version...\r\n  0.000 M-A vd=0.000 A-V=0.000\r\n  2.980 M-A vd=2.980 A-V=0.001\r\n  5.010 M-A vd=5.010 A-V=0.002\r\n";
   assert.equal(parseFfplayClock(stream), 5.01);
-  // Duration line only.
-  assert.equal(parseFfplayClock("Duration: 0:03:45.50, start: 0.000"), 225.5);
+  // The Duration header precedes the first status line and is not a position.
+  assert.equal(parseFfplayClock("Duration: 00:03:45.50, start: 0.000"), null);
   // Garbage returns null.
   assert.equal(parseFfplayClock("hello world no numbers here"), null);
   // Empty returns null.
   assert.equal(parseFfplayClock(""), null);
+}
+
+// exitReason: device errors win; otherwise only an early exit is a failure.
+{
+  assert.equal(exitReason("5.92 M-A", 5.92, 6), null);
+  assert.equal(exitReason("", 5.1, 6), null);
+  assert.equal(exitReason("2.00 M-A", 2, 6), "Playback stopped unexpectedly.");
+  assert.match(exitReason("SDL_OpenAudio (2 channels): Couldn't open audio device\n", 6, 6), /^SDL_OpenAudio/);
 }
 
 // pickPlayer matrix.
@@ -115,6 +123,8 @@ console.log("placement ok");
   const a20 = playerArgv("ffplay", "/tmp/x.ogg", 20);
   assert.ok(a20.includes("-ss"), "has -ss at offset 20");
   assert.ok(a20.includes("20"), "offset as string");
+  assert.equal(a20[a20.indexOf("-af") + 1], "atrim=start=20", "trims up to the exact offset");
+  assert.ok(!a0.includes("-af"), "no trim at offset 0");
 }
 
 // evictionPlan: keeps newest N, deletes rest.
