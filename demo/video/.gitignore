@@ -1,0 +1,7 @@
+node_modules/
+.env
+captures/
+__pycache__/
+# Renders stay local, except the one the README shows.
+exports/*
+!exports/cairn-demo.mp4

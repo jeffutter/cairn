@@ -1,0 +1,4 @@
+flowchart LR
+  cart[Cart] --> address[Address] --> pay{Card accepted?}
+  pay -->|yes| done[Order placed]
+  pay -->|no| retry[Retry] --> pay

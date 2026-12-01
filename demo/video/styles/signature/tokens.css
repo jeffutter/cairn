@@ -1,0 +1,18 @@
+@font-face { font-family: 'Inter'; src: url('./fonts/InterVariable.ttf') format('truetype'); font-weight: 100 900; }
+@font-face { font-family: 'Maple Mono NF'; src: url('./fonts/MapleMono-NF-Regular.ttf') format('truetype'); font-weight: 400; }
+
+:root {
+  --color-bg: #0f1826;
+  --color-fg: #e7edf6;
+  --color-accent: #e3b341;
+  --color-accent-2: #2ac3de;
+  --color-muted: #9aabc4;
+  --color-surface: #16243a;
+  --color-surface-2: #1e3050;
+  --color-border: #26384f;
+  --color-terminal: #101e30;
+
+  --font-display: 'Inter', sans-serif;
+  --font-body: 'Inter', sans-serif;
+  --font-mono: 'Maple Mono NF', monospace;
+}

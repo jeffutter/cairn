@@ -225,6 +225,22 @@
           HTMX_JS = htmxJs;
         } // envVars);
 
+        # `nix develop .#demo`: tools to record the captures of demo/video/.
+        # cairn comes from this flake's package so the recording matches a release build.
+        devShells.demo = pkgs.mkShell {
+          packages = [
+            cairn
+            pkgs.agent-browser
+            pkgs.asciinema-agg
+            pkgs.ffmpeg
+            pkgs.jq
+            pkgs.git
+            pkgs.python3
+          ];
+          # The font demo/video draws its terminals in.
+          MAPLE_FONT_DIR = "${pkgs.maple-mono.NF}/share/fonts";
+        };
+
         formatter = pkgs.nixpkgs-fmt;
       }
     );
