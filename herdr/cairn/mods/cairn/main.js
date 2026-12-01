@@ -1,7 +1,6 @@
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, TextView, InputState, Input, Slider, SliderTrack, SliderIndicator, SliderThumb, SliderState } from "gpui-base";
-import { spaces, panes, focused, exec, appHome, run, theme, settings, notify, nextCommand, hc, checking } from "herdr";
-import * as fs from "fs/promises";
+import { spaces, panes, focused, exec, appHome, writeTextFile, run, theme, settings, notify, nextCommand, hc, checking } from "herdr";
 import { Buffer } from "buffer";
 
 // herdr draws no http or data: images (TextView ignores them), only image(path) for a file
@@ -13,14 +12,16 @@ const CACHE = "data/cairn-cache";
 async function naturalSize(abs) {
   try {
     if (abs.endsWith(".svg")) {
-      const s = await fs.readFile(abs, "utf8"), tag = /<svg\b[^>]*>/i.exec(s)?.[0] ?? "";
+      const s = (await exec("head", ["-c", "65536", "--", abs])).stdout, tag = /<svg\b[^>]*>/i.exec(s)?.[0] ?? "";
       const num = (n) => { const m = new RegExp(`\\b${n}="([\\d.]+)(?:px)?"`).exec(tag); return m ? +m[1] : null; };
       let w = num("width"), h = num("height");
       const vb = /viewBox="[\d.\-]+[ ,]+[\d.\-]+[ ,]+([\d.]+)[ ,]+([\d.]+)"/.exec(tag);
       if ((!w || !h) && vb) { w = +vb[1]; h = +vb[2]; }
       return w && h ? { w, h } : null;
     }
-    const b = await fs.readFile(abs);
+    // Herdr reads files as UTF-8 text only, so the header's bytes come through base64.
+    const r = await exec("sh", ["-c", 'head -c 24 -- "$1" | base64', "sh", abs]);
+    const b = Buffer.from(r.stdout.trim(), "base64");
     if (b[0] === 0x89 && b[1] === 0x50) {
       const u32 = (o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
       return { w: u32(16), h: u32(20) };
@@ -491,14 +492,19 @@ export default class Cairn extends View {
   async fetchFile(id, rev, loc) {
     const tag = cacheTag(loc.on);
     const rel = cacheRel(tag, id, rev), dir = `${appHome()}/${rel}`;
-    if (!(await fs.exists(dir))) {
-      await fs.mkdir(dir, { recursive: true });
+    // The cache is handled through exec: Herdr denies a mod's `fs` module any path outside its
+    // own granted roots, and the cache must stay out of mods/ (writing there reloads the mod).
+    const list = async () => (await exec("ls", [dir])).stdout.split("\n")[0];
+    let name = await list();
+    if (!name) {
+      const made = await exec("mkdir", ["-p", dir]);
+      if (made.code !== 0) throw new Error(made.stderr.trim() || `cannot create ${dir}`);
       try {
         if (loc.on) await this.copyRemotePic(`${id}@${rev}`, dir, loc);
         else await this.cairn(["--json", "get", `${id}@${rev}`, "--out", dir], loc);
-      } catch (e) { await fs.rmdir(dir).catch(() => {}); throw e; }
+      } catch (e) { await exec("rm", ["-rf", "--", dir]).catch(() => {}); throw e; }
+      name = await list();
     }
-    const name = (await fs.readdir(dir))[0];
     return name ? { rel, abs: `${dir}/${name}`, name } : null;
   }
 
@@ -509,8 +515,9 @@ export default class Cairn extends View {
     const f = await this.fetchFile(id, rev, loc);
     if (!f) return null;
     if (f.name.endsWith(".svg")) {
-      const svg = await fs.readFile(f.abs, "utf8");
-      if (svg.includes("var(--")) await fs.writeFile(f.abs, flattenCssVars(svg));
+      // cat, not readTextFile: that stops at 1 MiB and an svg may be 10.
+      const r = await exec("cat", ["--", f.abs]);
+      if (r.code === 0 && r.stdout.includes("var(--")) await writeTextFile(f.abs, flattenCssVars(r.stdout), r.stdout);
     }
     return { path: `${f.rel}/${f.name}`, ...(await naturalSize(f.abs)) };
   }
@@ -524,7 +531,12 @@ export default class Cairn extends View {
     const nl = r.stdout.indexOf("\n"), name = r.stdout.slice(0, nl).replace(/[^\w.@-]/g, "_");
     if (nl < 1 || !name) throw new Error("remote cairn produced no file");
     if (r.stdout.length >= 8 * 1024 * 1024 - 1024) throw new Error("image too large to copy from the remote machine");
-    await fs.writeFile(`${dir}/${name}`, Buffer.from(r.stdout.slice(nl + 1).replace(/\s+/g, ""), "base64"));
+    // Herdr writes text only and the payload is too big for argv: park the base64, then decode it.
+    const b64 = `${dir}.b64`;
+    await exec("rm", ["-f", "--", b64]); // one left by an interrupted copy would block the write
+    await writeTextFile(b64, r.stdout.slice(nl + 1).replace(/\s+/g, ""), null);
+    const d = await exec("sh", ["-c", 'base64 -d < "$1" > "$2"; s=$?; rm -f -- "$1"; exit $s', "sh", b64, `${dir}/${name}`]);
+    if (d.code !== 0) throw new Error(d.stderr.trim() || "cannot decode the copied file");
   }
 
   // --- Audio player methods ---
@@ -717,7 +729,8 @@ export default class Cairn extends View {
 
   picElement(pic, t) {
     if (!pic) return null;
-    const max = Math.max(120, (this.width ?? 340) - 30);
+    // on_size_change measures window pixels; style lengths are scaled by the app's zoom.
+    const max = Math.max(120, (this.width ?? 340) / (settings().zoom || 1) - 30);
     const w = pic.w ? Math.min(pic.w, max) : max, h = pic.w && pic.h ? w * pic.h / pic.w : w * 0.6;
     return div().flex_none().rounded(6).overflow_hidden().border_1().border_color(t.border).bg("#ffffff").w(w).h(h).child(image(pic.path).flex_none().w(w).h(h));
   }
