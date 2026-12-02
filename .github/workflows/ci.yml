@@ -15,6 +15,6 @@ jobs:
   # required, not just convenient: Pele and htmx are embedded from Nix-fetched
   # files (PELE_JS, HTMX_JS), so a plain cargo run would test a stubbed build.
   check:
-    uses: jeffutter/belay/.github/workflows/rust-ci.yml@de39ed5560b71baf7e0a0edacaf8b9e9418c2ea1
+    uses: jeffutter/belay/.github/workflows/rust-ci.yml@496f590a99b6c94669a8c30ab4c99e203e0ce37e
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
