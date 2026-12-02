@@ -7,6 +7,10 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "github:ipetkov/crane";
+    # Pinned to the revision Cargo.lock names for every belay-* crate. Move both
+    # together: edit this rev, run `nix flake lock`, and `cargo update -p belay-cli`
+    # (and the other belay-* crates) to the same rev.
+    belay.url = "github:jeffutter/belay/de39ed5560b71baf7e0a0edacaf8b9e9418c2ea1";
     home-manager = {
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -19,13 +23,25 @@
     , flake-utils
     , rust-overlay
     , crane
+    , belay
     , home-manager
     ,
     }:
-    {
+    let
       # `services.cairn`: `cairn serve` as a launchd agent (macOS) or a systemd
-      # user service (Linux); see nix/home-module.nix.
-      homeManagerModules.default = import ./nix/home-module.nix self;
+      # user service (Linux), from belay's shared module.
+      serviceModule = belay.lib.mkServiceModule {
+        inherit self;
+        optionName = "cairn";
+        pname = "cairn";
+        envPrefix = "CAIRN";
+        subcommand = "serve";
+        defaultPort = 7878;
+        description = "cairn review server";
+      };
+    in
+    {
+      homeManagerModules.default = serviceModule;
     }
     // flake-utils.lib.eachDefaultSystem (
       system:
@@ -58,28 +74,19 @@
           hash = "sha256-4gndpcgjVHnzFm3vx3UOHbzVpcGAi3eS/C5nM3aPtEc=";
         };
 
-        commonArgs = {
-          inherit src;
-          PELE_JS = peleJs;
-          HTMX_JS = htmxJs;
-          strictDeps = true;
-          nativeBuildInputs = [ pkgs.clang ];
-          buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.libiconv ];
-        } // envVars;
+        tool = belay.lib.mkTool {
+          inherit pkgs craneLib src;
+          pname = "cairn";
+          clippyToml = ./clippy.toml;
+          # The scoping tests shell out to git.
+          nativeCheckInputs = [ pkgs.git ];
+          commonArgs = {
+            PELE_JS = peleJs;
+            HTMX_JS = htmxJs;
+          };
+        };
+        cairn = tool.package;
 
-        cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-
-        cairn = craneLib.buildPackage (commonArgs // {
-          inherit cargoArtifacts;
-          doCheck = false; # nextest runs in checks.nextest
-        });
-        # The agent skill: a directory holding SKILL.md, so another flake can
-        # link it as a whole skill directory (e.g. ~/.claude/skills/cairn).
-        skill = pkgs.runCommand "cairn-skill" { nativeBuildInputs = [ cairn ]; } ''
-          mkdir -p $out
-          cairn skill > $out/SKILL.md
-          cairn skill --check $out/SKILL.md
-        '';
         # The Herdr mod (herdr/cairn/mods/cairn), laid out as a Herdr home's mods/ folder so
         # another flake can link $out/mods/cairn into ~/.config/herdr-app/mods/. The mod's
         # cairn binary is pinned to this flake's package.
@@ -107,7 +114,7 @@
             hm = home-manager.lib.homeManagerConfiguration {
               inherit pkgs;
               modules = [
-                (import ./nix/home-module.nix self)
+                serviceModule
                 {
                   home.username = "cairn-check";
                   home.homeDirectory =
@@ -150,24 +157,42 @@
           services.cairn.port = 0;
           services.cairn.extraArgs = [ "--bind" "0.0.0.0" ];
         };
+        escaped = homeModuleReport {
+          services.cairn.enable = true;
+          services.cairn.extraArgs = [ "100%" "$HOME" ];
+        };
+
+        # Words as the platform renders them: quoted for systemd, bare for the
+        # shell-escaped launchd arguments.
+        words = ws:
+          lib.concatStringsSep " " (
+            map (w: if pkgs.stdenv.hostPlatform.isLinux then ''"${w}"'' else lib.escapeShellArg w) ws
+          );
 
         homeModuleCheck = pkgs.runCommand "cairn-home-module-check" { } ''
           set -eu
           fail() { echo "FAIL: $1" >&2; exit 1; }
           contains() { case "$1" in *"$2"*) ;; *) fail "expected '$2' in '$1'" ;; esac; }
 
-          # Default config runs `cairn serve --port 7878` (the cairn binary path
-          # ends in /cairn), and the database env matches where the CLI looks.
+          # Default config runs `cairn serve --port 7878`, and the database env
+          # matches where the CLI looks. On Linux every word of ExecStart is
+          # double-quoted; on macOS the arguments are rendered shell-escaped.
           echo "default cmdline: ${defaults.cmdline}"
           echo "override cmdline: ${overrides.cmdline}"
           echo "db env: ${defaults.dbEnv}"
           echo "lifecycle: ${defaults.lifecycle}"
-          contains "${defaults.cmdline}" "cairn serve --port 7878"
-          contains "${defaults.dbEnv}" "CAIRN_DB="
-          contains "${defaults.dbEnv}" "/cairn/cairn.db"
+          contains ${lib.escapeShellArg defaults.cmdline} ${lib.escapeShellArg (words [ "serve" "--port" "7878" ])}
+          contains ${lib.escapeShellArg defaults.dbEnv} "CAIRN_DB="
+          contains ${lib.escapeShellArg defaults.dbEnv} "/cairn/cairn.db"
 
           # port = 0 plus extraArgs render onto the same command line.
-          contains "${overrides.cmdline}" "cairn serve --port 0 --bind 0.0.0.0"
+          contains ${lib.escapeShellArg overrides.cmdline} ${lib.escapeShellArg (words [ "--port" "0" "--bind" "0.0.0.0" ])}
+
+          ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            # systemd expands % and $ in ExecStart, so extraArgs must reach it
+            # escaped (%% and $$) to arrive literal.
+            contains ${lib.escapeShellArg escaped.cmdline} ${lib.escapeShellArg (words [ "100%%" "$$HOME" ])}
+          ''}
 
           # Regression lock (runs on every CI leg): launchd bools must render as
           # plist-style text, never Nix toString's bash "1". It shares the
@@ -194,22 +219,14 @@
       {
         packages = {
           default = cairn;
-          inherit skill herdr-mod;
+          # The agent skill: a directory holding SKILL.md, so another flake can
+          # link it as a whole skill directory (e.g. ~/.claude/skills/cairn).
+          inherit (tool) skill;
+          inherit herdr-mod;
         };
 
-        checks = {
-          build = cairn;
+        checks = tool.checks // {
           inherit herdr-mod homeModuleCheck;
-          clippy = craneLib.cargoClippy (commonArgs // {
-            inherit cargoArtifacts;
-            cargoClippyExtraArgs = "--all-targets -- -D warnings";
-          });
-          fmt = craneLib.cargoFmt { inherit src; };
-          nextest = craneLib.cargoNextest (commonArgs // {
-            inherit cargoArtifacts;
-            # The scoping tests shell out to git.
-            nativeCheckInputs = [ pkgs.git ];
-          });
         };
 
         devShells.default = pkgs.mkShell ({
