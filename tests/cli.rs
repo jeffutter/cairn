@@ -28,7 +28,7 @@ fn bad_flag_exits_two_with_json_error() {
     let out = cairn().arg("--nope").output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     let v: serde_json::Value = serde_json::from_slice(&out.stderr).expect("stderr is a JSON error");
-    assert_eq!(v["code"], "usage");
+    assert_eq!(v["error"]["code"], "usage");
 }
 
 mod roundtrip {
@@ -3349,7 +3349,7 @@ mod output_format {
         let o = run(&db, &["list"], &[("CAIRN_FORMAT", "yaml")]);
         assert_eq!(o.status.code(), Some(2));
         let v: serde_json::Value = serde_json::from_slice(&o.stderr).unwrap();
-        assert_eq!(v["code"], "usage");
+        assert_eq!(v["error"]["code"], "usage");
         // A flag decides before the env var is looked at.
         let o = run(&db, &["--json", "list"], &[("CAIRN_FORMAT", "yaml")]);
         assert_eq!(o.status.code(), Some(0));

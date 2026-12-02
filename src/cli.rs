@@ -2,11 +2,12 @@
 
 use std::path::PathBuf;
 
+use belay_cli::{Globals, Parsed};
+use belay_core::{Caller, ToolInfo};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::config::resolve_db_path_from_env;
 use crate::diagram::Format;
-use crate::error::Error;
 use crate::kind::Kind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -24,42 +25,33 @@ impl Role {
     }
 }
 
+/// What belay needs to know about this tool.
+pub const TOOL: ToolInfo = ToolInfo {
+    name: "cairn",
+    env_prefix: "CAIRN",
+    human_role: Some("reviewer"),
+    version: env!("CARGO_PKG_VERSION"),
+};
+
+// belay declares the shared flags (--db --json --text --role --author
+// --session) and has no way to add more, so `project` sits beside them in `Cli`.
+belay_cli::global_args!("CAIRN", human = "reviewer");
+
+impl Parsed for Cli {
+    fn globals(&self) -> Globals {
+        self.global.values()
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "cairn", version, about = "Review Artifacts with agents")]
 pub struct Cli {
-    /// Attribution role for this invocation
-    #[arg(
-        long,
-        global = true,
-        env = "CAIRN_ROLE",
-        value_enum,
-        default_value = "agent"
-    )]
-    pub role: Role,
-
-    /// Author name (default: the role name)
-    #[arg(long, global = true, env = "CAIRN_AGENT")]
-    pub author: Option<String>,
-
-    /// Session label (falls back to CLAUDE_CODE_SESSION_ID)
-    #[arg(long, global = true, env = "CAIRN_SESSION")]
-    pub session: Option<String>,
-
-    /// Database path
-    #[arg(long, global = true, env = "CAIRN_DB")]
-    pub db: Option<String>,
+    #[command(flatten)]
+    pub global: GlobalArgs,
 
     /// Project root path or name (default: detected from the cwd)
     #[arg(long, global = true, env = "CAIRN_PROJECT")]
     pub project: Option<String>,
-
-    /// Print JSON (the default in agent sessions and when output is not a terminal; env CAIRN_FORMAT=json|text)
-    #[arg(long, global = true)]
-    pub json: bool,
-
-    /// Print human-readable text (the default on a terminal outside agent sessions)
-    #[arg(long, global = true)]
-    pub text: bool,
 
     #[command(subcommand)]
     pub command: Command,
@@ -289,44 +281,33 @@ pub struct Context {
     pub project: Option<String>,
 }
 
-fn non_empty(v: Option<String>) -> Option<String> {
-    v.filter(|s| !s.is_empty())
-}
-
 impl Cli {
-    /// Resolve defaults and fallbacks. `fallback_session` is the value of
-    /// `CLAUDE_CODE_SESSION_ID`, passed in so tests need not touch the env.
-    pub fn resolve(self, fallback_session: Option<String>) -> (Context, Command) {
-        let author = non_empty(self.author).unwrap_or_else(|| self.role.as_str().to_string());
-        let session_explicit = non_empty(self.session);
-        let session = session_explicit.clone().or(non_empty(fallback_session));
+    /// Build the `Context` from belay's resolved caller and flags.
+    pub fn resolve(self, caller: &Caller, globals: &Globals) -> (Context, Command) {
+        let role = match caller.role {
+            belay_core::Role::Agent => Role::Agent,
+            belay_core::Role::Human => Role::Reviewer,
+        };
+        // `--db` as typed wins; an empty or absent one falls through to
+        // CAIRN_DB and the data directory.
+        let db_path = match globals.db.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+            Some(p) => p.clone(),
+            None => resolve_db_path_from_env(None),
+        };
         let ctx = Context {
-            role: self.role,
-            author,
-            session,
-            session_explicit,
-            db_path: resolve_db_path_from_env(self.db.as_deref()),
+            role,
+            author: caller.author.clone(),
+            session: caller.session.clone(),
+            session_explicit: caller
+                .session_explicit
+                .then(|| caller.session.clone())
+                .flatten(),
+            db_path,
             // An empty value is meaningful ("disable detection"), so keep it.
             project: self.project,
         };
         (ctx, self.command)
     }
-}
-
-/// Parse argv. Help and version print and exit 0; other clap failures become
-/// a usage `Error` (exit 2).
-pub fn parse<I, T>(args: I) -> Result<Cli, Error>
-where
-    I: IntoIterator<Item = T>,
-    T: Into<std::ffi::OsString> + Clone,
-{
-    Cli::try_parse_from(args).map_err(|e| {
-        if e.use_stderr() {
-            Error::Usage(e.render().to_string().trim().to_string())
-        } else {
-            e.exit()
-        }
-    })
 }
 
 #[cfg(test)]
@@ -342,38 +323,54 @@ mod tests {
         .unwrap()
     }
 
+    /// Run `args` through belay's parser with only `vars` in the environment.
+    fn resolve(args: &[&str], vars: &[(&str, &str)]) -> Context {
+        let env = belay_core::Env {
+            vars: vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), (*v).into()))
+                .collect(),
+            ..Default::default()
+        };
+        let args = std::iter::once("cairn")
+            .chain(args.iter().copied())
+            .chain(["get", "x"])
+            .map(Into::into)
+            .collect();
+        let (bc, root) = belay_cli::Cli::parse::<Cli>(&TOOL, args, env).unwrap();
+        root.resolve(bc.caller().unwrap(), bc.globals()).0
+    }
+
     #[test]
     fn defaults() {
-        let c = cli(&["--db", "/d.db"]);
-        // CAIRN_* env vars are not set by the test harness for role/author.
-        let ctx = c.resolve(None).0;
-        assert_eq!(ctx.author, ctx.role.as_str());
+        let ctx = resolve(&["--db", "/d.db"], &[]);
+        assert_eq!(ctx.role, Role::Agent);
+        assert_eq!(ctx.author, "agent");
         assert_eq!(ctx.db_path, PathBuf::from("/d.db"));
     }
 
     #[test]
     fn reviewer_role_names_default_author() {
-        let ctx = cli(&["--role", "reviewer", "--db", "/d.db"])
-            .resolve(None)
-            .0;
+        let ctx = resolve(&["--role", "reviewer", "--db", "/d.db"], &[]);
         assert_eq!(ctx.role, Role::Reviewer);
         assert_eq!(ctx.author, "reviewer");
     }
 
     #[test]
     fn explicit_author_and_session() {
-        let ctx = cli(&[
-            "--author",
-            "bot",
-            "--session",
-            "s1",
-            "--project",
-            "p",
-            "--db",
-            "/d",
-        ])
-        .resolve(Some("fallback".into()))
-        .0;
+        let ctx = resolve(
+            &[
+                "--author",
+                "bot",
+                "--session",
+                "s1",
+                "--project",
+                "p",
+                "--db",
+                "/d",
+            ],
+            &[],
+        );
         assert_eq!(ctx.author, "bot");
         assert_eq!(ctx.session.as_deref(), Some("s1"));
         assert_eq!(ctx.project.as_deref(), Some("p"));
@@ -381,22 +378,12 @@ mod tests {
 
     #[test]
     fn explicit_session_excludes_fallback() {
-        let ctx = cli(&["--db", "/d"]).resolve(Some("fallback".into())).0;
-        if std::env::var_os("CAIRN_SESSION").is_none() {
-            assert_eq!(ctx.session_explicit, None);
-        }
-        let ctx = cli(&["--db", "/d", "--session", "s"])
-            .resolve(Some("fallback".into()))
-            .0;
+        let vars = [("CLAUDE_CODE_SESSION_ID", "fallback")];
+        let ctx = resolve(&["--db", "/d"], &vars);
+        assert_eq!(ctx.session.as_deref(), Some("fallback"));
+        assert_eq!(ctx.session_explicit, None);
+        let ctx = resolve(&["--db", "/d", "--session", "s"], &vars);
         assert_eq!(ctx.session_explicit.as_deref(), Some("s"));
-    }
-
-    #[test]
-    fn session_falls_back() {
-        let ctx = cli(&["--db", "/d"]).resolve(Some("fallback".into())).0;
-        if std::env::var_os("CAIRN_SESSION").is_none() {
-            assert_eq!(ctx.session.as_deref(), Some("fallback"));
-        }
     }
 
     #[test]
@@ -423,12 +410,5 @@ mod tests {
             c.command,
             Command::Edit { addresses, .. } if addresses == vec![12, 14]
         ));
-    }
-
-    #[test]
-    fn bad_role_is_usage_error() {
-        let err = parse(["cairn", "--role", "boss", "get", "x"]).unwrap_err();
-        assert_eq!(err.exit_code(), 2);
-        assert_eq!(err.code(), "usage");
     }
 }

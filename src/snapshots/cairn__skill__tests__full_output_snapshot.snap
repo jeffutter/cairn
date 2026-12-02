@@ -6,7 +6,7 @@ expression: generate()
 name: cairn
 description: Submit documents, diagrams, images and html pages to cairn for human review, and read and answer the reviewer's Comments. Use when you want a human to review or comment on something you produced.
 cairn_version: 0.3.1
-hash: 7454af5e03ef5ecf8057cb1fbe30dc960c61ff6c14b7e6294366a8fc6711887a
+hash: 900782cfd122c16bb50fc742b12feec41e031121cfde48822038524260084d2b
 ---
 
 # cairn
@@ -104,13 +104,13 @@ It prints the URL of the running server. Exit 3 means no server runs: ask the hu
 
 Accepted by every command.
 
-- `--role <ROLE>`: Attribution role for this invocation [env: CAIRN_ROLE] [default: agent] [values: agent, reviewer]
-- `--author <AUTHOR>`: Author name (default: the role name) [env: CAIRN_AGENT]
-- `--session <SESSION>`: Session label (falls back to CLAUDE_CODE_SESSION_ID) [env: CAIRN_SESSION]
-- `--db <DB>`: Database path [env: CAIRN_DB]
+- `--db <DB>`: Database file (`CAIRN_DB`)
+- `--json`: Print JSON (`CAIRN_FORMAT=json`)
+- `--text`: Print text (`CAIRN_FORMAT=text`)
+- `--role <ROLE>`: The caller's role (`CAIRN_ROLE`) [values: agent, reviewer]
+- `--author <AUTHOR>`: Author name; defaults to the role name (`CAIRN_AUTHOR`)
+- `--session <SESSION>`: Session label; falls back to CLAUDE_CODE_SESSION_ID (`CAIRN_SESSION`)
 - `--project <PROJECT>`: Project root path or name (default: detected from the cwd) [env: CAIRN_PROJECT]
-- `--json`: Print JSON (the default in agent sessions and when output is not a terminal; env CAIRN_FORMAT=json|text)
-- `--text`: Print human-readable text (the default on a terminal outside agent sessions)
 
 ### Exit codes
 
