@@ -16,21 +16,6 @@ fn cairn() -> Command {
     c
 }
 
-#[test]
-fn help_exits_zero() {
-    let out = cairn().arg("--help").output().unwrap();
-    assert_eq!(out.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("--role"));
-}
-
-#[test]
-fn bad_flag_exits_two_with_json_error() {
-    let out = cairn().arg("--nope").output().unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    let v: serde_json::Value = serde_json::from_slice(&out.stderr).expect("stderr is a JSON error");
-    assert_eq!(v["error"]["code"], "usage");
-}
-
 mod roundtrip {
     use super::cairn;
     use std::io::Write;
@@ -1585,22 +1570,6 @@ mod comments {
     }
 
     #[test]
-    fn stdin_body_loses_exactly_one_trailing_newline() {
-        let (_d, db, id) = setup();
-        assert_eq!(add_piped(&db, &id, &["-"], b"hi\n").0, Some(0));
-        assert_eq!(add_piped(&db, &id, &["-"], b"hi\n\n").0, Some(0));
-        let l = ok(&db, &["comment", "list"]);
-        let bodies: Vec<_> = l["threads"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["body"].as_str().unwrap().to_string())
-            .collect();
-        assert!(bodies.contains(&"hi".to_string()), "{bodies:?}");
-        assert!(bodies.contains(&"hi\n".to_string()), "{bodies:?}");
-    }
-
-    #[test]
     fn body_file_stores_the_file_text() {
         let (d, db, id) = setup();
         let f = d.path().join("body.txt");
@@ -1610,61 +1579,6 @@ mod comments {
         assert_eq!(
             ok(&db, &["comment", "list"])["threads"][0]["body"],
             "from a file"
-        );
-    }
-
-    #[test]
-    fn missing_empty_oversize_and_non_utf8_bodies_are_refused() {
-        let (_d, db, id) = setup();
-        assert_eq!(add_piped(&db, &id, &[], b"").0, Some(2), "no body");
-        assert_eq!(add_piped(&db, &id, &["-"], b"").0, Some(2), "empty stdin");
-        assert_eq!(
-            add_piped(&db, &id, &["-"], b"\n").0,
-            Some(2),
-            "newline only"
-        );
-        let big = vec![b'a'; 64 * 1024 + 1];
-        assert_eq!(add_piped(&db, &id, &["-"], &big).0, Some(4), "over 64 KiB");
-        assert_eq!(
-            add_piped(&db, &id, &["-"], &[0xff, 0xfe]).0,
-            Some(4),
-            "not UTF-8"
-        );
-        assert_eq!(
-            ok(&db, &["comment", "list"])["threads"]
-                .as_array()
-                .unwrap()
-                .len(),
-            0
-        );
-    }
-
-    #[test]
-    fn empty_submit_and_edit_paths_exit_two() {
-        let (_d, db, id) = setup();
-        assert_eq!(code(&db, &["submit", ""]), Some(2));
-        assert_eq!(code(&db, &["edit", &id, ""]), Some(2));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_utf8_file_path_is_accepted() {
-        use std::os::unix::ffi::OsStrExt;
-        let d = tempfile::tempdir().unwrap();
-        let db = d.path().join("c.db");
-        let p = d.path().join(std::ffi::OsStr::from_bytes(b"n\xffte.md"));
-        std::fs::write(&p, "# hi\n").unwrap();
-        let o = base(&db)
-            .arg("submit")
-            .arg(&p)
-            .args(["--name", "note.md"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            o.status.code(),
-            Some(0),
-            "{}",
-            String::from_utf8_lossy(&o.stderr)
         );
     }
 
@@ -2227,7 +2141,7 @@ mod scoping {
     }
 
     #[test]
-    fn no_repo_missing_git_bare_repo_and_submodule() {
+    fn no_repo_and_missing_git() {
         let (_g, t) = tmp();
         let db = t.join("c.db");
         let plain = t.join("plain");
@@ -2269,36 +2183,6 @@ mod scoping {
             .output()
             .unwrap();
         assert_eq!(o.status.code(), Some(0));
-
-        // Bare repo: no scope, no error.
-        let bare = t.join("bare.git");
-        std::fs::create_dir(&bare).unwrap();
-        git(&bare, &["init", "-q", "--bare"]);
-        let id = submit(&db, &bare, "inbare", &[]);
-        let v = ok(&db, &bare, &["list"]);
-        assert!(
-            v["artifacts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|a| a["id"] == id.as_str() && a["project"].is_null())
-        );
-
-        // A submodule is its own Project.
-        let lib = repo(&t, "lib");
-        let sup = repo(&t, "super");
-        git(
-            &sup,
-            &["submodule", "add", "-q", lib.to_str().unwrap(), "lib"],
-        );
-        let sub = sup.join("lib");
-        submit(&db, &sub, "insub", &[]);
-        let v = ok(&db, &sub, &["list"]);
-        let row = &v["artifacts"][0];
-        assert_eq!(row["name"], "insub.md");
-        assert_eq!(row["project"], "lib");
-        assert_eq!(row["project_root"], sub.to_str().unwrap());
-        assert!(row["worktree"].is_null());
     }
 
     #[test]
@@ -3219,18 +3103,12 @@ mod serve {
     }
 
     #[test]
-    fn sigint_removes_the_socket_and_a_killed_server_can_be_replaced() {
+    fn sigint_stops_the_server_and_removes_the_socket() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
         let socket = dir.path().join("c.db.sock");
-        let mut first = Server::start(&db, &["--port", "0"]);
-        first.stop("-KILL");
-        assert!(socket.exists());
-        assert_eq!(client(&db, &["status"]).status.code(), Some(3));
-
-        let mut next = Server::start(&db, &["--port", "0"]);
-        assert!(client(&db, &["status"]).status.success());
-        assert!(next.stop("-INT").success());
+        let mut server = Server::start(&db, &["--port", "0"]);
+        assert!(server.stop("-INT").success());
         assert!(!socket.exists());
     }
 

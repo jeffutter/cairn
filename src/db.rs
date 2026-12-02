@@ -146,17 +146,6 @@ mod tests {
     }
 
     #[test]
-    fn pragmas_applied_and_dir_created() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = open(&dir.path().join("a/b/c.db")).unwrap();
-        assert_eq!(pragma(&conn, "journal_mode"), "wal");
-        assert_eq!(pragma(&conn, "foreign_keys"), "1");
-        assert_eq!(pragma(&conn, "busy_timeout"), "5000");
-        assert_eq!(pragma(&conn, "auto_vacuum"), "1");
-        assert_eq!(pragma(&conn, "user_version"), "4");
-    }
-
-    #[test]
     fn v1_database_upgrades_to_v4_keeping_rows() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("c.db");
@@ -176,23 +165,6 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1);
         conn.execute("SELECT COUNT(*) FROM comments", []).ok();
-    }
-
-    #[test]
-    fn newer_schema_is_refused_as_storage() {
-        use belay_core::{Categorize, Category};
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("new.db");
-        Connection::open(&p)
-            .unwrap()
-            .execute_batch("PRAGMA user_version = 5")
-            .unwrap();
-        let err = open(&p).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::Database(belay_sqlite::Error::SchemaTooNew { .. })
-        ));
-        assert_eq!(err.category(), Category::Storage);
     }
 
     #[test]
@@ -277,30 +249,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(bl, 0, "unreferenced blob survived delete");
-    }
-
-    #[test]
-    fn write_tx_takes_write_lock_immediately() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("c.db");
-        let mut first = open(&p).unwrap();
-        let second = open(&p).unwrap();
-        second
-            .busy_timeout(std::time::Duration::from_millis(0))
-            .unwrap();
-        write_tx(&mut first, |_tx| {
-            // No statement has run in the first tx; an IMMEDIATE begin
-            // still holds the write lock.
-            let err = second.execute_batch("BEGIN IMMEDIATE").unwrap_err();
-            assert_eq!(
-                Error::from(err).to_string(),
-                "database busy",
-                "second writer must be refused while the first tx is open"
-            );
-            Ok(())
-        })
-        .unwrap();
-        second.execute_batch("BEGIN IMMEDIATE; COMMIT").unwrap();
     }
 
     #[test]

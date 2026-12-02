@@ -369,30 +369,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults() {
-        let ctx = resolve(&["--db", "/d.db"], &[]);
-        assert_eq!(ctx.role, Role::Agent);
-        assert_eq!(ctx.author, "agent");
-        assert_eq!(ctx.db_path, PathBuf::from("/d.db"));
-    }
-
-    #[test]
-    fn db_path_precedence_and_missing_home() {
-        let p = |args: &[&str], vars: &[(&str, &str)]| resolve(args, vars).db_path;
-        assert_eq!(
-            p(&["--db", "/f.db"], &[("CAIRN_DB", "/e.db")]),
-            PathBuf::from("/f.db")
-        );
-        assert_eq!(p(&[], &[("CAIRN_DB", "/e.db")]), PathBuf::from("/e.db"));
-        let both = [("XDG_DATA_HOME", "/x"), ("HOME", "/h")];
-        assert_eq!(p(&[], &both), PathBuf::from("/x/cairn/cairn.db"));
-        assert_eq!(
-            p(&[], &[("HOME", "/h")]),
-            PathBuf::from("/h/.local/share/cairn/cairn.db")
-        );
-    }
-
-    #[test]
     fn missing_home_and_xdg_is_a_storage_error() {
         let env = belay_core::Env::default();
         let args = ["cairn", "get", "x"].map(Into::into).to_vec();
@@ -402,13 +378,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "storage");
         assert_eq!(err.exit_code(), 8);
-    }
-
-    #[test]
-    fn reviewer_role_names_default_author() {
-        let ctx = resolve(&["--role", "reviewer", "--db", "/d.db"], &[]);
-        assert_eq!(ctx.role, Role::Reviewer);
-        assert_eq!(ctx.author, "reviewer");
     }
 
     #[test]

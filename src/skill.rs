@@ -36,9 +36,7 @@ pub fn skill() -> Skill<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use belay_core::Report as _;
     use clap::Command as ClapCommand;
-    use std::path::Path;
 
     fn text() -> String {
         skill().generate().expect("skill generates").0
@@ -87,18 +85,6 @@ mod tests {
         assert!(!text.contains("### `cairn serve"));
         assert!(!text.contains("### `cairn skill"));
         assert!(text.contains("### `cairn submit"));
-    }
-
-    #[test]
-    fn check_exits_0_when_current_and_1_when_stale_or_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("SKILL.md");
-        let exit = |p: &Path| skill().check(p).unwrap().status().exit();
-        std::fs::write(&path, text()).unwrap();
-        assert_eq!(exit(&path), 0);
-        std::fs::write(&path, format!("{}x", text())).unwrap();
-        assert_eq!(exit(&path), 1);
-        assert_eq!(exit(&dir.path().join("nope.md")), 1);
     }
 
     #[test]

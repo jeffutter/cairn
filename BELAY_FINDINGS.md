@@ -71,7 +71,7 @@ and 9 are review notes from CAI-29 and CAI-30 whose evidence is the commit messa
 - **Expected**: belay's field-specific wording for an empty input.
 - **Happened**: exit 2 from clap's PathBuf parser: "a value is required for '<PATH>'".
 - **Suggested fix**: give `ByteSource::arg` a custom parser that names the field.
-- **Workaround**: none needed. Test `empty_submit_and_edit_paths_exit_two` pins the behavior.
+- **Workaround**: none needed. The test was removed in the cleanup because belay owns the behavior.
 
 ### Finding 9: TooLong has no byte counts
 
@@ -358,7 +358,7 @@ Gaps:
 1. The expected gap did not occur: an empty `PATH` is rejected at parse. `ByteSource::arg` uses
    `value_parser!(PathBuf)` (`ByteSource::arg`) and clap's PathBuf parser refuses an empty value ("a value is
    required for '<PATH>'", exit 2). Verified with `cairn submit ""` and `cairn edit <id> ""`; tests in
-   `tests/cli.rs` (`empty_submit_and_edit_paths_exit_two`). No cairn code needed. The message is clap's
+   clap (the cairn test was later removed). No cairn code needed. The message is clap's
    generic one, not belay's field wording.
 2. `ByteSource` cannot say whether the path is `-` before `resolve`, and `resolve` reads stdin eagerly
    (text.rs, `ByteSource::resolve`). cairn used to check "submitting from stdin requires --kind and --name"
@@ -409,9 +409,8 @@ changes", plus one bug fixed (below).
 scripts (`demo/seed.sh`, `demo/env.sh`, `demo/video/herdr/capture.py`) set it, so the new binary ignored it and the
 author would be `agent` instead of `claude`; `docs/cli.md` and `docs/data-model.md` documented the old name; the test
 helpers cleared only `CAIRN_AGENT`, so an inherited `CAIRN_AUTHOR` would leak into tests. All now say `CAIRN_AUTHOR`
-(also the comment in `herdr/cairn/mods/cairn/main.js`, no code change). Regression test:
-`author_comes_from_cairn_author_not_cairn_agent` in `tests/contract.rs` (the new name sets the author, the old one is
-ignored).
+(also the comment in `herdr/cairn/mods/cairn/main.js`, no code change). The regression test
+`author_comes_from_cairn_author_not_cairn_agent` was removed in the cleanup commit.
 
 ### Table
 
