@@ -29,7 +29,7 @@ Build and test inside `nix develop` (or via direnv). It sets `PELE_JS` (Mermaid 
 - **Revisions are immutable file sets stored in sqlite** (ADR 0003). Kind is fixed at creation. Markdown sections are addressed by heading path (`sections.rs`); markdown embeds other Artifacts with `cairn:<id>` (`embeds.rs`), resolved at submit.
 - **Two origins.** `serve` runs two axum listeners: UI + API on `--port` (7878) and untrusted agent content on `--content-port` (default port+1), so agent-supplied html/svg can never act as the UI (ADR 0005). A non-loopback `--bind` drops the DNS-rebinding guard and has no auth.
 - **Mermaid** is rendered server-side by Pele in embedded QuickJS (`rquickjs`, `diagram.rs`); `serve` keeps one long-lived engine.
-- **Errors** are one enum with stable codes (`error.rs`) mapped to both CLI exit codes (`error::EXIT_CODES`, also used by the generated skill) and HTTP statuses.
+- **Errors** are one enum with stable codes (`error.rs`) mapped to both CLI exit codes (belay `Categorize` in `error.rs`; the generated skill takes its exit table from belay-skill) and HTTP statuses.
 - **Output** is JSON inside agent sessions, formatted by context (`output.rs`).
 - **Scoping**: Project/Worktree come from git detection (`scope.rs`); default database is `$XDG_DATA_HOME/cairn/cairn.db` (override `--db` / `CAIRN_DB`). No config file; every option is a flag with an env var.
 - UI is server-rendered with maud + htmx; CSS and JS live in `src/ui/` and are embedded, with no npm or JS build.
