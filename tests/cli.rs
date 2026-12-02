@@ -1542,6 +1542,116 @@ mod comments {
         );
     }
 
+    /// Pipe `input` to `comment add <id> <args>` and return (exit, stderr).
+    fn add_piped(
+        db: &std::path::Path,
+        id: &str,
+        args: &[&str],
+        input: &[u8],
+    ) -> (Option<i32>, String) {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut c = base(db)
+            .args(["comment", "add", id])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A refused read may close the pipe early.
+        let _ = c.stdin.take().unwrap().write_all(input);
+        let o = c.wait_with_output().unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    fn stdin_body_loses_exactly_one_trailing_newline() {
+        let (_d, db, id) = setup();
+        assert_eq!(add_piped(&db, &id, &["-"], b"hi\n").0, Some(0));
+        assert_eq!(add_piped(&db, &id, &["-"], b"hi\n\n").0, Some(0));
+        let l = ok(&db, &["comment", "list"]);
+        let bodies: Vec<_> = l["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["body"].as_str().unwrap().to_string())
+            .collect();
+        assert!(bodies.contains(&"hi".to_string()), "{bodies:?}");
+        assert!(bodies.contains(&"hi\n".to_string()), "{bodies:?}");
+    }
+
+    #[test]
+    fn body_file_stores_the_file_text() {
+        let (d, db, id) = setup();
+        let f = d.path().join("body.txt");
+        std::fs::write(&f, "from a file\n").unwrap();
+        let (code, err) = add_piped(&db, &id, &["--body-file", f.to_str().unwrap()], b"");
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(
+            ok(&db, &["comment", "list"])["threads"][0]["body"],
+            "from a file"
+        );
+    }
+
+    #[test]
+    fn missing_empty_oversize_and_non_utf8_bodies_are_refused() {
+        let (_d, db, id) = setup();
+        assert_eq!(add_piped(&db, &id, &[], b"").0, Some(2), "no body");
+        assert_eq!(add_piped(&db, &id, &["-"], b"").0, Some(2), "empty stdin");
+        assert_eq!(
+            add_piped(&db, &id, &["-"], b"\n").0,
+            Some(2),
+            "newline only"
+        );
+        let big = vec![b'a'; 64 * 1024 + 1];
+        assert_eq!(add_piped(&db, &id, &["-"], &big).0, Some(4), "over 64 KiB");
+        assert_eq!(
+            add_piped(&db, &id, &["-"], &[0xff, 0xfe]).0,
+            Some(4),
+            "not UTF-8"
+        );
+        assert_eq!(
+            ok(&db, &["comment", "list"])["threads"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn empty_submit_and_edit_paths_exit_two() {
+        let (_d, db, id) = setup();
+        assert_eq!(code(&db, &["submit", ""]), Some(2));
+        assert_eq!(code(&db, &["edit", &id, ""]), Some(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_file_path_is_accepted() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("c.db");
+        let p = d.path().join(std::ffi::OsStr::from_bytes(b"n\xffte.md"));
+        std::fs::write(&p, "# hi\n").unwrap();
+        let o = base(&db)
+            .arg("submit")
+            .arg(&p)
+            .args(["--name", "note.md"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
     fn highest(db: &std::path::Path) -> i64 {
         ok(db, &["comment", "list"])["highest_comment_id"]
             .as_i64()
@@ -3640,15 +3750,11 @@ mod audio {
         let o = stdin_bytes(&db, &["-", "--kind", "audio", "--name", "big"], &big);
         assert_eq!(o.status.code(), Some(4));
         let err = String::from_utf8_lossy(&o.stderr);
-        assert!(err.contains("100 MiB"), "{err}");
-        assert!(err.contains("104857601"), "{err}");
-        assert_eq!(
-            rusqlite::Connection::open(&db)
-                .unwrap()
-                .query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
+        // belay's `ByteSource` reports the ceiling without the byte counts
+        // (BELAY_FINDINGS.md, "Text arguments", gap 5).
+        assert!(err.contains("over the size limit"), "{err}");
+        // Refused while reading stdin, before the database is opened.
+        assert!(!db.exists());
     }
 
     /// A file over the cap is refused from metadata, without reading it.

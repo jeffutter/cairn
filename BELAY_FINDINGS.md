@@ -162,3 +162,47 @@ Deliberate differences:
 
 Format rule: belay's `decide` has the same precedence as the removed `output::decide` (flags, `CAIRN_FORMAT`,
 agent marker, terminal) and the same four markers, so detection is unchanged.
+
+## Text arguments (CAI-28)
+
+`comment add` takes `PositionalText<Body>` (`src/cli.rs`, limit `limits::MAX_COMMENT_BYTES`); `submit` and
+`edit` take `ByteSource` (limit `limits::MAX_AUDIO_INPUT_BYTES` at `resolve`). The adapter (`src/lib.rs`)
+resolves them with one `belay_cli::Input::stdin()` and hands `logic.rs` a `Source` or a `String`, so
+`logic.rs` still never reads stdin. belay lines below are in checkout de39ed5, `crates/belay-cli/src/text.rs`.
+
+Behaviour changes:
+
+- Comment text from stdin or `--body-file` loses one trailing newline (`\r\n` too); `printf 'hi\n\n'` stores
+  `hi\n`. Inline text is kept as given.
+- Empty or newline-only stdin for a comment is a usage error, exit 2 (`TextCause::Empty`, text.rs:183).
+  Before, it posted whatever `comments::add` accepted.
+- Non-UTF-8 comment text is `invalid`, exit 4 (was usage, exit 2).
+- A non-UTF-8 submit/edit file path is accepted; its file name is used lossily, so `submit` of such a file
+  needs `--name`.
+
+Gaps:
+
+1. The expected gap did not occur: an empty `PATH` is rejected at parse. `ByteSource::arg` uses
+   `value_parser!(PathBuf)` (`ByteSource::arg`) and clap's PathBuf parser refuses an empty value ("a value is
+   required for '<PATH>'", exit 2). Verified with `cairn submit ""` and `cairn edit <id> ""`; tests in
+   `tests/cli.rs` (`empty_submit_and_edit_paths_exit_two`). No cairn code needed. The message is clap's
+   generic one, not belay's field wording.
+2. `ByteSource` cannot say whether the path is `-` before `resolve`, and `resolve` reads stdin eagerly
+   (text.rs, `ByteSource::resolve`). cairn used to check "submitting from stdin requires --kind and --name"
+   before it read stdin; now stdin is read first and the check follows in `logic::submit`. Same exit 2, but a
+   producer on the pipe is drained first (up to 100 MiB). belay could expose `is_stdin()`.
+3. "directory or file or `-`" is expressible: `-` is read as `Source::Stdin`, any other path comes back
+   unchecked as `Source::Path`, and cairn still does `is_dir`/`metadata` itself. The fixed help ("File,
+   directory (html Bundle) or `-` for stdin") matches cairn's wording; the skill reference lost "an" in
+   "(an html Bundle)" for `submit`. `edit --section` stays a plain `--section` string; nothing needed from belay.
+4. A comment body over the limit is `TextCause::TooLong` ("body: the input is over the size limit", exit 4)
+   without byte counts, not `limits::check_comment`'s message. `comments::add` still runs `check_comment`
+   for API and UI callers (inline text up to the limit passes both).
+5. Same for stdin over the audio transport ceiling: the CLI says "path: the input is over the size limit"
+   instead of "100 MiB ... 104857601 bytes". It now happens before the database is opened. The API's 422
+   message is unchanged. The test `over_cap_stdin_submit_exits_four_naming_the_cap` asserts the new text.
+6. `PositionalText` help renders the body as `[BODY]` (optional brackets) in the generated skill reference
+   although it is required: the file flag can stand in for it (`Shape::SOLE_ARG` is false for it). Usage line
+   is `cairn comment add [OPTIONS] <TARGET> [BODY]`; clap still refuses a missing body with exit 2.
+7. `submit -` on a terminal is refused by `Input` (`TextCause::Terminal`, exit 2); not tested here because the
+   test harness has no pty. belay's own tests cover it.

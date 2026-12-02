@@ -34,6 +34,9 @@ pub enum Error {
     /// The database stayed locked past the busy timeout.
     #[error("{0}")]
     Busy(String),
+    /// A text argument or a `-` path could not be read (belay's text types).
+    #[error(transparent)]
+    Input(#[from] belay_cli::TextError),
 }
 
 impl Categorize for Error {
@@ -47,6 +50,7 @@ impl Categorize for Error {
             Error::Failure(_) => Category::Failure,
             Error::Storage(_) => Category::Storage,
             Error::Busy(_) => Category::Busy,
+            Error::Input(e) => e.category(),
         }
     }
 }

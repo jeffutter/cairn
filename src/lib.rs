@@ -21,34 +21,11 @@ pub mod serve;
 pub mod skill;
 pub mod ui;
 
-use std::io::Read;
-
 use belay_core::{RawText, Reply};
 use cli::{Command, CommentAction, Context};
 use error::Error;
 use logic::GetOutput;
 use output::{CommentsResult, Deleted, Files, Listing};
-
-/// Read stdin for a submitted path, up to the coarse transport ceiling. The
-/// per-file and per-Revision limits are decided in `bundle::prepare`.
-fn read_stdin_input() -> Result<Vec<u8>, Error> {
-    let mut buf = Vec::new();
-    std::io::stdin()
-        .take(limits::MAX_AUDIO_INPUT_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| Error::Usage(format!("cannot read -: {e}")))?;
-    Ok(buf)
-}
-
-/// Read stdin for a Comment body, capped at `limits::MAX_COMMENT_BYTES`.
-fn read_stdin_comment() -> Result<Vec<u8>, Error> {
-    let mut buf = Vec::new();
-    std::io::stdin()
-        .take(limits::MAX_COMMENT_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| Error::Usage(format!("cannot read stdin: {e}")))?;
-    Ok(buf)
-}
 
 /// An unreadable cwd just means nothing to detect.
 fn cwd() -> std::path::PathBuf {
@@ -94,7 +71,7 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
         return Ok(Reply::new(status));
     }
     let c = logic::Ctx { ctx, cwd: cwd() };
-    let mut stdin = read_stdin_input;
+    let mut input = belay_cli::Input::stdin();
     Ok(match command {
         Command::View { target, url } => {
             let port = std::env::var("CAIRN_PORT").ok();
@@ -110,16 +87,20 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
             kind,
             name,
             format,
-        } => Reply::new(logic::submit(&c, &path, kind, name, format, &mut stdin)?),
+        } => {
+            let source = path.resolve(&mut input, limits::MAX_AUDIO_INPUT_BYTES)?;
+            Reply::new(logic::submit(&c, source, kind, name, format)?)
+        }
         Command::Edit {
             id,
             path,
             base,
             section,
             addresses,
-        } => Reply::new(logic::edit(
-            &c, &id, &path, base, section, &addresses, &mut stdin,
-        )?),
+        } => {
+            let source = path.resolve(&mut input, limits::MAX_AUDIO_INPUT_BYTES)?;
+            Reply::new(logic::edit(&c, &id, source, base, section, &addresses)?)
+        }
         Command::List {
             kind,
             mine,
@@ -179,8 +160,8 @@ fn run_comment(action: CommentAction, ctx: &Context) -> Result<Reply, Error> {
             section,
             reply,
         } => {
-            let mut stdin = read_stdin_comment;
-            let r = logic::comment_add(&c, &target, &body, lines, section, reply, &mut stdin)?;
+            let body = body.resolve(&mut belay_cli::Input::stdin())?;
+            let r = logic::comment_add(&c, &target, &body, lines, section, reply)?;
             Ok(Reply::new(r))
         }
         CommentAction::Resolve { thread_id } => {

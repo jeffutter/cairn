@@ -1,12 +1,14 @@
 //! The artifact commands as logic: typed input in, typed result out.
 //!
 //! Nothing here prints, reads the environment, reads stdin or asks for the
-//! current directory. `lib::run` is the adapter that does those and hands the
-//! results to `output::emit`. Stdin is passed as a lazy reader so validation
-//! errors still win over a blocking read.
+//! current directory. `lib::run` is the adapter that does those (stdin arrives
+//! already read, inside a `Source` or a resolved body) and hands the results
+//! to `output::emit`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use belay_cli::Source;
 
 use crate::cli::Context;
 use crate::error::Error;
@@ -28,42 +30,45 @@ impl Ctx<'_> {
     }
 }
 
-/// Reads stdin (capped at `limits::MAX_AUDIO_INPUT_BYTES + 1` by the adapter).
-/// Called only once the command's own validation has passed.
-pub type StdinReader<'a> = &'a mut dyn FnMut() -> Result<Vec<u8>, Error>;
-
-/// Read a submitted path: a file, a directory (a Bundle) or `-` for stdin.
-/// A single file is returned under its own file name, or `-` for stdin.
+/// Read a submitted source: a file, a directory (a Bundle) or the bytes of
+/// stdin, which the adapter already read (belay's `ByteSource`). A single file
+/// is returned under its own file name, or `-` for stdin.
 ///
 /// Only the coarse transport ceiling is applied here. The per-file and
 /// per-Revision limits are decided in `bundle::prepare`, on the bytes cairn
 /// actually stores: an audio submit arrives bigger than what it becomes.
-fn read_input(path: &str, stdin: StdinReader) -> Result<bundle::Input, Error> {
-    let io = |e: std::io::Error| Error::Usage(format!("cannot read {path}: {e}"));
-    if path == "-" {
-        return Ok(bundle::Input {
-            files: vec![bundle::RawFile {
-                path: "-".into(),
-                bytes: stdin()?,
-            }],
-            dir: false,
-        });
-    }
-    let meta = std::fs::metadata(path).map_err(io)?;
+fn read_input(source: Source) -> Result<bundle::Input, Error> {
+    let path = match source {
+        Source::Stdin(bytes) => {
+            return Ok(bundle::Input {
+                files: vec![bundle::RawFile {
+                    path: "-".into(),
+                    bytes,
+                }],
+                dir: false,
+            });
+        }
+        Source::Path(path) => path,
+    };
+    let shown = path.display();
+    let io = |e: std::io::Error| Error::Usage(format!("cannot read {shown}: {e}"));
+    let meta = std::fs::metadata(&path).map_err(io)?;
     if meta.is_dir() {
-        return bundle::read_dir(Path::new(path));
+        return bundle::read_dir(&path);
     }
     // Reading it all would be worse than refusing it: this is the same check
     // prepare runs, made from metadata so a huge file is never buffered.
     limits::check_audio_input(meta.len())?;
-    let file_name = Path::new(path)
+    // A non-UTF-8 name is accepted: `submit` replaces this with `--name`, and
+    // `edit` keeps the stored path.
+    let file_name = path
         .file_name()
-        .and_then(|n| n.to_str())
+        .map(|n| n.to_string_lossy().into_owned())
         .ok_or_else(|| Error::Usage(format!("no file name in {path:?}")))?;
     Ok(bundle::Input {
         files: vec![bundle::RawFile {
-            path: file_name.to_string(),
-            bytes: std::fs::read(path).map_err(io)?,
+            path: file_name,
+            bytes: std::fs::read(&path).map_err(io)?,
         }],
         dir: false,
     })
@@ -103,20 +108,25 @@ pub fn view(
 
 pub fn submit(
     c: &Ctx,
-    path: &str,
+    source: Source,
     kind: Option<kind::Kind>,
     name: Option<String>,
     format: Option<diagram::Format>,
-    stdin: StdinReader,
 ) -> Result<artifact::Ref, Error> {
     let ctx = c.ctx;
-    let from_stdin = path == "-";
+    let from_stdin = matches!(source, Source::Stdin(_));
+    // Lossy only for the extension and messages; the real path is read below.
+    let path_lossy = match &source {
+        Source::Stdin(_) => "-".to_string(),
+        Source::Path(p) => p.to_string_lossy().into_owned(),
+    };
+    let path = path_lossy.as_str();
     if from_stdin && (kind.is_none() || name.is_none()) {
         return Err(Error::Usage(
             "submitting from stdin requires --kind and --name".into(),
         ));
     }
-    let is_dir = !from_stdin && Path::new(path).is_dir();
+    let is_dir = matches!(&source, Source::Path(p) if p.is_dir());
     // A directory can only be an html Bundle.
     let kind = match (kind, format, is_dir) {
         (None, _, true) => kind::Kind::Html,
@@ -141,7 +151,10 @@ pub fn submit(
         // Prefer the path's own last component so a missing file
         // reaches read_input's error; canonicalize only for '.'/'..'.
         None => {
-            let p = Path::new(path);
+            let p = match &source {
+                Source::Path(p) => p.as_path(),
+                Source::Stdin(_) => Path::new("-"),
+            };
             p.file_name()
                 .map(PathBuf::from)
                 .or_else(|| {
@@ -153,7 +166,7 @@ pub fn submit(
                 .ok_or_else(|| Error::Usage(format!("no file name in {path:?}")))?
         }
     };
-    let mut input = read_input(path, stdin)?;
+    let mut input = read_input(source)?;
     if !input.dir {
         input.files[0].path = name.clone();
     }
@@ -175,18 +188,17 @@ pub fn submit(
 pub fn edit(
     c: &Ctx,
     id: &str,
-    path: &str,
+    source: Source,
     base: Option<i64>,
     section: Option<String>,
     addresses: &[i64],
-    stdin: StdinReader,
 ) -> Result<artifact::Ref, Error> {
     if id.contains('@') {
         return Err(Error::Usage(
             "edit takes a bare artifact id, not id@revision".into(),
         ));
     }
-    let mut input = read_input(path, stdin)?;
+    let mut input = read_input(source)?;
     let mut conn = db::open(&c.ctx.db_path)?;
     match section {
         Some(q) => {
@@ -472,8 +484,8 @@ fn write_out(dir: &Path, files: &[artifact::StoredFile]) -> Result<Vec<FileEntry
     Ok(listing)
 }
 
-/// Reads a Comment body from stdin (capped at `limits::MAX_COMMENT_BYTES + 1`
-/// by the adapter). Called only when the body is `-`.
+/// Add a Comment. `body` is already resolved: inline, from `--body-file` or
+/// from stdin (belay's `PositionalText`).
 pub fn comment_add(
     c: &Ctx,
     target: &str,
@@ -481,17 +493,10 @@ pub fn comment_add(
     lines: Option<(i64, i64)>,
     section: Option<String>,
     reply: Option<i64>,
-    stdin: StdinReader,
 ) -> Result<comments::Added, Error> {
-    let body = if body == "-" {
-        String::from_utf8(stdin()?)
-            .map_err(|_| Error::Usage("comment body is not valid UTF-8".into()))?
-    } else {
-        body.to_string()
-    };
     let mut conn = db::open(&c.ctx.db_path)?;
     let locator = comments::Locator { lines, section };
-    comments::add(&mut conn, c.ctx, target, &body, &locator, reply)
+    comments::add(&mut conn, c.ctx, target, body, &locator, reply)
 }
 
 /// Resolve (`resolved`) or reopen a Thread.

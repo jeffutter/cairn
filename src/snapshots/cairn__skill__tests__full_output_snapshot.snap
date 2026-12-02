@@ -6,7 +6,7 @@ expression: generate()
 name: cairn
 description: Submit documents, diagrams, images and html pages to cairn for human review, and read and answer the reviewer's Comments. Use when you want a human to review or comment on something you produced.
 cairn_version: 0.3.1
-hash: 82518c785935fd3f68cff4374334b1f46a21c66f24bb3aac0fa8ee6f2905a7f8
+hash: e967c82bc67b6318f7c1c8e2166141c28a3c6352a8c807e51c8ae42ab317bc6e
 ---
 
 # cairn
@@ -137,7 +137,7 @@ Store a new Artifact and print its ref
 cairn submit [OPTIONS] <PATH>
 ```
 
-- `<PATH>`: File, directory (an html Bundle) or `-` for stdin
+- `<PATH>`: File, directory (html Bundle) or `-` for stdin
 - `--kind <KIND>`: Artifact Kind (inferred from the extension; required for stdin) [values: markdown, html, image, diagram, audio]
 - `--name <NAME>`: Artifact name (default: the file name; required for stdin)
 - `--format <FORMAT>`: Diagram format (`.mmd` implies mermaid; required for svg and stdin) [values: mermaid, svg]
@@ -238,11 +238,12 @@ cairn comment <COMMAND>
 Add a Comment (a new Thread, or a reply with --reply)
 
 ```
-cairn comment add [OPTIONS] <TARGET> <BODY>
+cairn comment add [OPTIONS] <TARGET> [BODY]
 ```
 
 - `<TARGET>`: `abc123` or `abc123@2`; defaults to the latest Revision
-- `<BODY>`: Comment text, or `-` for stdin
+- `[BODY]`: Comment text, or `-` for stdin
+- `--body-file <PATH>`: Read the body from a file, or `-` for stdin
 - `--lines <LINES>`: Anchor to a line range of a text Artifact (`a-b` or `a`); the quote is stored
 - `--section <SECTION>`: Anchor to a markdown Section ("A > B"), resolved against the Comment's own Revision
 - `--reply <COMMENT_ID>`: Reply in the Thread of this root Comment id

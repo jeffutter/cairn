@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use belay_cli::{Globals, Parsed};
+use belay_cli::{ByteSource, Globals, Parsed, PositionalText};
 use belay_core::{Caller, Specs, ToolInfo};
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -57,6 +57,14 @@ pub struct Cli {
     pub command: Command,
 }
 
+belay_cli::text_name!(
+    Body,
+    "body",
+    "BODY",
+    "Comment text, or `-` for stdin",
+    crate::limits::MAX_COMMENT_BYTES
+);
+
 #[derive(Debug, Subcommand, Specs)]
 pub enum Command {
     /// Serve the web UI and the untrusted-content port (loopback unless --bind)
@@ -84,8 +92,8 @@ pub enum Command {
     /// Store a new Artifact and print its ref
     #[belay(writes, needs_dir)]
     Submit {
-        /// File, directory (an html Bundle) or `-` for stdin
-        path: String,
+        #[command(flatten)]
+        path: ByteSource,
         /// Artifact Kind (inferred from the extension; required for stdin)
         #[arg(long, value_enum)]
         kind: Option<Kind>,
@@ -101,8 +109,8 @@ pub enum Command {
     Edit {
         /// Artifact id (no `@revision`)
         id: String,
-        /// File, directory (html Bundle) or `-` for stdin
-        path: String,
+        #[command(flatten)]
+        path: ByteSource,
         /// Refuse unless this is still the latest Revision (exit 5)
         #[arg(long)]
         base: Option<i64>,
@@ -227,8 +235,8 @@ pub enum CommentAction {
     Add {
         /// `abc123` or `abc123@2`; defaults to the latest Revision
         target: String,
-        /// Comment text, or `-` for stdin
-        body: String,
+        #[command(flatten)]
+        body: PositionalText<Body>,
         /// Anchor to a line range of a text Artifact (`a-b` or `a`); the quote is stored
         #[arg(long, value_parser = parse_lines, conflicts_with = "reply")]
         lines: Option<(i64, i64)>,
