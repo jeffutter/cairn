@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use belay_cli::{Globals, Parsed};
-use belay_core::{Caller, ToolInfo};
+use belay_core::{Caller, Specs, ToolInfo};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::config::resolve_db_path_from_env;
@@ -57,9 +57,10 @@ pub struct Cli {
     pub command: Command,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Subcommand, Specs)]
 pub enum Command {
     /// Serve the web UI and the untrusted-content port (loopback unless --bind)
+    #[belay(local, hidden_from_skill)]
     Serve {
         /// UI port; 0 picks a free port
         #[arg(long, env = "CAIRN_PORT", default_value_t = 7878)]
@@ -81,6 +82,7 @@ pub enum Command {
         reviewer_name: String,
     },
     /// Store a new Artifact and print its ref
+    #[belay(writes, needs_dir)]
     Submit {
         /// File, directory (an html Bundle) or `-` for stdin
         path: String,
@@ -95,6 +97,7 @@ pub enum Command {
         format: Option<Format>,
     },
     /// Replace an Artifact's content with a new Revision and print its ref
+    #[belay(writes)]
     Edit {
         /// Artifact id (no `@revision`)
         id: String,
@@ -111,6 +114,7 @@ pub enum Command {
         addresses: Vec<i64>,
     },
     /// Print an Artifact's content: `abc123` or `abc123@2`
+    #[belay(reads)]
     Get {
         /// `abc123` or `abc123@2`; defaults to the latest Revision
         target: String,
@@ -125,6 +129,7 @@ pub enum Command {
         render: bool,
     },
     /// Print the web UI URL of an Artifact (`abc123` or `abc123@2`), on the running server if there is one
+    #[belay(reads)]
     View {
         /// `abc123` or `abc123@2`
         target: String,
@@ -133,18 +138,22 @@ pub enum Command {
         url: Option<String>,
     },
     /// Ask the running `cairn serve` for its URL and ports (exit 3 if none is running)
+    #[belay(reads)]
     Status,
     /// List a markdown Artifact's headings with their paths and sizes
+    #[belay(reads)]
     Outline {
         /// `abc123` or `abc123@2`; defaults to the latest Revision
         target: String,
     },
     /// List a markdown Artifact's `cairn:` embeds, resolved now, with line and alt text
+    #[belay(reads)]
     Embeds {
         /// `abc123` or `abc123@2`; defaults to the latest Revision
         target: String,
     },
     /// List Artifacts, newest activity first
+    #[belay(reads, needs_dir)]
     List {
         /// Only this Kind
         #[arg(long, value_enum)]
@@ -177,12 +186,14 @@ pub enum Command {
         action: CommentAction,
     },
     /// Print SKILL.md for agents to stdout (--check <PATH>: exit 1 if an installed copy is stale)
+    #[belay(local, hidden_from_skill)]
     Skill {
         /// Compare this installed copy with the current output; exit 0 if current, 1 if stale
         #[arg(long, value_name = "PATH")]
         check: Option<String>,
     },
     /// Delete Artifacts with all their Revisions
+    #[belay(writes)]
     Delete {
         /// Artifact ids
         #[arg(required = true, num_args = 1..)]
@@ -209,9 +220,10 @@ pub(crate) fn parse_lines(s: &str) -> Result<(i64, i64), String> {
     }
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Subcommand, Specs)]
 pub enum CommentAction {
     /// Add a Comment (a new Thread, or a reply with --reply)
+    #[belay(writes)]
     Add {
         /// `abc123` or `abc123@2`; defaults to the latest Revision
         target: String,
@@ -228,16 +240,19 @@ pub enum CommentAction {
         reply: Option<i64>,
     },
     /// Resolve a Thread
+    #[belay(writes)]
     Resolve {
         /// Root Comment id of the Thread
         thread_id: i64,
     },
     /// Reopen a resolved Thread
+    #[belay(writes)]
     Reopen {
         /// Root Comment id of the Thread
         thread_id: i64,
     },
     /// List Threads (open ones by default, on any Revision, stale included)
+    #[belay(reads, needs_dir)]
     List {
         /// Only this Artifact (no `@revision`); ignores the Session scope
         target: Option<String>,
@@ -401,5 +416,76 @@ mod tests {
             c.command,
             Command::Edit { addresses, .. } if addresses == vec![12, 14]
         ));
+    }
+
+    fn runnable(cmd: &clap::Command, prefix: &[String], out: &mut Vec<Vec<String>>) {
+        for sub in cmd.get_subcommands().filter(|s| s.get_name() != "help") {
+            let mut path = prefix.to_vec();
+            path.push(sub.get_name().to_string());
+            if sub.has_subcommands() {
+                runnable(sub, &path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn specs_match_the_clap_tree() {
+        use clap::CommandFactory;
+        let mut want = Vec::new();
+        runnable(&Cli::command(), &[], &mut want);
+        want.sort();
+        let mut got: Vec<Vec<String>> = Command::specs()
+            .iter()
+            .map(|s| s.path.iter().map(|n| n.to_string()).collect())
+            .collect();
+        got.sort();
+        assert_eq!(got, want);
+        assert!(!got.contains(&vec!["comment".to_string()]));
+    }
+
+    #[test]
+    fn specs_pin_the_flags() {
+        let specs = Command::specs();
+        let find = |p: &str| {
+            specs
+                .iter()
+                .find(|s| s.path.join(" ") == p)
+                .unwrap_or_else(|| panic!("no spec for {p}"))
+        };
+        for p in ["serve", "skill"] {
+            let s = find(p);
+            assert!(s.local && !s.in_skill, "{p}");
+        }
+        for p in [
+            "status",
+            "view",
+            "list",
+            "get",
+            "outline",
+            "embeds",
+            "comment list",
+        ] {
+            let s = find(p);
+            assert!(!s.writes && !s.local, "{p}");
+        }
+        for p in [
+            "submit",
+            "edit",
+            "delete",
+            "comment add",
+            "comment resolve",
+            "comment reopen",
+        ] {
+            assert!(find(p).writes, "{p}");
+        }
+        let mut dirs: Vec<String> = specs
+            .iter()
+            .filter(|s| s.needs_dir)
+            .map(|s| s.path.join(" "))
+            .collect();
+        dirs.sort();
+        assert_eq!(dirs, ["comment list", "list", "submit"]);
     }
 }
