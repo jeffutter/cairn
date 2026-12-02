@@ -222,3 +222,157 @@ Gaps:
    is `cairn comment add [OPTIONS] <TARGET> [BODY]`; clap still refuses a missing body with exit 2.
 7. `submit -` on a terminal is refused by `Input` (`TextCause::Terminal`, exit 2); not tested here because the
    test harness has no pty. belay's own tests cover it.
+
+## Parity (CAI-36)
+
+Provenance. Old binary: cairn 0.3.1 built at `fedfe13` (the last commit before the port) in a throwaway worktree outside
+the repo, under `nix develop`, then the worktree was removed. New binary: HEAD `265a02b`, same build. Every case ran
+once per binary, on its own fresh copy of `/home/jeffutter/belay-baseline/workstation/cairn/backup.db` (schema 3), with
+`CAIRN_PROJECT=none`, `env -i`, and `CLAUDECODE=1` unless the case is about the marker. Each case starts by submitting
+`baseline.md` and posting one reviewer Comment, and the saved `*.cmd` captures are replayed with their artifact id
+replaced by that one. Ids, timestamps and the binary name are normalised before comparing. Terminal cases run under
+`script` (stdin, stdout and stderr are a pty). The harness lived in the scratchpad and is not committed.
+
+Database. sha256 of `backup.db` before and after: `0cd789d447e40b04ca474b9fdbc8d31cf90adeb3e4ee9706e9dad2e6b00b3567`
+(unchanged). Side effect to report: the baseline directory's empty `backup.db-wal` and its `backup.db-shm` are gone.
+Two read-only `sqlite3` calls on the original (to print the schema and `user_version`) opened it as the last connection,
+and SQLite removes both files on close. The data file is byte identical; the wal was 0 bytes and the shm is rebuilt on
+open. Nothing else read the original: all runs used copies.
+
+Migration. After the replayed cases both copies are at `user_version` 4 with an identical `.schema` and identical row
+counts (artifacts 5, revisions 5, comments 1, blobs 5, revision_files 5, embeds 0), and `foreign_key_check` is empty.
+The one-transaction versus per-step migration difference is therefore invisible in the result, as the table row says.
+
+Result: 79 cases, 23 identical, 56 differ, every difference mapped to one table row of belay-design.md "Behavior that
+changes", plus one bug fixed (below).
+
+### Bug found and fixed
+
+`CAIRN_AGENT` became `CAIRN_AUTHOR` in the port, but the repo still used the old name in places that matter: the demo
+scripts (`demo/seed.sh`, `demo/env.sh`, `demo/video/herdr/capture.py`) set it, so the new binary ignored it and the
+author would be `agent` instead of `claude`; `docs/cli.md` and `docs/data-model.md` documented the old name; the test
+helpers cleared only `CAIRN_AGENT`, so an inherited `CAIRN_AUTHOR` would leak into tests. All now say `CAIRN_AUTHOR`
+(also the comment in `herdr/cairn/mods/cairn/main.js`, no code change). Regression test:
+`author_comes_from_cairn_author_not_cairn_agent` in `tests/contract.rs` (the new name sets the author, the old one is
+ignored).
+
+### Table
+
+| case | old exit | new exit | old output (start) | new output (start) | explaining row |
+|---|---|---|---|---|---|
+| `p-role-tty-agentflag` | 0 | 0 | `#1 IDX@1 highest_comment_id 1 {"threads":[{"id":1,"artifact_id":"IDX","revision":1,"latest` | `#1 IDX@1 highest_comment_id 1 {"threads":[{"id":1,"artifact_id":"IDX","revision":1,"latest` | same |
+| `p-role-tty-author-env` | 0 | 0 | `#1 IDX@1 highest_comment_id 1 {"threads":[{"id":1,"artifact_id":"IDX","revision":1,"latest` | `#1 IDX@1 highest_comment_id 1 {"threads":[{"id":1,"artifact_id":"IDX","revision":1,"latest` | `CAIRN_AGENT` becomes `CAIRN_AUTHOR`; A person at a terminal becomes `reviewer` instead of `agent` |
+| `p-role-tty-comment` | 0 | 0 | `#1 IDX@1 highest_comment_id 1 {"threads":[{"id":1,"artifact_id":"IDX","revision":1,"latest` | `#1 IDX@1 highest_comment_id 1 {"threads":[{"id":1,"artifact_id":"IDX","revision":1,"latest` | `CAIRN_AGENT` becomes `CAIRN_AUTHOR`; A person at a terminal becomes `reviewer` instead of `agent` |
+| `p-tty-edit-stdin` | 0 | 2 | `IDX@2` | `error: path: cannot read standard input from a terminal` | `submit -` and `edit -` refuse to read from a terminal |
+| `p-tty-list-agentflag` | 0 | 0 | `ID        KIND      NAME              REV  OPEN  AUTHOR  BYTES    UPDATED                 ` | `ID        KIND      NAME              REV  OPEN  AUTHOR  BYTES    UPDATED                 ` | same |
+| `p-tty-list-marker-human` | 0 | 0 | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | same |
+| `p-tty-list-marker` | 0 | 0 | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | same |
+| `p-tty-list` | 0 | 0 | `ID        KIND      NAME              REV  OPEN  AUTHOR  BYTES    UPDATED                 ` | `ID        KIND      NAME              REV  OPEN  AUTHOR  BYTES    UPDATED                 ` | same |
+| `p-tty-nonutf8-pipe` | 0 | 0 | `ID        KIND      NAME         REV  OPEN  AUTHOR  BYTES  UPDATED                   PROJE` | `ID        KIND      NAME         REV  OPEN  AUTHOR  BYTES  UPDATED                   PROJE` | same |
+| `p-tty-submit-stdin` | 0 | 2 | `ID@1` | `error: path: cannot read standard input from a terminal` | `submit -` and `edit -` refuse to read from a terminal |
+| `r-edit-conflict` | 6 | 5 | `{"code":"conflict","message":"stale base: you edited from @1 but latest_revision is 2, wri` | `{"error":{"code":"conflict","message":"stale base: you edited from @1 but latest_revision ` | Conflict moves from 6 to 5, timeout from 5 to 7, errors nest |
+| `r-list-all-json` | 0 | 0 | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | same |
+| `r-list-all-text` | 0 | 0 | `ID        KIND      NAME              REV  OPEN  AUTHOR  BYTES    UPDATED                 ` | `ID        KIND      NAME              REV  OPEN  AUTHOR  BYTES    UPDATED                 ` | same |
+| `r-list-ok` | 0 | 0 | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | same |
+| `r-submit-bad-diagram` | 4 | 4 | `{"code":"rejected_input","message":"mermaid: unsupported-diagram: No diagram type detected` | `{"error":{"code":"invalid","message":"mermaid: unsupported-diagram: No diagram type detect` | `rejected_input` becomes `invalid`, errors nest (exit 4 kept); oversize message is the CAI-28 text-limit wording: Long text fields gain a size limit |
+| `r-submit-bad-flag-nomarker` | 2 | 2 | `{"code":"usage","message":"error: unexpected argument '--nope' found\n\n  tip: to pass '--` | `{"error":{"code":"usage","message":"unexpected argument '--nope' found\n\n  tip: to pass '` | Errors nest: JSON error is `{"error":{"code","message"}}`, the clap `error: ` prefix is dropped (Conflict ... errors nest) |
+| `r-submit-bad-flag` | 2 | 2 | `{"code":"usage","message":"error: unexpected argument '--nope' found\n\n  tip: to pass '--` | `{"error":{"code":"usage","message":"unexpected argument '--nope' found\n\n  tip: to pass '` | Errors nest: JSON error is `{"error":{"code","message"}}`, the clap `error: ` prefix is dropped (Conflict ... errors nest) |
+| `r-submit-missing-file` | 2 | 2 | `{"code":"usage","message":"cannot read absent.md: No such file or directory (os error 2)"}` | `{"error":{"code":"usage","message":"cannot read absent.md: No such file or directory (os e` | Errors nest: JSON error is `{"error":{"code","message"}}`, the clap `error: ` prefix is dropped (Conflict ... errors nest) |
+| `r-submit-ok` | 0 | 0 | `{"id":"ID","revision":1,"ref":"ID@1"}` | `{"id":"ID","revision":1,"ref":"ID@1"}` | same |
+| `r-submit-stdin-no-kind` | 2 | 2 | `{"code":"usage","message":"submitting from stdin requires --kind and --name"}` | `{"error":{"code":"usage","message":"submitting from stdin requires --kind and --name"}}` | Errors nest: JSON error is `{"error":{"code","message"}}`, the clap `error: ` prefix is dropped (Conflict ... errors nest) |
+| `r-submit-stdin-ok` | 0 | 0 | `{"id":"ID","revision":1,"ref":"ID@1"}` | `{"id":"ID","revision":1,"ref":"ID@1"}` | same |
+| `r-wait-not-found` | 3 | 3 | `{"code":"not_found","message":"no artifact zzzzzz"}` | `{"error":{"code":"not_found","message":"no artifact zzzzzz"}}` | Errors nest: JSON error is `{"error":{"code","message"}}`, the clap `error: ` prefix is dropped (Conflict ... errors nest) |
+| `r-wait-ok` | 0 | 0 | `{"threads":[{"id":1,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"st` | `{"threads":[{"id":1,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"st` | same |
+| `r-wait-timeout-text` | 5 | 7 | `highest_comment_id 1` | `highest_comment_id 1` | Conflict moves from 6 to 5, timeout from 5 to 7, errors nest |
+| `r-wait-timeout` | 5 | 7 | `{"threads":[],"highest_comment_id":1}` | `{"threads":[],"highest_comment_id":1}` | Conflict moves from 6 to 5, timeout from 5 to 7, errors nest |
+| `t-author-env-new` | 0 | 0 | `{"id":2,"thread_id":2,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"` | `{"id":2,"thread_id":2,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"` | `CAIRN_AGENT` becomes `CAIRN_AUTHOR`; A person at a terminal becomes `reviewer` instead of `agent` |
+| `t-author-env-old` | 0 | 0 | `{"id":2,"thread_id":2,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"` | `{"id":2,"thread_id":2,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"` | `CAIRN_AGENT` becomes `CAIRN_AUTHOR`; A person at a terminal becomes `reviewer` instead of `agent` |
+| `t-author-flag` | 0 | 0 | `{"id":2,"thread_id":2,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"` | `{"id":2,"thread_id":2,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"` | same |
+| `t-edit-empty-path` | 2 | 2 | `{"code":"usage","message":"cannot read : No such file or directory (os error 2)"}` | `{"error":{"code":"usage","message":"a value is required for '<PATH>' but none was supplied` | An empty `--db`, `submit` path or `edit` path is rejected when parsed; An empty `--project` is replaced by `--project none` |
+| `t-empty-db-env` | 0 | 0 | `{"artifacts":[]}` | `{"artifacts":[]}` | same |
+| `t-empty-db-flag` | 0 | 2 | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | `{"error":{"code":"usage","message":"a value is required for '--db <DB>' but none was suppl` | An empty `--db`, `submit` path or `edit` path is rejected when parsed; An empty `--project` is replaced by `--project none` |
+| `t-empty-project-env` | 0 | 0 | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | same |
+| `t-empty-project-flag` | 0 | 2 | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | `{"error":{"code":"usage","message":"--project must not be empty; use '--project none' for ` | An empty `--db`, `submit` path or `edit` path is rejected when parsed; An empty `--project` is replaced by `--project none` |
+| `t-exit3-status` | 3 | 3 | `{"code":"not_found","message":"no cairn server is running for W/t-exit3-status/c.db"}` | `{"error":{"code":"not_found","message":"no cairn server is running for W/t-exit3-status/c.` | Errors nest: JSON error is `{"error":{"code","message"}}`, the clap `error: ` prefix is dropped (Conflict ... errors nest) |
+| `t-exit4-badsection` | 4 | 4 | `{"code":"rejected_input","message":"no section matches \"nope\"; available: Baseline; Base` | `{"error":{"code":"invalid","message":"no section matches \"nope\"; available: Baseline; Ba` | `rejected_input` becomes `invalid`, errors nest (exit 4 kept); oversize message is the CAI-28 text-limit wording: Long text fields gain a size limit |
+| `t-exit4-invalid` | 4 | 4 | `{"code":"rejected_input","message":"mermaid: unsupported-diagram: No diagram type detected` | `{"error":{"code":"invalid","message":"mermaid: unsupported-diagram: No diagram type detect` | `rejected_input` becomes `invalid`, errors nest (exit 4 kept); oversize message is the CAI-28 text-limit wording: Long text fields gain a size limit |
+| `t-exit5-conflict` | 6 | 5 | `{"code":"conflict","message":"stale base: you edited from @1 but latest_revision is 2, wri` | `{"error":{"code":"conflict","message":"stale base: you edited from @1 but latest_revision ` | Conflict moves from 6 to 5, timeout from 5 to 7, errors nest |
+| `t-exit7-timeout` | 5 | 7 | `{"threads":[],"highest_comment_id":1}` | `{"threads":[],"highest_comment_id":1}` | Conflict moves from 6 to 5, timeout from 5 to 7, errors nest |
+| `t-exit8-nodir` | 1 | 8 | `{"code":"unexpected","message":"cannot create /nonexistent/dir: Permission denied (os erro` | `{"error":{"code":"storage","message":"cannot create /nonexistent/dir: Permission denied (o` | Database busy moves from exit 1 to 8 / `unexpected` splits into `failure`, `storage` and `busy`, and storage errors move from exit 1 to 8 |
+| `t-getout-existing-dir` | 1 | 4 | `{"code":"unexpected","message":"refusing to write: ./cover-seed-4.png is an existing direc` | `{"error":{"code":"refused","message":"refusing to write: ./cover-seed-4.png is an existing` | Refusals by `get --out` move from exit 1 to 4 |
+| `t-getout-file` | 1 | 8 | `{"code":"unexpected","message":"cannot write baseline.md/cover-seed-4.png: Not a directory` | `{"error":{"code":"storage","message":"cannot write baseline.md/cover-seed-4.png: Not a dir` | Refusals by `get --out` move from exit 1 to 4 |
+| `t-getout-nonempty` | 0 | 0 | `{"files":[{"path":"cover-seed-4.png","media_type":"image/png","size":2019235}]}` | `{"files":[{"path":"cover-seed-4.png","media_type":"image/png","size":2019235}]}` | same |
+| `t-getout-symlink` | 1 | 4 | `{"code":"unexpected","message":"refusing to write: o/cover-seed-4.png is a symlink"}` | `{"error":{"code":"refused","message":"refusing to write: o/cover-seed-4.png is a symlink"}` | Refusals by `get --out` move from exit 1 to 4 |
+| `t-help-comment-add` | 0 | 0 | `Add a Comment (a new Thread, or a reply with --reply)  Usage: BIN comment add [OPTIONS] <T` | `Add a Comment (a new Thread, or a reply with --reply)  Usage: cairn comment add [OPTIONS] ` | Help changes (`--body-file` and `[BODY]` are additive, CAI-28) |
+| `t-help-comment-list` | 0 | 0 | `List Threads (open ones by default, on any Revision, stale included)  Usage: BIN comment l` | `List Threads (open ones by default, on any Revision, stale included)  Usage: BIN comment l` | Conflict moves from 6 to 5, timeout from 5 to 7 (exit number in the help text) |
+| `t-help-comment-reopen` | 0 | 0 | `Reopen a resolved Thread  Usage: BIN comment reopen [OPTIONS] <THREAD_ID>  Arguments:   <T` | `Reopen a resolved Thread  Usage: BIN comment reopen [OPTIONS] <THREAD_ID>  Arguments:   <T` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-help-comment-reply` | 2 | 2 | `{"code":"usage","message":"error: unrecognized subcommand 'reply'\n\n  tip: a similar subc` | `{"error":{"code":"usage","message":"unrecognized subcommand 'reply'\n\n  tip: a similar su` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-help-comment-resolve` | 0 | 0 | `Resolve a Thread  Usage: BIN comment resolve [OPTIONS] <THREAD_ID>  Arguments:   <THREAD_I` | `Resolve a Thread  Usage: BIN comment resolve [OPTIONS] <THREAD_ID>  Arguments:   <THREAD_I` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-help-comment` | 0 | 0 | `Comments and Threads  Usage: BIN comment [OPTIONS] <COMMAND>  Commands:   add      Add a C` | `Comments and Threads  Usage: BIN comment [OPTIONS] <COMMAND>  Commands:   add      Add a C` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-help-delete` | 0 | 0 | `Delete Artifacts with all their Revisions  Usage: BIN delete [OPTIONS] <IDS>...  Arguments` | `Delete Artifacts with all their Revisions  Usage: BIN delete [OPTIONS] <IDS>...  Arguments` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-help-edit` | 0 | 0 | `Replace an Artifact's content with a new Revision and print its ref  Usage: BIN edit [OPTI` | `Replace an Artifact's content with a new Revision and print its ref  Usage: BIN edit [OPTI` | Conflict moves from 6 to 5, timeout from 5 to 7 (exit number in the help text) |
+| `t-help-embeds` | 0 | 0 | `List a markdown Artifact's 'cairn:' embeds, resolved now, with line and alt text  Usage: B` | `List a markdown Artifact's 'cairn:' embeds, resolved now, with line and alt text  Usage: B` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-help-get` | 0 | 0 | `Print an Artifact's content: 'abc123' or 'abc123@2'  Usage: BIN get [OPTIONS] <TARGET>  Ar` | `Print an Artifact's content: 'abc123' or 'abc123@2'  Usage: BIN get [OPTIONS] <TARGET>  Ar` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-help-list` | 0 | 0 | `List Artifacts, newest activity first  Usage: BIN list [OPTIONS]  Options:       --kind <K` | `List Artifacts, newest activity first  Usage: BIN list [OPTIONS]  Options:       --db <DB>` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-help-outline` | 0 | 0 | `List a markdown Artifact's headings with their paths and sizes  Usage: BIN outline [OPTION` | `List a markdown Artifact's headings with their paths and sizes  Usage: BIN outline [OPTION` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-help-serve` | 0 | 0 | `Serve the web UI and the untrusted-content port (loopback unless --bind)  Usage: BIN serve` | `Serve the web UI and the untrusted-content port (loopback unless --bind)  Usage: BIN serve` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-help-skill` | 0 | 0 | `Print SKILL.md for agents to stdout (--check <PATH>: exit 1 if an installed copy is stale)` | `Print SKILL.md for agents to stdout (--check <PATH>: exit 1 if an installed copy is stale)` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-help-status` | 0 | 0 | `Ask the running 'cairn serve' for its URL and ports (exit 3 if none is running)  Usage: BI` | `Ask the running 'cairn serve' for its URL and ports (exit 3 if none is running)  Usage: BI` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-help-submit` | 0 | 0 | `Store a new Artifact and print its ref  Usage: BIN submit [OPTIONS] <PATH>  Arguments:   <` | `Store a new Artifact and print its ref  Usage: BIN submit [OPTIONS] <PATH>  Arguments:   <` | Help changes: the `submit PATH` help says "html Bundle" instead of "an html Bundle" |
+| `t-help-view` | 0 | 0 | `Print the web UI URL of an Artifact ('abc123' or 'abc123@2'), on the running server if the` | `Print the web UI URL of an Artifact ('abc123' or 'abc123@2'), on the running server if the` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-help` | 0 | 0 | `Review Artifacts with agents  Usage: BIN [OPTIONS] <COMMAND>  Commands:   serve    Serve t` | `Review Artifacts with agents  Usage: BIN [OPTIONS] <COMMAND>  Commands:   serve    Serve t` | Help changes: the shared flags have new help text and flags are listed in a new order (the old text echoed env values) |
+| `t-json-text-flag` | 0 | 0 | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | same |
+| `t-nomarker-unknown` | 2 | 2 | `{"code":"usage","message":"error: unrecognized subcommand 'nope'\n\nUsage: BIN [OPTIONS] <` | `{"error":{"code":"usage","message":"unrecognized subcommand 'nope'\n\nUsage: BIN [OPTIONS]` | Errors nest: JSON error is `{"error":{"code","message"}}`, the clap `error: ` prefix is dropped (Conflict ... errors nest) |
+| `t-nonutf8-db-env` | 2 | 0 | `{"code":"usage","message":"error: invalid UTF-8 was detected in one or more arguments\n\nU` | `{"artifacts":[{"id":"ID","kind":"markdown","name":"baseline.md","latest_revision":1,"open_` | A `--db`, `submit` path or `edit` path that is not UTF-8 is accepted; A `CAIRN_DB` that is not UTF-8 is used instead of rejected |
+| `t-nonutf8-db-flag` | 2 | 0 | `{"code":"usage","message":"error: invalid UTF-8 was detected in one or more arguments\n\nU` | `{"artifacts":[]}` | A `--db`, `submit` path or `edit` path that is not UTF-8 is accepted; A `CAIRN_DB` that is not UTF-8 is used instead of rejected |
+| `t-oversize-comment` | 4 | 4 | `{"code":"rejected_input","message":"comment is 70000 bytes, over the per-Comment limit of ` | `{"error":{"code":"invalid","message":"body: the input is over the size limit"}}` | `rejected_input` becomes `invalid`, errors nest (exit 4 kept); oversize message is the CAI-28 text-limit wording: Long text fields gain a size limit |
+| `t-project-none` | 0 | 0 | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | same |
+| `t-role-agent-flag` | 0 | 0 | `{"id":2,"thread_id":2,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"` | `{"id":2,"thread_id":2,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"` | same |
+| `t-role-marker-human` | 0 | 0 | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | `{"artifacts":[{"id":"IDX","kind":"markdown","name":"baseline.md","latest_revision":1,"open` | same |
+| `t-role-piped-list` | 0 | 0 | `{"threads":[{"id":1,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"st` | `{"threads":[{"id":1,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"st` | same |
+| `t-role-piped` | 0 | 0 | `{"id":2,"thread_id":2,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"` | `{"id":2,"thread_id":2,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"` | same |
+| `t-skill` | 0 | 0 | `--- name: cairn description: Submit documents, diagrams, images and html pages to cairn fo` | `--- name: cairn description: Submit documents, diagrams, images and html pages to cairn fo` | The generated skill's command reference has a new layout (and the exit 5/6/7 and error-shape sentences in the prose) |
+| `t-skillcheck-missing` | 1 | 1 | ` ` | `{"path":"nonexist.md","state":"missing"}` | `skill --check` prints its result: cairn's check is silent today |
+| `t-skillcheck-stale` | 1 | 1 | ` ` | `{"path":"s.md","state":"different"}` | `skill --check` prints its result: cairn's check is silent today |
+| `t-stdin-empty` | 2 | 2 | `{"code":"usage","message":"comment body is empty"}` | `{"error":{"code":"usage","message":"body: the input is empty"}}` | Comment text from standard input loses one trailing newline (empty stdin: CAI-28 text types, same exit 2) |
+| `t-stdin-trailing-nl` | 0 | 0 | `{"id":2,"thread_id":2,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"` | `{"id":2,"thread_id":2,"artifact_id":"IDX","revision":1,"latest_revision":1,"stale":false,"` | Comment text from standard input loses one trailing newline (empty stdin: CAI-28 text types, same exit 2) |
+| `t-submit-empty-path` | 4 | 2 | `{"code":"rejected_input","message":"cannot infer a Kind from \"\": pass --kind"}` | `{"error":{"code":"usage","message":"a value is required for '<PATH>' but none was supplied` | An empty `--db`, `submit` path or `edit` path is rejected when parsed; An empty `--project` is replaced by `--project none` |
+| `t-unknown-cmd` | 2 | 2 | `{"code":"usage","message":"error: unrecognized subcommand 'nope'\n\nUsage: BIN [OPTIONS] <` | `{"error":{"code":"usage","message":"unrecognized subcommand 'nope'\n\nUsage: BIN [OPTIONS]` | Errors nest: JSON error is `{"error":{"code","message"}}`, the clap `error: ` prefix is dropped (Conflict ... errors nest) |
+| `t-version` | 0 | 0 | `cairn 0.3.1` | `cairn 0.3.1` | same |
+
+unexplained rows: 0
+
+Notes on the mapping.
+
+- "Errors nest" is also the row used for the dropped `error: ` prefix of clap messages in JSON usage errors. The table
+  row does not name the prefix; it is a consequence of belay's `ErrorBody` carrying clap's message without the prefix.
+- `--project ""` is refused with "use `--project none`" rather than silently replaced. The table row says "replaced by
+  `--project none`" and reads as the callers' change; the refusal is the intended, tested behaviour (CAI-30).
+- The empty-stdin comment (exit 2, new wording), the oversize comment wording ("body: the input is over the size
+  limit") and `comment add --body-file` come from CAI-28 (`ByteSource`/`PositionalText`); they are listed under that
+  section's Behaviour changes and Gaps, not as table rows. Exit codes are unchanged for all three, and `--body-file`
+  only adds a flag.
+- Cases that are identical on purpose and cover table rows: `CLAUDECODE` marker JSON versus text on a terminal
+  (`p-tty-list*`: both text on a pty, both JSON with the marker), `--role agent` comment on a terminal, the empty
+  `CAIRN_DB`/`CAIRN_PROJECT` environment variables (`t-empty-db-env`, `t-empty-project-env`; empty `CAIRN_DB` is still
+  unset, and `CAIRN_PROJECT=` now means unset in both), `--version`, `--project none`.
+- Rows without a case, and why: "Database busy ... HTTP 500 to 503" and the discovery errors need a running `serve`
+  (covered by `error.rs:126` and `api.rs:1783` unit tests, not replayed here); "waits up to 30 seconds for another
+  migrating process" and the Linux service unit rows are not CLI output; "Two more agent markers", the submodule and
+  worktree scope rows and "unreadable working directory" belong to scree or to git layouts the baseline does not have;
+  "Without `--db`, `CAIRN_DB`, `XDG_DATA_HOME` and `HOME`" is covered by a one-off run (old exit 0 with a relative
+  database, new exit 8 `storage`, "cannot locate the database: set --db, CAIRN_DB, XDG_DATA_HOME or HOME"); a busy
+  database by a one-off run holding a write lock (old exit 1 `unexpected` "database busy", new exit 8 `busy`); an
+  existing foreign key violation by a one-off run on a schema 3 copy with one orphan comment (old exit 1, "foreign_key_check
+  failed after artifacts rebuild: comments"; new exit 8 `storage`, "1 rows in ... break a foreign key, so it was not
+  upgraded"; the file's sha256 is unchanged after both).
+
+### Outside the repo (reported, not edited)
+
+- `~/.config/home-manager/modules/home/languages/ai/skills/maintainer-review/references/cairn.md:13` says "On exit code
+  6, another writer published a newer revision". The edit conflict is exit 5 now, so that skill never takes its conflict
+  branch. It must say 5 (and still, never run `edit` without `--base`).
+- Herdr mod `herdr/cairn/mods/cairn/main.js` (lines 302, 501, 530) only tests `code !== 0` and never branches on 5, 6 or
+  7, and passes `--role reviewer --author reviewer`, so it is unaffected by the exit changes and the role change.
+- `CAIRN_AGENT` in home-manager: no hits under `~/.config/home-manager`. In the repo the remaining hits are in
+  `.wayfinder/tickets/*` (throwaway reference material) and in `BELAY_FINDINGS.md` itself.

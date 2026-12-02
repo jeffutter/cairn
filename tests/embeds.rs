@@ -5,7 +5,7 @@ fn run(db: &Path, args: &[&str]) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_cairn"));
     for v in [
         "CAIRN_ROLE",
-        "CAIRN_AGENT",
+        "CAIRN_AUTHOR",
         "CAIRN_SESSION",
         "CLAUDE_CODE_SESSION_ID",
         "CAIRN_PROJECT",

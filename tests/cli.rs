@@ -40,7 +40,7 @@ mod roundtrip {
         let mut c = cairn();
         for v in [
             "CAIRN_ROLE",
-            "CAIRN_AGENT",
+            "CAIRN_AUTHOR",
             "CAIRN_SESSION",
             "CLAUDE_CODE_SESSION_ID",
             "CAIRN_DB",
@@ -550,7 +550,7 @@ mod list_delete {
         let mut c = cairn();
         for v in [
             "CAIRN_ROLE",
-            "CAIRN_AGENT",
+            "CAIRN_AUTHOR",
             "CAIRN_SESSION",
             "CLAUDE_CODE_SESSION_ID",
             "CAIRN_DB",
@@ -933,7 +933,7 @@ mod sections {
         let mut c = cairn();
         for v in [
             "CAIRN_ROLE",
-            "CAIRN_AGENT",
+            "CAIRN_AUTHOR",
             "CAIRN_SESSION",
             "CLAUDE_CODE_SESSION_ID",
             "CAIRN_DB",
@@ -1132,7 +1132,7 @@ mod comments {
         let mut c = cairn();
         for v in [
             "CAIRN_ROLE",
-            "CAIRN_AGENT",
+            "CAIRN_AUTHOR",
             "CAIRN_SESSION",
             "CLAUDE_CODE_SESSION_ID",
             "CAIRN_DB",
@@ -1976,7 +1976,7 @@ mod scoping {
         let mut c = cairn();
         for v in [
             "CAIRN_ROLE",
-            "CAIRN_AGENT",
+            "CAIRN_AUTHOR",
             "CAIRN_SESSION",
             "CLAUDE_CODE_SESSION_ID",
             "CAIRN_DB",
@@ -2388,7 +2388,7 @@ mod bundles {
         let mut c = cairn();
         for v in [
             "CAIRN_ROLE",
-            "CAIRN_AGENT",
+            "CAIRN_AUTHOR",
             "CAIRN_SESSION",
             "CLAUDE_CODE_SESSION_ID",
             "CAIRN_DB",
@@ -2775,7 +2775,7 @@ mod diagrams {
         let mut c = cairn();
         for v in [
             "CAIRN_ROLE",
-            "CAIRN_AGENT",
+            "CAIRN_AUTHOR",
             "CAIRN_SESSION",
             "CLAUDE_CODE_SESSION_ID",
             "CAIRN_DB",
@@ -3364,7 +3364,7 @@ mod output_format {
         let mut c = cairn();
         for v in [
             "CAIRN_ROLE",
-            "CAIRN_AGENT",
+            "CAIRN_AUTHOR",
             "CAIRN_SESSION",
             "CLAUDE_CODE_SESSION_ID",
             "CAIRN_PROJECT",
@@ -3591,7 +3591,7 @@ mod audio {
         let mut c = cairn();
         for v in [
             "CAIRN_ROLE",
-            "CAIRN_AGENT",
+            "CAIRN_AUTHOR",
             "CAIRN_SESSION",
             "CLAUDE_CODE_SESSION_ID",
             "CAIRN_DB",

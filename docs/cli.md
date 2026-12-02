@@ -18,7 +18,7 @@ cairn status
 | Flag | Env | Default / fallback |
 | --- | --- | --- |
 | `--role agent\|reviewer` | `CAIRN_ROLE` | `agent` |
-| `--author <name>` | `CAIRN_AGENT` | `agent` (or `reviewer` for that role) |
+| `--author <name>` | `CAIRN_AUTHOR` | `agent` (or `reviewer` for that role) |
 | `--session <label>` | `CAIRN_SESSION`, then `CLAUDE_CODE_SESSION_ID` | none |
 | `--db <path>` | `CAIRN_DB` | `$XDG_DATA_HOME/cairn/cairn.db` |
 | `--project <path-or-name>` | `CAIRN_PROJECT` | detected from the cwd |

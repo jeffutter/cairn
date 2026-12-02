@@ -53,7 +53,7 @@ def seed():
     sh("git", "add", "docs", cwd=repo)
     sh("git", "-c", "user.name=demo", "-c", "user.email=demo@example.com", "commit", "-q",
        "-m", "Initial commit", cwd=repo)
-    flow = json.loads(sh("cairn", "--json", "submit", "docs/checkout-flow.mmd", cwd=repo, CAIRN_AGENT="claude"))["id"]
+    flow = json.loads(sh("cairn", "--json", "submit", "docs/checkout-flow.mmd", cwd=repo, CAIRN_AUTHOR="claude"))["id"]
     plan = repo / "docs/plan.md"
     # Shortened so the Thread under "Comments" fits the panel without scrolling.
     text = plan.read_text().replace("cairn:FLOW", f"cairn:{flow}")
@@ -169,7 +169,7 @@ def main():
         def send(command):
             sh("hc", "send", space["terminal"], command)
 
-        send("PS1=$'\\n\\001\\e[33;1m\\002❯\\001\\e[0m\\002 '; export CAIRN_AGENT=claude; clear")
+        send("PS1=$'\\n\\001\\e[33;1m\\002❯\\001\\e[0m\\002 '; export CAIRN_AUTHOR=claude; clear")
         time.sleep(3)
         shot("terminal")
         app("layout.select", {"stack": "panel-body", "child": "cairn"})
@@ -193,7 +193,7 @@ def main():
         path = repo / "plan.md"
         path.write_text(path.read_text().replace("5% of carts", "1% of carts"))
         # The agent revises from its own session; the terminal on screen is left as it was.
-        sh("cairn", "edit", plan, "plan.md", "--base", "1", "--addresses", "1", cwd=repo, CAIRN_AGENT="claude")
+        sh("cairn", "edit", plan, "plan.md", "--base", "1", "--addresses", "1", cwd=repo, CAIRN_AUTHOR="claude")
         time.sleep(8)
         shot("revised")
         mod("resolve")

@@ -22,7 +22,7 @@ git -C "$repo" -c user.name=demo -c user.email=demo@example.com commit -q -m "In
 source "$here/env.sh"
 
 # submit PATH [flags...]: submits as the agent and prints the new Artifact id
-submit() { CAIRN_AGENT=claude cairn --json submit "$@" | jq -r '.ref // .id' | cut -d@ -f1; }
+submit() { CAIRN_AUTHOR=claude cairn --json submit "$@" | jq -r '.ref // .id' | cut -d@ -f1; }
 
 case "$stage" in
   claude)

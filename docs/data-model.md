@@ -80,7 +80,7 @@ An edit may name Comment ids it responds to (`--addresses 12,14`). For each, Cai
 
 ## Attribution
 
-Revisions and Comments record `author` (free text) and `role`. Both are unverified labels, not identity. `role` defaults to `agent`. The author comes from the flag or `CAIRN_AGENT`, falling back to `agent`; the reviewer defaults to `reviewer`. `session` is an opaque nullable label from `--session`, then `CAIRN_SESSION`, then `CLAUDE_CODE_SESSION_ID`, used only for filtering ("my Artifacts", "comments on my Artifacts"), never for access control. Role is attribution only; both roles may run every operation, including delete.
+Revisions and Comments record `author` (free text) and `role`. Both are unverified labels, not identity. `role` defaults to `agent`. The author comes from the flag or `CAIRN_AUTHOR`, falling back to `agent`; the reviewer defaults to `reviewer`. `session` is an opaque nullable label from `--session`, then `CAIRN_SESSION`, then `CLAUDE_CODE_SESSION_ID`, used only for filtering ("my Artifacts", "comments on my Artifacts"), never for access control. Role is attribution only; both roles may run every operation, including delete.
 
 ## Project and worktree scope
 

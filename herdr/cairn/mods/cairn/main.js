@@ -308,7 +308,7 @@ export default class Cairn extends View {
 
   // Runs `cairn comment <args>` as the reviewer through the same path as reads (exec {cwd, on},
   // so remote spaces work), then reloads the open Artifact at once instead of waiting for the poll.
-  // --author reviewer is explicit: it equals the role default, but a CAIRN_AGENT in herdr's
+  // --author reviewer is explicit: it equals the role default, but a CAIRN_AUTHOR in herdr's
   // environment (local or remote) would otherwise override it. Callers clear their own draft only
   // when ok is true; on failure the cairn error text is in writeError for rendering under the composer.
   async write(args, id, cx) {
