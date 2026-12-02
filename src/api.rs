@@ -1789,6 +1789,10 @@ mod tests {
     const SNAPSHOT: &str = "docs/openapi.json";
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "UPDATE_OPENAPI is a test-only snapshot regeneration switch"
+    )]
     fn openapi_snapshot_has_not_drifted() {
         let now = openapi_json();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(SNAPSHOT);

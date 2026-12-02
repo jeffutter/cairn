@@ -27,8 +27,8 @@ use logic::GetOutput;
 use output::{CommentsResult, Deleted, Files, Listing};
 
 /// An unreadable cwd just means nothing to detect.
-fn cwd() -> std::path::PathBuf {
-    std::env::current_dir().unwrap_or_default()
+fn cwd(bc: &belay_cli::Cli) -> std::path::PathBuf {
+    bc.cwd().unwrap_or_default()
 }
 
 /// Run a command and return its result for belay to write. `serve` is the one
@@ -36,7 +36,7 @@ fn cwd() -> std::path::PathBuf {
 /// `bc`.
 pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply, Error> {
     if let Command::Comment { action } = command {
-        return run_comment(action, ctx);
+        return run_comment(action, ctx, bc);
     }
     if let Command::Serve {
         port,
@@ -72,11 +72,11 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
         })?;
         return Ok(Reply::new(status));
     }
-    let c = logic::Ctx { ctx, cwd: cwd() };
+    let c = logic::Ctx { ctx, cwd: cwd(bc) };
     let mut input = belay_cli::Input::stdin();
     Ok(match command {
         Command::View { target, url } => {
-            let port = std::env::var("CAIRN_PORT").ok();
+            let port = bc.env().get("CAIRN_PORT").map(str::to_owned);
             Reply::new(RawText::line(&logic::view(
                 &c,
                 &target,
@@ -152,8 +152,8 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
     })
 }
 
-fn run_comment(action: CommentAction, ctx: &Context) -> Result<Reply, Error> {
-    let c = logic::Ctx { ctx, cwd: cwd() };
+fn run_comment(action: CommentAction, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply, Error> {
+    let c = logic::Ctx { ctx, cwd: cwd(bc) };
     match action {
         CommentAction::Add {
             target,

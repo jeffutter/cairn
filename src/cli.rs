@@ -442,6 +442,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "tests parse a fixed argv, not the process one"
+    )]
     fn wait_flags_parse() {
         let c =
             Cli::try_parse_from(["cairn", "comment", "list", "--wait", "--timeout", "5"]).unwrap();
@@ -459,6 +463,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "tests parse a fixed argv, not the process one"
+    )]
     fn addresses_splits_on_commas() {
         let c = Cli::try_parse_from(["cairn", "edit", "x", "-", "--addresses", "12,14"]).unwrap();
         assert!(matches!(

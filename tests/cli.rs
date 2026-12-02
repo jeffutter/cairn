@@ -52,6 +52,10 @@ mod roundtrip {
             c.env_remove(v);
         }
         // Not inside any repo, so detection finds no scope.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the binary under test runs in a scratch dir outside any repo"
+        )]
         c.current_dir(std::env::temp_dir());
         c.arg("--db").arg(db);
         c
@@ -558,6 +562,10 @@ mod list_delete {
             c.env_remove(v);
         }
         // Not inside any repo, so detection finds no scope.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the binary under test runs in a scratch dir outside any repo"
+        )]
         c.current_dir(std::env::temp_dir());
         c.arg("--db").arg(db);
         c
@@ -937,6 +945,10 @@ mod sections {
             c.env_remove(v);
         }
         // Not inside any repo, so detection finds no scope.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the binary under test runs in a scratch dir outside any repo"
+        )]
         c.current_dir(std::env::temp_dir());
         c.arg("--db").arg(db);
         c
@@ -1132,6 +1144,10 @@ mod comments {
             c.env_remove(v);
         }
         // Not inside any repo, so detection finds no scope.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the binary under test runs in a scratch dir outside any repo"
+        )]
         c.current_dir(std::env::temp_dir());
         c.arg("--db").arg(db);
         c
@@ -2383,6 +2399,10 @@ mod bundles {
         ] {
             c.env_remove(v);
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the binary under test runs in a scratch dir outside any repo"
+        )]
         c.current_dir(std::env::temp_dir());
         c.arg("--db").arg(db).args(args);
         c.output().unwrap()
@@ -2766,6 +2786,10 @@ mod diagrams {
         ] {
             c.env_remove(v);
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the binary under test runs in a scratch dir outside any repo"
+        )]
         c.current_dir(std::env::temp_dir());
         c.arg("--db").arg(db).args(args);
         c.output().unwrap()
@@ -3350,6 +3374,10 @@ mod output_format {
         for (k, v) in env {
             c.env(k, v);
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the binary under test runs in a scratch dir outside any repo"
+        )]
         c.current_dir(std::env::temp_dir());
         c.arg("--db").arg(db).args(args).output().unwrap()
     }
@@ -3574,6 +3602,10 @@ mod audio {
         ] {
             c.env_remove(v);
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the binary under test runs in a scratch dir outside any repo"
+        )]
         c.current_dir(std::env::temp_dir());
         c.arg("--db").arg(db).args(args);
         c.output().unwrap()

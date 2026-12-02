@@ -2837,6 +2837,10 @@ mod tests {
     /// Run with: cargo test --release audio:: -- --ignored --test-threads=1
     #[test]
     #[ignore]
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "ignored measurement test; printing the peak RSS is its output, not CLI output"
+    )]
     fn measure_peak_rss_10min() {
         let rate = 48_000u32;
         let channels = 2usize;
@@ -2893,6 +2897,10 @@ mod tests {
     ///   ffmpeg -f lavfi -i anullsrc=r=48000:cl=7.1 -t 1800 -c:a flac /tmp/sil30min_8ch.flac
     #[test]
     #[ignore]
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "ignored measurement test; printing the peak RSS is its output, not CLI output"
+    )]
     fn measure_peak_rss_30min_8ch() {
         let fixture_path = "/tmp/sil30min_8ch.flac";
         let input = match std::fs::read(fixture_path) {

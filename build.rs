@@ -11,6 +11,11 @@
 //! tests that need real Pele can opt out. A set-but-bogus `PELE_JS` is a
 //! misconfiguration and stays a hard error.
 
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "a cargo build script talks to cargo through env vars and println! directives"
+)]
 fn htmx() {
     println!("cargo:rerun-if-env-changed=HTMX_JS");
     match std::env::var("HTMX_JS") {
@@ -29,6 +34,11 @@ fn htmx() {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "a cargo build script talks to cargo through env vars and println! directives"
+)]
 fn main() {
     htmx();
     println!("cargo:rerun-if-env-changed=PELE_JS");
