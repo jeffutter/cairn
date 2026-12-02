@@ -6,6 +6,8 @@
 
 {{workflow}}
 
+{{input}}
+
 ## Choosing a Kind
 
 {{kinds}}

@@ -1,12 +1,12 @@
 ---
 source: src/skill.rs
-expression: generate()
+expression: text()
 ---
 ---
 name: cairn
 description: Submit documents, diagrams, images and html pages to cairn for human review, and read and answer the reviewer's Comments. Use when you want a human to review or comment on something you produced.
 cairn_version: 0.3.1
-hash: 17eedf4836d416da7b4c9c31abc92b175968160952a2514641e8e7ac3e338ea8
+hash: 84f3c733cd97d524c8a3d57a5701a30a96d1feba291e493594523ee397fb1c0a
 ---
 
 # cairn
@@ -23,13 +23,13 @@ Commands print JSON on stdout when any of `AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE
 cairn submit plan.md
 ```
 
-2. Run `cairn view abc123` and give the human the full URL it prints, with the Artifact id (see "Link the human to an Artifact"). Wait for Comments. `--wait` blocks until a Comment newer than the highest existing one arrives. Exit 5 means none arrived in time. Run the command again.
+2. Run `cairn view abc123` and give the human the full URL it prints, with the Artifact id (see "Link the human to an Artifact"). Wait for Comments. `--wait` blocks until a Comment newer than the highest existing one arrives. Exit 7 means none arrived in time (timeout). Run the command again.
 
 ```sh
 cairn comment list abc123 --wait
 ```
 
-3. Edit the Artifact. Pass the Revision number you last read as `--base`. Exit 6 means a newer Revision exists. Run `cairn get abc123`, merge your change into it, and retry. Pass the root Comment ids you addressed as `--addresses`. Each named Thread gets the reply "addressed in abc123@2" and stays open for the human to resolve.
+3. Edit the Artifact. Pass the Revision number you last read as `--base`. Exit 5 means a newer Revision exists (conflict). Run `cairn get abc123`, merge your change into it, and retry. Pass the root Comment ids you addressed as `--addresses`. Each named Thread gets the reply "addressed in abc123@2" and stays open for the human to resolve.
 
 ```sh
 cairn edit abc123 plan.md --base 1 --addresses 12,14
@@ -42,6 +42,14 @@ cairn comment list abc123 --since 14 --wait
 ```
 
 For a large markdown document, edit one Section instead of resending the whole file (see "Section paths"). To comment yourself, run `cairn comment add`. To reply inside a Thread, add `--reply`.
+
+Pass long or Markdown text through standard input with a quoted heredoc, so the shell changes nothing:
+
+    cairn <command> --<field>-file - <<'EOF'
+    Text with `backticks`, $(parentheses) and "quotes" arrives as written.
+    EOF
+
+Only one argument per call can read standard input. For several long fields, write each to a file and pass its `--<field>-file` flag.
 
 ## Choosing a Kind
 
@@ -98,200 +106,132 @@ cairn status
 
 It prints the URL of the running server. Exit 3 means no server runs: ask the human to start it with `cairn serve` in a terminal, then run `cairn view` again, because the port can change. Do not run `cairn serve` yourself, because it never returns.
 
-## Reference
-
-### Global flags
-
-Accepted by every command.
+Global flags, accepted by every command:
 
 - `--db <DB>`: Database file (`CAIRN_DB`)
 - `--json`: Print JSON (`CAIRN_FORMAT=json`)
 - `--text`: Print text (`CAIRN_FORMAT=text`)
-- `--role <ROLE>`: The caller's role (`CAIRN_ROLE`) [values: agent, reviewer]
+- `--role <ROLE>`: The caller's role (`CAIRN_ROLE`) (values: agent, reviewer)
 - `--author <AUTHOR>`: Author name; defaults to the role name (`CAIRN_AUTHOR`)
 - `--session <SESSION>`: Session label; falls back to CLAUDE_CODE_SESSION_ID (`CAIRN_SESSION`)
 - `--project <PROJECT>`: Project root path or name, or `none` for no Project (default: detected from the cwd; env: CAIRN_PROJECT, where empty means unset)
 
-### Exit codes
-
-| Code | Meaning |
-| --- | --- |
-| 0 | Success |
-| 1 | Unexpected error, or a check that found problems |
-| 2 | Malformed command line or request |
-| 3 | Missing target or no running server |
-| 4 | Content rejected, or a rule forbids the action |
-| 5 | Another writer got there first |
-| 7 | Timed out, and a result is printed |
-| 8 | Database, schema or file system error |
-
-`cairn skill --check` also exits 1 when the installed skill is stale. In JSON mode errors print `{"code": ..., "message": ...}` on stderr.
-
-### Commands
-
-#### `cairn submit`
+### `cairn submit <PATH> [OPTIONS]`
 
 Store a new Artifact and print its ref
 
-```
-cairn submit [OPTIONS] <PATH>
-```
-
-- `<PATH>`: File, directory (html Bundle) or `-` for stdin
-- `--kind <KIND>`: Artifact Kind (inferred from the extension; required for stdin) [values: markdown, html, image, diagram, audio]
+- `<PATH>`: File, directory (html Bundle) or `-` for stdin (required)
+- `--kind <KIND>`: Artifact Kind (inferred from the extension; required for stdin) (values: markdown, html, image, diagram, audio)
 - `--name <NAME>`: Artifact name (default: the file name; required for stdin)
-- `--format <FORMAT>`: Diagram format (`.mmd` implies mermaid; required for svg and stdin) [values: mermaid, svg]
+- `--format <FORMAT>`: Diagram format (`.mmd` implies mermaid; required for svg and stdin) (values: mermaid, svg)
 
-#### `cairn edit`
+### `cairn edit <ID> <PATH> [OPTIONS]`
 
 Replace an Artifact's content with a new Revision and print its ref
 
-```
-cairn edit [OPTIONS] <ID> <PATH>
-```
-
-- `<ID>`: Artifact id (no `@revision`)
-- `<PATH>`: File, directory (html Bundle) or `-` for stdin
+- `<ID>`: Artifact id (no `@revision`) (required)
+- `<PATH>`: File, directory (html Bundle) or `-` for stdin (required)
 - `--base <BASE>`: Refuse unless this is still the latest Revision (exit 5)
 - `--section <SECTION>`: Replace only this markdown Section ("A > B"); the file must start with its heading
 - `--addresses <COMMENT_IDS>`: Reply "addressed in <ref>" in these Threads (root comment ids, comma-separated); they stay open
 
-#### `cairn get`
+### `cairn get <TARGET> [OPTIONS]`
 
 Print an Artifact's content: `abc123` or `abc123@2`
 
-```
-cairn get [OPTIONS] <TARGET>
-```
-
-- `<TARGET>`: `abc123` or `abc123@2`; defaults to the latest Revision
+- `<TARGET>`: `abc123` or `abc123@2`; defaults to the latest Revision (required)
 - `--section <SECTION>`: Print only this markdown Section ("A > B", children included)
 - `--out <OUT>`: Directory to write an image, html or audio Artifact's files into, or a diagram's rendered diagram.svg
 - `--render`: Print a diagram Artifact as SVG (mermaid is rendered; svg is printed as stored)
 
-#### `cairn view`
+### `cairn view <TARGET> [OPTIONS]`
 
 Print the web UI URL of an Artifact (`abc123` or `abc123@2`), on the running server if there is one
 
-```
-cairn view [OPTIONS] <TARGET>
-```
+- `<TARGET>`: `abc123` or `abc123@2` (required)
+- `--url <URL>`: UI base URL (default: the running server's, else http://127.0.0.1:<CAIRN_PORT or 7878>) (env CAIRN_URL)
 
-- `<TARGET>`: `abc123` or `abc123@2`
-- `--url <URL>`: UI base URL (default: the running server's, else http://127.0.0.1:<CAIRN_PORT or 7878>) [env: CAIRN_URL]
-
-#### `cairn status`
+### `cairn status`
 
 Ask the running `cairn serve` for its URL and ports (exit 3 if none is running)
 
-```
-cairn status
-```
-
-#### `cairn outline`
+### `cairn outline <TARGET>`
 
 List a markdown Artifact's headings with their paths and sizes
 
-```
-cairn outline <TARGET>
-```
+- `<TARGET>`: `abc123` or `abc123@2`; defaults to the latest Revision (required)
 
-- `<TARGET>`: `abc123` or `abc123@2`; defaults to the latest Revision
-
-#### `cairn embeds`
+### `cairn embeds <TARGET>`
 
 List a markdown Artifact's `cairn:` embeds, resolved now, with line and alt text
 
-```
-cairn embeds <TARGET>
-```
+- `<TARGET>`: `abc123` or `abc123@2`; defaults to the latest Revision (required)
 
-- `<TARGET>`: `abc123` or `abc123@2`; defaults to the latest Revision
-
-#### `cairn list`
+### `cairn list [OPTIONS]`
 
 List Artifacts, newest activity first
 
-```
-cairn list [OPTIONS]
-```
-
-- `--kind <KIND>`: Only this Kind [values: markdown, html, image, diagram, audio]
+- `--kind <KIND>`: Only this Kind (values: markdown, html, image, diagram, audio)
 - `--mine`: Only Artifacts created by the caller (its Session if it has one, else its author)
 - `--open`: Only Artifacts with open Threads
 - `--older-than <DURATION>`: Only Artifacts last updated longer ago than this: 30d, 12h, 90m, 45s, 2w
-- `--limit <LIMIT>`: Maximum rows [default: 50]
+- `--limit <LIMIT>`: Maximum rows (default 50)
 - `--all-projects`: Show Artifacts of every Project
 - `--all-worktrees`: Also show Artifacts of every linked worktree of the Project
 - `--project-root <PATH>`: Only the Project with this root path (narrows a name shared by several)
 
-#### `cairn comment`
-
-Comments and Threads
-
-```
-cairn comment <COMMAND>
-```
-
-#### `cairn comment add`
+### `cairn comment add <TARGET> <BODY|--body-file <PATH>> [OPTIONS]`
 
 Add a Comment (a new Thread, or a reply with --reply)
 
-```
-cairn comment add [OPTIONS] <TARGET> [BODY]
-```
-
-- `<TARGET>`: `abc123` or `abc123@2`; defaults to the latest Revision
-- `[BODY]`: Comment text, or `-` for stdin
+- `<TARGET>`: `abc123` or `abc123@2`; defaults to the latest Revision (required)
+- `<BODY>`: Comment text, or `-` for stdin
 - `--body-file <PATH>`: Read the body from a file, or `-` for stdin
 - `--lines <LINES>`: Anchor to a line range of a text Artifact (`a-b` or `a`); the quote is stored
 - `--section <SECTION>`: Anchor to a markdown Section ("A > B"), resolved against the Comment's own Revision
 - `--reply <COMMENT_ID>`: Reply in the Thread of this root Comment id
 
-#### `cairn comment resolve`
+### `cairn comment resolve <THREAD_ID>`
 
 Resolve a Thread
 
-```
-cairn comment resolve <THREAD_ID>
-```
+- `<THREAD_ID>`: Root Comment id of the Thread (required)
 
-- `<THREAD_ID>`: Root Comment id of the Thread
-
-#### `cairn comment reopen`
+### `cairn comment reopen <THREAD_ID>`
 
 Reopen a resolved Thread
 
-```
-cairn comment reopen <THREAD_ID>
-```
+- `<THREAD_ID>`: Root Comment id of the Thread (required)
 
-- `<THREAD_ID>`: Root Comment id of the Thread
-
-#### `cairn comment list`
+### `cairn comment list [TARGET] [OPTIONS]`
 
 List Threads (open ones by default, on any Revision, stale included)
 
-```
-cairn comment list [OPTIONS] [TARGET]
-```
-
-- `[TARGET]`: Only this Artifact (no `@revision`); ignores the Session scope
+- `<TARGET>`: Only this Artifact (no `@revision`); ignores the Session scope
 - `--all`: Include resolved Threads
 - `--since <COMMENT_ID>`: Only Threads holding a Comment newer than this id, with all their replies; the open/--all rule still applies
 - `--wait`: Block until something newer than --since (default: the highest Comment id now) exists; exit 7 on timeout
-- `--timeout <SECS>`: Seconds to wait before giving up [default: 60]
+- `--timeout <SECS>`: Seconds to wait before giving up (default 60)
 - `--all-projects`: Show Artifacts of every Project
 - `--all-worktrees`: Also show Artifacts of every linked worktree of the Project
 - `--project-root <PATH>`: Only the Project with this root path (narrows a name shared by several)
 
-#### `cairn delete`
+### `cairn delete <IDS>... [OPTIONS]`
 
 Delete Artifacts with all their Revisions
 
-```
-cairn delete [OPTIONS] <IDS>...
-```
-
-- `<IDS>...`: Artifact ids
+- `<IDS>`: Artifact ids (required)
 - `--yes`: Confirm the deletion (there is no prompt)
+
+Exit codes:
+
+| Code | Name | Meaning | What to do |
+| --- | --- | --- | --- |
+| 0 |  | Success | Read the result on standard output. |
+| 1 | `failure` | Unexpected error, or a check that found problems | With an error, report it. With a result and no error, read the findings. |
+| 2 | `usage` | Malformed command line or request | Fix the command. Run it with --help. |
+| 3 | `not_found` | Missing target or no running server | Check the id, or start the server. |
+| 4 | `invalid`, `refused` | Content rejected, or a rule forbids the action | Read the message. Do not retry unchanged. |
+| 5 | `conflict` | Another writer got there first | Read the current state, merge, then retry. Do not drop the check that failed. |
+| 7 |  | Timed out, and a result is printed | Run the command again to keep waiting. |
+| 8 | `storage`, `busy` | Database, schema or file system error | Retry once if the code is busy. Otherwise report it. |

@@ -8,18 +8,20 @@ One complete `SKILL.md` on stdout: YAML frontmatter (`name: cairn`, `description
 
 ## Sources
 
-- **Reference**, generated at runtime: `CommandFactory::command()` is walked recursively (`get_subcommands`, `get_arguments`, `render_long_help`) for usage, long help, flags, env vars and defaults. `serve` and `skill` are omitted.
-- **Prose**, hand-written: a few Markdown files under `skill/`, embedded with `include_str!`. They cover purpose, the workflow (submit, `comment list --wait`, `edit --base ... --addresses ...`), `cairn:<id>` embeds, the Section path syntax, choosing a Kind, giving the human the `cairn view` URL, and checking for a server with `cairn status`. One template has a `{{name}}` slot per prose file plus `{{reference}}`; slots are filled in one pass, so inserted text containing `{{...}}` is kept literally. A slot name with no value is left verbatim, and a test checks the embedded template has none. Prose holds no flag details.
-- **Exit codes** come from belay's `EXIT_TABLE` (retired row 6 skipped), the one table shared with CLI error handling ([cli.md](cli.md#exit-codes)). The output contract (JSON inside agent sessions, how to force it) is prose in `skill/purpose.md`; there is no shared Rust table for it.
+The skill is a `belay_skill::Skill` built in `src/skill.rs` and rendered by the `belay-skill` crate.
+
+- **Reference**, generated at runtime: the clap tree (`CommandFactory::command()`) and the command records (`Command::specs()`, from the `#[belay(...)]` attributes) give global flags, exit codes and each command's usage, help, flags, env vars and defaults. Commands marked `hidden_from_skill` (`serve`, `skill`) are omitted.
+- **Prose**, hand-written: a few Markdown files under `skill/`, embedded with `include_str!` as the slots of `skill/template.md`. They cover purpose, the workflow (submit, `comment list --wait`, `edit --base ... --addresses ...`), `cairn:<id>` embeds, the Section path syntax, choosing a Kind, giving the human the `cairn view` URL, and checking for a server with `cairn status`. The template must use every slot plus belay's built-in `{{reference}}` and `{{input}}` (how to pass long text through standard input); belay rejects an unused or unknown slot. Prose holds no flag details.
+- **Exit codes** come from belay's `EXIT_TABLE`, the one table shared with CLI error handling ([cli.md](cli.md#exit-codes)); advice per code is belay's own. The output contract (JSON inside agent sessions, how to force it) is prose in `skill/purpose.md`.
 
 ## Drift protection
 
 All of this runs in `cargo test`, so nix CI runs it:
 
-- every `cairn ...` line in a prose code fence must parse with `try_get_matches_from`;
+- `belay_skill::testing::assert_prose_parses` checks that every `cairn ...` command in the prose parses with the clap tree;
 - every non-hidden command and argument must have help text;
 - the full generated skill is an `insta` snapshot.
 
 ## Staleness
 
-`cairn skill --check <path>` compares an installed file against the current output (version and hash in the frontmatter). Exit 0 if it matches, 1 if stale (any difference, including a hand edit). A missing file counts as stale and exits 1. There is no auto-update.
+`cairn skill --check <path>` compares an installed file byte for byte with the current output, which carries the cairn version and a hash in its frontmatter. The result is `current` (exit 0), `different` (any difference, including a hand edit; exit 1) or `missing` (no file; exit 1). In JSON mode it prints `{"path": ..., "state": ...}`. A file that exists but cannot be read is a storage error (exit 8). `cairn skill` itself prints the Markdown unchanged in every output mode. There is no auto-update.

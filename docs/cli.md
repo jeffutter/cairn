@@ -74,9 +74,9 @@ Belay's `EXIT_TABLE` (crate `belay-core`) is the one table. It drives the CLI er
 | 7 | Timed out, and a result is printed: `comment list --wait` with nothing new |
 | 8 | Database, schema or file system error (`storage`, `busy`), including a database busy past the 5 s timeout (`busy`) |
 
-Status 6 is retired and never used. `cairn skill` lists the rows above without it.
+Status 6 is retired and never used; belay's table and the generated skill omit it.
 
-`cairn skill --check` also exits 1 for a stale installed skill, a deliberate exception agreed when the skill was designed: its meaning is clear from the command, and a dedicated code would add a number every Agent must learn for one rarely used flag.
+`cairn skill --check <path>` is a check, so it exits 1 (a finding, not an error) when the installed skill is `different` or `missing`, and 0 when `current`; in JSON mode it prints `{"path", "state"}`.
 
 ## Commands
 

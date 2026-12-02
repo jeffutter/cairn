@@ -58,7 +58,10 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
         return Ok(Reply::new(RawText::empty()));
     }
     if let Command::Skill { check } = command {
-        return Ok(Reply::new(skill::run(check.as_deref())?));
+        return Ok(match check {
+            None => Reply::new(skill::skill().generate()?),
+            Some(path) => Reply::new(skill::skill().check(std::path::Path::new(&path))?),
+        });
     }
     if let Command::Status = command {
         let status = belay_discovery::query::<control::Status>(&ctx.db_path)?.ok_or_else(|| {

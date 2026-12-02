@@ -35,7 +35,6 @@ http-range-header = "1"
 
 [dev-dependencies]
 insta = "1"
-shlex = "2"
 http-body-util = "0.1"
 tempfile = "3.27.0"
 tower = { version = "0.5", features = ["util"] }

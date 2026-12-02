@@ -46,6 +46,9 @@ pub enum Error {
     /// Claiming the socket of a database, or asking its server (belay-discovery).
     #[error(transparent)]
     Discovery(#[from] belay_discovery::Error),
+    /// Building or checking the agent skill (belay-skill).
+    #[error(transparent)]
+    Skill(#[from] belay_skill::Error),
 }
 
 impl From<rusqlite::Error> for Error {
@@ -69,6 +72,7 @@ impl Categorize for Error {
             Error::Database(e) => e.category(),
             Error::Git(e) => e.category(),
             Error::Discovery(e) => e.category(),
+            Error::Skill(e) => e.category(),
         }
     }
 }
