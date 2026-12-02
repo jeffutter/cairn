@@ -196,16 +196,12 @@ fn run_comment(action: CommentAction, ctx: &Context, bc: &belay_cli::Cli) -> Res
                     timed_out: false,
                 }));
             }
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .map_err(|e| Error::Failure(format!("cannot start runtime: {e}")))?;
-            let outcome = runtime.block_on(logic::comment_wait(
+            let outcome = belay_cli::run_async(logic::comment_wait(
                 &c,
                 args,
                 std::time::Duration::from_secs(timeout),
                 true,
-            ))?;
+            ))??;
             let (list, timed_out) = match outcome {
                 comments::WaitOutcome::Ready(r) => (r, false),
                 comments::WaitOutcome::TimedOut(r) => (r, true),

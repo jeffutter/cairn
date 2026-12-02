@@ -20,7 +20,7 @@ pub enum Error {
     /// missing embed target, invalid Mermaid, ambiguous or missing Section.
     #[error("{0}")]
     Rejected(String),
-    /// A rule forbids the action, such as `get --out` through a symlink.
+    /// A rule forbids the action.
     #[error("{0}")]
     Refused(String),
     #[error("{0}")]
@@ -49,6 +49,12 @@ pub enum Error {
     /// Building or checking the agent skill (belay-skill).
     #[error(transparent)]
     Skill(#[from] belay_skill::Error),
+    /// The process adapter: the async runtime or signals (belay-cli).
+    #[error(transparent)]
+    Cli(#[from] belay_cli::CliError),
+    /// A refusal or failure of `get --out` (belay's `write_tree`).
+    #[error(transparent)]
+    Tree(#[from] belay_cli::TreeError),
 }
 
 impl From<rusqlite::Error> for Error {
@@ -73,6 +79,8 @@ impl Categorize for Error {
             Error::Git(e) => e.category(),
             Error::Discovery(e) => e.category(),
             Error::Skill(e) => e.category(),
+            Error::Tree(e) => e.category(),
+            Error::Cli(e) => e.category(),
         }
     }
 }

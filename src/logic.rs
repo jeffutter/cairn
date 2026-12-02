@@ -5,7 +5,6 @@
 //! already read, inside a `Source` or a resolved body) and hands the results
 //! to `output::emit`.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use belay_cli::Source;
@@ -362,126 +361,24 @@ pub fn get(
     Ok(GetOutput::Bytes(bytes))
 }
 
-/// Write a Revision's files under `dir` and return the file list.
-///
-/// Two phases: validate everything without touching the disk, then write.
-/// Existing regular files are replaced atomically via temp file and rename
-/// (re-running `get` into the same directory refreshes it; a failed write
-/// leaves the old file intact). Symlinks beneath `dir` are never followed, and
-/// file/directory clashes are refused before anything is written. `dir`
-/// itself may be a symlink, since the caller chose it.
+/// Write a Revision's files under `dir` (belay's `write_tree`) and return the
+/// file list.
 fn write_out(dir: &Path, files: &[artifact::StoredFile]) -> Result<Vec<FileEntry>, Error> {
-    use std::collections::BTreeSet;
-    let io =
-        |p: &Path, e: std::io::Error| Error::Storage(format!("cannot write {}: {e}", p.display()));
-    let refuse = |msg: String| Error::Refused(format!("refusing to write: {msg}"));
-
-    // Phase 1a: path safety and file-set clashes (a.js vs a.js/b.css).
-    let mut file_paths = BTreeSet::new();
-    let mut dir_paths = BTreeSet::new();
-    for f in files {
-        if !bundle::safe_path(&f.path) {
-            return Err(Error::Refused(format!(
-                "stored path {:?} is unsafe",
-                f.path
-            )));
-        }
-        file_paths.insert(f.path.as_str());
-        let mut end = 0;
-        while let Some(i) = f.path[end..].find('/') {
-            end += i;
-            dir_paths.insert(&f.path[..end]);
-            end += 1;
-        }
-    }
-    if let Some(clash) = file_paths.intersection(&dir_paths).next() {
-        return Err(refuse(format!(
-            "{clash:?} is both a file and a directory in this Revision"
-        )));
-    }
-
-    // Phase 1b: walk each destination below `dir` for symlinks and clashes
-    // with what already exists on disk.
-    for f in files {
-        let mut cur = dir.to_path_buf();
-        let n = f.path.split('/').count();
-        for (i, comp) in f.path.split('/').enumerate() {
-            cur.push(comp);
-            let meta = match std::fs::symlink_metadata(&cur) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(e) => return Err(io(&cur, e)),
-            };
-            let last = i + 1 == n;
-            if meta.file_type().is_symlink() {
-                return Err(refuse(format!("{} is a symlink", cur.display())));
-            }
-            if last && meta.is_dir() {
-                return Err(refuse(format!(
-                    "{} is an existing directory",
-                    cur.display()
-                )));
-            }
-            if !last && !meta.is_dir() {
-                return Err(refuse(format!("{} is not a directory", cur.display())));
-            }
-        }
-    }
-
-    // Phase 2. Directories are created one component at a time with
-    // create_dir (not create_dir_all), refusing a symlink raced in after
-    // phase 1. Each file is written to a temp file beside its destination
-    // (create_new / O_EXCL) and renamed into place: rename replaces the
-    // destination entry without following a symlink there, and a failed
-    // write leaves any previous file intact.
-    std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
-    let mut listing = Vec::with_capacity(files.len());
-    for f in files {
-        let dest = dir.join(&f.path);
-        let mut cur = dir.to_path_buf();
-        let comps: Vec<&str> = f.path.split('/').collect();
-        for comp in &comps[..comps.len() - 1] {
-            cur.push(comp);
-            match std::fs::create_dir(&cur) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let m = std::fs::symlink_metadata(&cur).map_err(|e| io(&cur, e))?;
-                    if m.file_type().is_symlink() || !m.is_dir() {
-                        return Err(refuse(format!(
-                            "{} is not a plain directory",
-                            cur.display()
-                        )));
-                    }
-                }
-                Err(e) => return Err(io(&cur, e)),
-            }
-        }
-        let mut rnd = [0u8; 8];
-        getrandom::fill(&mut rnd)
-            .map_err(|e| Error::Storage(format!("cannot generate temp name: {e}")))?;
-        let suffix: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
-        let base = comps[comps.len() - 1];
-        let tmp = dest.with_file_name(format!(".{base}.cairn-tmp-{suffix}"));
-        let written = (|| {
-            let mut h = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            h.write_all(&f.bytes)?;
-            drop(h);
-            std::fs::rename(&tmp, &dest)
-        })();
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(io(&dest, e));
-        }
-        listing.push(FileEntry {
+    belay_cli::write_tree(
+        dir,
+        files.iter().map(|f| belay_cli::TreeFile {
+            path: &f.path,
+            bytes: &f.bytes,
+        }),
+    )?;
+    Ok(files
+        .iter()
+        .map(|f| FileEntry {
             path: f.path.clone(),
             media_type: f.media_type.clone(),
             size: f.size,
-        });
-    }
-    Ok(listing)
+        })
+        .collect())
 }
 
 /// Add a Comment. `body` is already resolved: inline, from `--body-file` or

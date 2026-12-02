@@ -26,7 +26,6 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{Next, from_fn, map_response};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 
 use crate::artifact;
@@ -245,13 +244,9 @@ pub fn serve(db_path: &Path, options: Options, bc: &belay_cli::Cli) -> Result<()
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         // Service managers stop with SIGTERM; without a handler the socket
         // file would be left behind.
-        let mut terminate = signal(SignalKind::terminate()).map_err(io)?;
-        let mut interrupt = signal(SignalKind::interrupt()).map_err(io)?;
+        let stop = belay_cli::shutdown_signal()?;
         tokio::spawn(async move {
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = interrupt.recv() => {}
-            }
+            stop.await;
             let _ = stop_tx.send(true);
         });
         let shutdown = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
