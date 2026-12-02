@@ -93,3 +93,48 @@ Result: no existing caller passes an empty `--db`, `CAIRN_DB` or submit/edit PAT
 environment with `CAIRN_DB=""`, or an agent interpolating an unset variable into a path (maintainer-review
 reference). No test passes an empty `--db`, `submit` or `edit` path, so the port must add the rejection tests
 itself.
+
+## Stored paths (CAI-21)
+
+Read-only audit of a copy of the workstation backup (`/home/jeffutter/belay-baseline/workstation/cairn/backup.db`), copied to
+`$TMPDIR/belay-baseline/cairn.db` (outside the repo). sha256 of the original before and after, and of the copy, is identical:
+`0cd789d447e40b04ca474b9fdbc8d31cf90adeb3e4ee9706e9dad2e6b00b3567`. The `-wal` file is 0 bytes, so it was not copied. All queries
+used `sqlite3 -readonly`.
+
+### Foreign keys
+
+```
+$ sqlite3 $TMPDIR/belay-baseline/cairn.db "PRAGMA foreign_key_check"
+(no output, exit 0)
+```
+
+Empty output means no foreign key violations.
+
+### Stored paths
+
+```
+$ sqlite3 $TMPDIR/belay-baseline/cairn.db "SELECT DISTINCT project_root, worktree FROM artifacts"
+/home/jeffutter/windmill|
+```
+
+`SELECT project_root, typeof(worktree), worktree, count(*) FROM artifacts GROUP BY 1,2,3` gives
+`/home/jeffutter/windmill|null||4`: 4 artifacts, `worktree` is SQL NULL (not an empty string).
+
+Rule used (src/scope.rs `parse_rev_parse` lines 36-62, `normalize_root` lines 85-104): root is the parent of a git common dir named
+`.git`, else the toplevel; canonicalized; worktree is set only when toplevel != root. Checked with `test -e`, `realpath` and
+`git -C <path> rev-parse --path-format=absolute --git-common-dir --show-toplevel`.
+
+| project_root | worktree | artifacts | exists | realpath | git common dir / toplevel | derived root, worktree | verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| /home/jeffutter/windmill | NULL | 4 | yes | /home/jeffutter/windmill (equal) | /home/jeffutter/windmill/.git, /home/jeffutter/windmill | /home/jeffutter/windmill, none | same |
+
+Result: 0 rows differ, 0 missing, 1 same. No linked worktree appears in the backup, so the separate-git-dir / `core.worktree` case is not
+exercised by this data. NULL worktree matches what the rule yields (none); belay should compare NULL, not empty string.
+
+### Mac database
+
+Unchecked. It is not reachable from this machine, so none of the findings above apply to it.
+
+### Untouched
+
+The original `backup.db` was not modified: sha256 `0cd789d4...b3567` before and after. The Mac database was not accessed.
