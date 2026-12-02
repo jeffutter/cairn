@@ -3017,6 +3017,58 @@ mod serve {
         assert!(!ui_r.contains("<h1>hi</h1>"), "{ui_r}");
         child.wait().ok();
     }
+
+    #[test]
+    fn api_detail_matches_cli_json_stderr_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+
+        // Initialize the database by running a successful command.
+        let init = client(&db, &["list", "--json"]);
+        assert!(
+            init.status.success(),
+            "init failed: {:?}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+
+        // Drop blobs so artifact::list fails with a real cause chain.
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute_batch("DROP TABLE blobs").unwrap();
+        raw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").ok();
+        drop(raw);
+
+        // CLI path: cairn --db <db> list --json prints error on stderr.
+        let out = client(&db, &["list", "--json"]);
+        assert!(!out.status.success());
+        let stderr: serde_json::Value =
+            serde_json::from_slice(&out.stderr).expect("stderr is json");
+        let cli_msg = stderr["error"]["message"].as_str().unwrap().to_string();
+
+        // API path: start server, GET /api/v1/artifacts over TCP.
+        let mut server = Server::start(&db, &["--port", "0"]);
+        let ui_url = server.startup["ui"].as_str().unwrap();
+        let ui_port: u16 = ui_url.rsplit(':').next().unwrap().parse().unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", ui_port)).unwrap();
+        write!(
+            s,
+            "GET /api/v1/artifacts HTTP/1.1\r\nHost: 127.0.0.1:{ui_port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let _ = server.stop("-TERM");
+
+        // Extract the JSON body after the blank line separating headers from body.
+        let body = resp.split("\r\n\r\n").nth(1).expect("has body");
+        let v: serde_json::Value = serde_json::from_str(body).expect("body is json");
+        let detail = v["detail"].as_str().unwrap().to_string();
+
+        assert_eq!(detail, cli_msg, "API detail must equal CLI stderr message");
+        assert!(
+            detail.contains("no such table"),
+            "chain must survive: {detail}"
+        );
+    }
 }
 
 mod view {

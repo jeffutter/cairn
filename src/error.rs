@@ -3,7 +3,6 @@
 //! (docs/cli.md "Exit codes", docs/api.md "Errors").
 
 use belay_core::{Categorize, Category};
-use serde::Serialize;
 
 /// Exit status of `comment list --wait` timing out with nothing new. It is not
 /// an error, so it has no `Error` variant. It is row 7 of
@@ -89,12 +88,6 @@ impl Categorize for Error {
     }
 }
 
-#[derive(Serialize)]
-struct JsonError<'a> {
-    code: &'a str,
-    message: String,
-}
-
 impl Error {
     /// Stable snake_case identifier, shared with the API.
     pub fn code(&self) -> &'static str {
@@ -108,15 +101,6 @@ impl Error {
     /// HTTP status of the API's problem+json response (docs/api.md "Errors").
     pub fn http_status(&self) -> u16 {
         self.category().http_status()
-    }
-
-    /// The JSON line printed on stderr: `{"code":..., "message":...}`.
-    pub fn to_json(&self) -> String {
-        let body = JsonError {
-            code: self.code(),
-            message: self.to_string(),
-        };
-        serde_json::to_string(&body).expect("error body serializes")
     }
 }
 
@@ -175,8 +159,7 @@ mod tests {
             (
                 {
                     let mut env = belay_core::Env::default();
-                    env.vars
-                        .insert("CAIRN_PORT".into(), "not-a-port".into());
+                    env.vars.insert("CAIRN_PORT".into(), "not-a-port".into());
                     belay_cli::stated::<crate::cli::Port, u16>(None, &crate::cli::TOOL, &env)
                         .unwrap_err()
                         .into()
@@ -196,11 +179,35 @@ mod tests {
     }
 
     #[test]
-    fn json_has_stable_code_and_message() {
-        let v: serde_json::Value =
-            serde_json::from_str(&Error::NotFound("no such artifact".into()).to_json()).unwrap();
-        assert_eq!(v["code"], "not_found");
-        assert_eq!(v["message"], "no such artifact");
+    fn error_body_chain_survives_transparent_variants() {
+        use belay_core::ErrorBody;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let conn = crate::db::open(&db).unwrap();
+        // Drop blobs so artifact::list fails at prepare with a real cause chain.
+        conn.execute_batch("DROP TABLE blobs").unwrap();
+        drop(conn);
+
+        let conn = crate::db::open(&db).unwrap();
+        let e = crate::artifact::list(
+            &conn,
+            &crate::artifact::ListFilter {
+                id: None,
+                kind: None,
+                session: None,
+                author: None,
+                open: false,
+                older_than_secs: None,
+                limit: 50,
+                scope: crate::scope::ScopeFilter::unscoped(),
+            },
+        )
+        .expect_err("blobs is gone");
+        let body = ErrorBody::new(&e);
+        assert_eq!(body.code, "storage");
+        assert!(body.message.starts_with("database error: "), "{body:?}");
+        assert!(body.message.contains("no such table"), "{body:?}");
     }
 
     #[test]

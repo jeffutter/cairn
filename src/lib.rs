@@ -20,8 +20,8 @@ pub mod serve;
 pub mod skill;
 pub mod ui;
 
-use belay_core::{RawText, Reply};
 use belay_cli::stated;
+use belay_core::{RawText, Reply};
 use cli::{Command, CommentAction, Context};
 use error::Error;
 use logic::GetOutput;
@@ -52,8 +52,7 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
         let content_port = stated::<ContentPort, u16>(content_port, &cli::TOOL, bc.env())?;
         let bind = stated::<Bind, std::net::IpAddr>(bind, &cli::TOOL, bc.env())?
             .unwrap_or(cli::DEFAULT_BIND);
-        let advertise_host =
-            stated::<AdvertiseHost, String>(advertise_host, &cli::TOOL, bc.env())?;
+        let advertise_host = stated::<AdvertiseHost, String>(advertise_host, &cli::TOOL, bc.env())?;
         let reviewer_name = stated::<ReviewerName, String>(reviewer_name, &cli::TOOL, bc.env())?
             .unwrap_or_else(|| cli::DEFAULT_REVIEWER.to_string());
         let (ui_port, content_port) = serve::resolve_ports(port, content_port)?;
@@ -92,7 +91,10 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
                 .filter(|p| *p != 0)
                 .unwrap_or(cli::DEFAULT_UI_PORT);
             Reply::new(RawText::line(&logic::view(
-                &c, &target, url.as_deref(), port,
+                &c,
+                &target,
+                url.as_deref(),
+                port,
             )?))
         }
         Command::Submit {

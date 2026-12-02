@@ -22,6 +22,7 @@ use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get, post};
+use belay_core::ErrorBody;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use utoipa::{IntoParams, OpenApi, ToSchema};
@@ -63,7 +64,8 @@ pub struct Problem {
     /// The HTTP status phrase.
     pub title: String,
     pub status: u16,
-    /// The message the CLI prints for the same failure.
+    /// The full cause-chain message the CLI prints on stderr for the same
+    /// failure, joined with `": "` by belay's `ErrorBody::new`.
     pub detail: String,
     /// Stable identifier shared with the CLI: `usage`, `not_found`,
     /// `invalid`, `refused`, `conflict`, `failure`,
@@ -97,9 +99,10 @@ fn problem(status: StatusCode, code: &str, detail: String) -> Response {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let body = ErrorBody::new(&self.0);
         let status =
             StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        problem(status, self.0.code(), self.0.to_string())
+        problem(status, body.code, body.message)
     }
 }
 
@@ -1768,6 +1771,48 @@ mod tests {
         let v: Value =
             serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(v["code"], "storage");
+    }
+
+    #[tokio::test]
+    async fn api_detail_matches_cli_error_body_message() {
+        let f = Fixture::new();
+        // Drop blobs so that artifact::list fails with a real cause chain.
+        {
+            let conn = db::open(&f.db).unwrap();
+            conn.execute_batch("DROP TABLE blobs").unwrap();
+        }
+
+        // API path: GET /api/v1/artifacts through the router.
+        let (st, _, bytes) = f.get("/api/v1/artifacts").await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["code"], "storage");
+        let detail = v["detail"].as_str().unwrap().to_string();
+
+        // CLI path: call artifact::list directly and render via ErrorBody::new,
+        // which is exactly what bc.finish prints on stderr.
+        let conn = db::open(&f.db).unwrap();
+        let e = artifact::list(
+            &conn,
+            &ListFilter {
+                id: None,
+                kind: None,
+                session: None,
+                author: None,
+                open: false,
+                older_than_secs: None,
+                limit: DEFAULT_LIMIT,
+                scope: ScopeFilter::unscoped(),
+            },
+        )
+        .expect_err("blobs is gone");
+        let cli_message = ErrorBody::new(&e).message;
+
+        assert_eq!(detail, cli_message);
+        assert!(
+            detail.contains("no such table"),
+            "chain must survive to both sides: {detail}"
+        );
     }
 
     #[test]
