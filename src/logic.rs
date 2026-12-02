@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use crate::cli::Context;
 use crate::error::Error;
 use crate::output::FileEntry;
-use crate::{artifact, bundle, control, db, diagram, embeds, kind, limits, scope, sections};
+use crate::{
+    artifact, bundle, comments, control, db, diagram, embeds, kind, limits, scope, sections,
+};
 
 /// What every command needs: who is calling and where, with the working
 /// directory read once by the adapter.
@@ -469,4 +471,127 @@ fn write_out(dir: &Path, files: &[artifact::StoredFile]) -> Result<Vec<FileEntry
         });
     }
     Ok(listing)
+}
+
+/// Reads a Comment body from stdin (capped at `limits::MAX_COMMENT_BYTES + 1`
+/// by the adapter). Called only when the body is `-`.
+pub fn comment_add(
+    c: &Ctx,
+    target: &str,
+    body: &str,
+    lines: Option<(i64, i64)>,
+    section: Option<String>,
+    reply: Option<i64>,
+    stdin: StdinReader,
+) -> Result<comments::Added, Error> {
+    let body = if body == "-" {
+        String::from_utf8(stdin()?)
+            .map_err(|_| Error::Usage("comment body is not valid UTF-8".into()))?
+    } else {
+        body.to_string()
+    };
+    let mut conn = db::open(&c.ctx.db_path)?;
+    let locator = comments::Locator { lines, section };
+    comments::add(&mut conn, c.ctx, target, &body, &locator, reply)
+}
+
+/// Resolve (`resolved`) or reopen a Thread.
+pub fn comment_set_status(
+    c: &Ctx,
+    thread_id: i64,
+    resolved: bool,
+) -> Result<comments::ThreadResult, Error> {
+    let status = if resolved { "resolved" } else { "open" };
+    let mut conn = db::open(&c.ctx.db_path)?;
+    comments::set_status(&mut conn, thread_id, status)
+}
+
+pub struct CommentListArgs {
+    pub target: Option<String>,
+    pub all: bool,
+    pub since: Option<i64>,
+    pub all_projects: bool,
+    pub all_worktrees: bool,
+    pub project_root: Option<String>,
+}
+
+/// Validate the flags and build the query shared by list and wait.
+pub fn comment_query(c: &Ctx, a: CommentListArgs) -> Result<comments::ListQuery, Error> {
+    if let Some(t) = &a.target
+        && t.contains('@')
+    {
+        return Err(Error::Usage(
+            "comment list takes a bare artifact id, not id@revision".into(),
+        ));
+    }
+    if (a.target.is_some() || c.ctx.session_explicit.is_some())
+        && (a.all_projects || a.all_worktrees || a.project_root.is_some())
+    {
+        return Err(Error::Usage(
+            "--all-projects/--all-worktrees/--project-root cannot be combined with an \
+             artifact id or --session, which ignore Project scope"
+                .into(),
+        ));
+    }
+    Ok(comments::ListQuery {
+        artifact: a.target,
+        all: a.all,
+        since: a.since,
+        scope: scope::ScopeFilter::build(
+            &c.selection(),
+            a.all_projects,
+            a.all_worktrees,
+            a.project_root.as_deref(),
+            &c.cwd,
+        ),
+    })
+}
+
+pub fn comment_list(c: &Ctx, a: CommentListArgs) -> Result<comments::CommentList, Error> {
+    let q = comment_query(c, a)?;
+    let conn = db::open(&c.ctx.db_path)?;
+    comments::list(&conn, c.ctx, &q)
+}
+
+/// Wait until something newer than the query's cursor exists, or `timeout`
+/// passes. With `exclude_own` the caller's own Comments do not count (the CLI
+/// sets it; the API does not).
+///
+/// A rusqlite `Connection` is not `Send`, so each check opens its own and
+/// drops it before the next await; the future is `Send`.
+pub async fn comment_wait(
+    c: &Ctx<'_>,
+    a: CommentListArgs,
+    timeout: std::time::Duration,
+    exclude_own: bool,
+) -> Result<comments::WaitOutcome, Error> {
+    use std::time::{Duration, Instant};
+    let q = comment_query(c, a)?;
+    // None when the timeout overflows Instant: wait without a deadline.
+    let deadline = Instant::now().checked_add(timeout);
+    let poll = Duration::from_millis(comments::WAIT_POLL_MS);
+    let baseline = {
+        let conn = db::open(&c.ctx.db_path)?;
+        comments::wait_baseline(&conn, &q)?
+    };
+    loop {
+        let current = {
+            let conn = db::open(&c.ctx.db_path)?;
+            comments::poll_newer(&conn, c.ctx, &q, baseline, exclude_own)?
+        };
+        if !current.threads.is_empty() {
+            return Ok(comments::WaitOutcome::Ready(current));
+        }
+        let nap = match deadline {
+            Some(d) => {
+                let now = Instant::now();
+                if now >= d {
+                    return Ok(comments::WaitOutcome::TimedOut(current));
+                }
+                (d - now).min(poll)
+            }
+            None => poll,
+        };
+        tokio::time::sleep(nap).await;
+    }
 }

@@ -39,20 +39,14 @@ fn read_stdin_input() -> Result<Vec<u8>, Error> {
     Ok(buf)
 }
 
-fn read_body(body: &str) -> Result<String, Error> {
-    if body != "-" {
-        return Ok(body.to_string());
-    }
+/// Read stdin for a Comment body, capped at `limits::MAX_COMMENT_BYTES`.
+fn read_stdin_comment() -> Result<Vec<u8>, Error> {
     let mut buf = Vec::new();
     std::io::stdin()
         .take(limits::MAX_COMMENT_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| Error::Usage(format!("cannot read stdin: {e}")))?;
-    String::from_utf8(buf).map_err(|_| Error::Usage("comment body is not valid UTF-8".into()))
-}
-
-fn selection(ctx: &Context) -> scope::Selection {
-    scope::select(ctx.project.as_deref(), &cwd())
+    Ok(buf)
 }
 
 /// An unreadable cwd just means nothing to detect.
@@ -184,10 +178,7 @@ pub fn run(command: Command, ctx: &Context, fmt: Format) -> Result<u8, Error> {
 }
 
 fn run_comment(action: CommentAction, ctx: &Context, fmt: Format) -> Result<u8, Error> {
-    let action_kind = match &action {
-        CommentAction::Resolve { .. } => "resolve",
-        _ => "",
-    };
+    let c = logic::Ctx { ctx, cwd: cwd() };
     match action {
         CommentAction::Add {
             target,
@@ -196,21 +187,15 @@ fn run_comment(action: CommentAction, ctx: &Context, fmt: Format) -> Result<u8, 
             section,
             reply,
         } => {
-            let body = read_body(&body)?;
-            let mut conn = db::open(&ctx.db_path)?;
-            let locator = comments::Locator { lines, section };
-            let r = comments::add(&mut conn, ctx, &target, &body, &locator, reply)?;
+            let mut stdin = read_stdin_comment;
+            let r = logic::comment_add(&c, &target, &body, lines, section, reply, &mut stdin)?;
             emit(fmt, &r);
         }
-        CommentAction::Resolve { thread_id } | CommentAction::Reopen { thread_id } => {
-            let status = if matches!(action_kind, "resolve") {
-                "resolved"
-            } else {
-                "open"
-            };
-            let mut conn = db::open(&ctx.db_path)?;
-            let r = comments::set_status(&mut conn, thread_id, status)?;
-            emit(fmt, &r);
+        CommentAction::Resolve { thread_id } => {
+            emit(fmt, &logic::comment_set_status(&c, thread_id, true)?)
+        }
+        CommentAction::Reopen { thread_id } => {
+            emit(fmt, &logic::comment_set_status(&c, thread_id, false)?)
         }
         CommentAction::List {
             target,
@@ -222,42 +207,31 @@ fn run_comment(action: CommentAction, ctx: &Context, fmt: Format) -> Result<u8, 
             all_worktrees,
             project_root,
         } => {
-            if let Some(t) = &target
-                && t.contains('@')
-            {
-                return Err(Error::Usage(
-                    "comment list takes a bare artifact id, not id@revision".into(),
-                ));
-            }
-            if (target.is_some() || ctx.session_explicit.is_some())
-                && (all_projects || all_worktrees || project_root.is_some())
-            {
-                return Err(Error::Usage(
-                    "--all-projects/--all-worktrees/--project-root cannot be combined with an \
-                     artifact id or --session, which ignore Project scope"
-                        .into(),
-                ));
-            }
-            let conn = db::open(&ctx.db_path)?;
-            let q = comments::ListQuery {
-                artifact: target,
+            let args = logic::CommentListArgs {
+                target,
                 all,
                 since,
-                scope: scope::ScopeFilter::build(
-                    &selection(ctx),
-                    all_projects,
-                    all_worktrees,
-                    project_root.as_deref(),
-                    &cwd(),
-                ),
+                all_projects,
+                all_worktrees,
+                project_root,
             };
-            let (r, exit) = if wait {
-                match comments::wait(&conn, ctx, &q, std::time::Duration::from_secs(timeout))? {
-                    comments::WaitOutcome::Ready(r) => (r, 0),
-                    comments::WaitOutcome::TimedOut(r) => (r, error::EXIT_WAIT_TIMEOUT),
-                }
-            } else {
-                (comments::list(&conn, ctx, &q)?, 0)
+            if !wait {
+                emit(fmt, &logic::comment_list(&c, args)?);
+                return Ok(0);
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .map_err(|e| Error::Unexpected(format!("cannot start runtime: {e}")))?;
+            let outcome = runtime.block_on(logic::comment_wait(
+                &c,
+                args,
+                std::time::Duration::from_secs(timeout),
+                true,
+            ))?;
+            let (r, exit) = match outcome {
+                comments::WaitOutcome::Ready(r) => (r, 0),
+                comments::WaitOutcome::TimedOut(r) => (r, error::EXIT_WAIT_TIMEOUT),
             };
             emit(fmt, &r);
             return Ok(exit);

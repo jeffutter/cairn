@@ -314,15 +314,6 @@ impl Cli {
 mod tests {
     use super::*;
 
-    fn cli(args: &[&str]) -> Cli {
-        Cli::try_parse_from(
-            std::iter::once("cairn")
-                .chain(args.iter().copied())
-                .chain(["get", "x"]),
-        )
-        .unwrap()
-    }
-
     /// Run `args` through belay's parser with only `vars` in the environment.
     fn resolve(args: &[&str], vars: &[(&str, &str)]) -> Context {
         let env = belay_core::Env {

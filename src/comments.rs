@@ -4,8 +4,6 @@
 //! and the `open`/`resolved` flag, the only mutable part of a Comment.
 //! Comments are never edited or deleted, and anchors are never rewritten.
 
-use std::time::{Duration, Instant};
-
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
@@ -316,7 +314,7 @@ pub(crate) fn post_addressed(
     Ok(())
 }
 
-/// Delay between database polls in [`wait`].
+/// Delay between database polls in a wait (`logic::comment_wait`, the API).
 pub const WAIT_POLL_MS: u64 = 500;
 
 pub enum WaitOutcome {
@@ -361,39 +359,6 @@ pub fn poll_newer(
         scope: q.scope.clone(),
     };
     list_inner(conn, ctx, &newer, exclude_own)
-}
-
-/// Block until [`list`] has something newer than `q.since`, polling every
-/// [`WAIT_POLL_MS`] (see [`wait_baseline`], [`poll_newer`]). The caller's own
-/// Comments do not count.
-pub fn wait(
-    conn: &Connection,
-    ctx: &Context,
-    q: &ListQuery,
-    timeout: Duration,
-) -> Result<WaitOutcome, Error> {
-    // None when the timeout overflows Instant: wait without a deadline.
-    let deadline = Instant::now().checked_add(timeout);
-    let baseline = wait_baseline(conn, q)?;
-    let mut current = poll_newer(conn, ctx, q, baseline, true)?;
-    loop {
-        if !current.threads.is_empty() {
-            return Ok(WaitOutcome::Ready(current));
-        }
-        let poll = Duration::from_millis(WAIT_POLL_MS);
-        let nap = match deadline {
-            Some(d) => {
-                let now = Instant::now();
-                if now >= d {
-                    return Ok(WaitOutcome::TimedOut(current));
-                }
-                (d - now).min(poll)
-            }
-            None => poll,
-        };
-        std::thread::sleep(nap);
-        current = poll_newer(conn, ctx, q, baseline, true)?;
-    }
 }
 
 /// Validate a root Comment's locator against its own Revision and compute
