@@ -360,17 +360,16 @@ pub fn get(
 /// itself may be a symlink, since the caller chose it.
 fn write_out(dir: &Path, files: &[artifact::StoredFile]) -> Result<Vec<FileEntry>, Error> {
     use std::collections::BTreeSet;
-    let io = |p: &Path, e: std::io::Error| {
-        Error::Unexpected(format!("cannot write {}: {e}", p.display()))
-    };
-    let refuse = |msg: String| Error::Unexpected(format!("refusing to write: {msg}"));
+    let io =
+        |p: &Path, e: std::io::Error| Error::Storage(format!("cannot write {}: {e}", p.display()));
+    let refuse = |msg: String| Error::Refused(format!("refusing to write: {msg}"));
 
     // Phase 1a: path safety and file-set clashes (a.js vs a.js/b.css).
     let mut file_paths = BTreeSet::new();
     let mut dir_paths = BTreeSet::new();
     for f in files {
         if !bundle::safe_path(&f.path) {
-            return Err(Error::Unexpected(format!(
+            return Err(Error::Refused(format!(
                 "stored path {:?} is unsafe",
                 f.path
             )));
@@ -447,7 +446,7 @@ fn write_out(dir: &Path, files: &[artifact::StoredFile]) -> Result<Vec<FileEntry
         }
         let mut rnd = [0u8; 8];
         getrandom::fill(&mut rnd)
-            .map_err(|e| Error::Unexpected(format!("cannot generate temp name: {e}")))?;
+            .map_err(|e| Error::Storage(format!("cannot generate temp name: {e}")))?;
         let suffix: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
         let base = comps[comps.len() - 1];
         let tmp = dest.with_file_name(format!(".{base}.cairn-tmp-{suffix}"));

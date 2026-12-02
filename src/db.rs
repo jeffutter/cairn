@@ -13,9 +13,9 @@ pub fn db_err(e: rusqlite::Error) -> Error {
     if let rusqlite::Error::SqliteFailure(f, _) = &e
         && matches!(f.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
     {
-        return Error::Unexpected("database busy".into());
+        return Error::Busy("database busy".into());
     }
-    Error::Unexpected(format!("database error: {e}"))
+    Error::Storage(format!("database error: {e}"))
 }
 
 const SCHEMA_V1: &str = "
@@ -112,7 +112,7 @@ ALTER TABLE artifacts_new RENAME TO artifacts;
 pub fn open(path: &Path) -> Result<Connection, Error> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)
-            .map_err(|e| Error::Unexpected(format!("cannot create {}: {e}", dir.display())))?;
+            .map_err(|e| Error::Storage(format!("cannot create {}: {e}", dir.display())))?;
     }
     let conn = Connection::open(path).map_err(db_err)?;
     configure(&conn).map_err(db_err)?;
@@ -211,7 +211,7 @@ fn rebuild_artifacts(conn: &Connection) -> Result<(), Error> {
             .filter_map(|x| x.ok())
             .collect();
         if !offenders.is_empty() {
-            return Err(Error::Unexpected(format!(
+            return Err(Error::Storage(format!(
                 "foreign_key_check failed after artifacts rebuild: {}",
                 offenders.join(", ")
             )));
@@ -238,6 +238,16 @@ pub fn write_tx<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn db_err_maps_lock_contention_to_busy_and_the_rest_to_storage() {
+        for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
+            let e = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+            assert!(matches!(db_err(e), Error::Busy(_)), "{code}");
+        }
+        let e = rusqlite::Error::QueryReturnedNoRows;
+        assert!(matches!(db_err(e), Error::Storage(_)));
+    }
 
     fn pragma(conn: &Connection, name: &str) -> String {
         conn.query_row(&format!("PRAGMA {name}"), [], |r| {

@@ -179,7 +179,7 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         )
         .complexity(COMPLEXITY)
         .build()
-        .map_err(|_| Error::Unexpected("failed to build opus encoder".into()))?;
+        .map_err(|_| Error::Failure("failed to build opus encoder".into()))?;
 
     let pre_skip = encoder.lookahead();
 
@@ -190,13 +190,13 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     let head = build_opus_head(enc_channels as u8, sample_rate, pre_skip);
     writer
         .write_packet(head, OGG_SERIAL, PacketWriteEndInfo::EndPage, 0)
-        .map_err(|_| Error::Unexpected("ogg write head failed".into()))?;
+        .map_err(|_| Error::Failure("ogg write head failed".into()))?;
 
     // Write OpusTags.
     let tags = build_opus_tags("cairn");
     writer
         .write_packet(tags, OGG_SERIAL, PacketWriteEndInfo::EndPage, 0)
-        .map_err(|_| Error::Unexpected("ogg write tags failed".into()))?;
+        .map_err(|_| Error::Failure("ogg write tags failed".into()))?;
 
     // --- Set up resampler if needed ---
     let needs_resample = sample_rate != TARGET_RATE;
@@ -209,7 +209,7 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
                 enc_channels,
                 FixedSync::Both,
             )
-            .map_err(|_| Error::Unexpected("resampler init failed".into()))?,
+            .map_err(|_| Error::Failure("resampler init failed".into()))?,
         )
     } else {
         None
@@ -310,22 +310,20 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
                             >::new(
                                 &rs_in_buf, enc_channels, chunk_in
                             )
-                            .map_err(|_| {
-                                Error::Unexpected("resampler input setup failed".into())
-                            })?;
+                            .map_err(|_| Error::Failure("resampler input setup failed".into()))?;
                             let mut out_ad = rubato::audioadapter_buffers::direct::InterleavedSlice::<
                                 &mut [f32],
                             >::new_mut(
                                 &mut rs_out_buf, enc_channels, chunk_out
                             )
                             .map_err(|_| {
-                                Error::Unexpected("resampler output setup failed".into())
+                                Error::Failure("resampler output setup failed".into())
                             })?;
                             resampler
                                 .as_mut()
                                 .unwrap()
                                 .process_into_buffer(&in_ad, &mut out_ad, None)
-                                .map_err(|_| Error::Unexpected("resampling failed".into()))?;
+                                .map_err(|_| Error::Failure("resampling failed".into()))?;
                         }
 
                         // Append the output frames the real input accounts for,
@@ -436,14 +434,14 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
                     enc_channels,
                     chunk_in,
                 )
-                .map_err(|_| Error::Unexpected("resampler input setup failed".into()))?;
+                .map_err(|_| Error::Failure("resampler input setup failed".into()))?;
                 let mut out_ad =
                     rubato::audioadapter_buffers::direct::InterleavedSlice::<&mut [f32]>::new_mut(
                         &mut rs_out_buf,
                         enc_channels,
                         chunk_out,
                     )
-                    .map_err(|_| Error::Unexpected("resampler output setup failed".into()))?;
+                    .map_err(|_| Error::Failure("resampler output setup failed".into()))?;
                 let idx = Indexing {
                     input_offset: 0,
                     output_offset: 0,
@@ -455,7 +453,7 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
                     .unwrap()
                     .process_into_buffer(&in_ad, &mut out_ad, Some(&idx))
                     .map_err(|_| {
-                        Error::Unexpected(if partial == 0 {
+                        Error::Failure(if partial == 0 {
                             "resampling flush failed".into()
                         } else {
                             "resampling failed".into()
@@ -493,7 +491,7 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         if appended_out_frames < real_frames {
             // Unreachable with rubato's fixed-size chunks; guards against shipping
             // a stream whose granule promises more than it holds.
-            return Err(Error::Unexpected(format!(
+            return Err(Error::Failure(format!(
                 "resampler stalled at {appended_out_frames} of {real_frames} frames"
             )));
         }
@@ -569,7 +567,7 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         )
         .complexity(COMPLEXITY)
         .build()
-        .map_err(|_| Error::Unexpected("failed to build opus encoder".into()))?;
+        .map_err(|_| Error::Failure("failed to build opus encoder".into()))?;
     let out_pre_skip = encoder.lookahead();
 
     let output = Cursor::new(Vec::new());
@@ -579,11 +577,11 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     let head_out = build_opus_head(channels as u8, TARGET_RATE, out_pre_skip);
     writer
         .write_packet(head_out, OGG_SERIAL, PacketWriteEndInfo::EndPage, 0)
-        .map_err(|_| Error::Unexpected("ogg write head failed".into()))?;
+        .map_err(|_| Error::Failure("ogg write head failed".into()))?;
     let tags_out = build_opus_tags("cairn");
     writer
         .write_packet(tags_out, OGG_SERIAL, PacketWriteEndInfo::EndPage, 0)
-        .map_err(|_| Error::Unexpected("ogg write tags failed".into()))?;
+        .map_err(|_| Error::Failure("ogg write tags failed".into()))?;
 
     let frame_len = FRAME_SAMPLES_PER_CH * channels;
     let mut encode_accum: Vec<i16> = Vec::with_capacity(frame_len * 2);
@@ -854,13 +852,13 @@ fn open_ogg_opus_segment(
 /// stream (RFC 7845 section 9), so codec state does not cross the join.
 fn new_segment_decoder(ch_param: OpusChannels, gain: i16) -> Result<ropus::Decoder, Error> {
     let mut decoder = ropus::Decoder::new(TARGET_RATE, ch_param)
-        .map_err(|_| Error::Unexpected("failed to build opus decoder".into()))?;
+        .map_err(|_| Error::Failure("failed to build opus decoder".into()))?;
     // `OpusHead`'s output gain and `OPUS_SET_GAIN` are both Q8 dB, so the value
     // passes straight through (RFC 7845 section 5.1).
     if gain != 0 {
         decoder
             .set_gain(gain as i32)
-            .map_err(|e| Error::Unexpected(format!("opus gain ctl failed: {e}")))?;
+            .map_err(|e| Error::Failure(format!("opus gain ctl failed: {e}")))?;
     }
     Ok(decoder)
 }
@@ -1034,7 +1032,7 @@ fn write_final_packet(
             PacketWriteEndInfo::EndStream,
             final_granule,
         )
-        .map_err(|_| Error::Unexpected("ogg write packet failed".into()))?;
+        .map_err(|_| Error::Failure("ogg write packet failed".into()))?;
     let current_len = writer.inner().get_ref().len() as u64;
     if current_len > limits::MAX_FILE_BYTES {
         let seconds_encoded =
@@ -1088,9 +1086,9 @@ fn encode_one_deferred(
     let n = match encoder.encode(pcm_frame, pkt_buf) {
         Ok(n) => n,
         Err(EncodeError::BadArg) => {
-            return Err(Error::Unexpected("bad encoder input length".into()));
+            return Err(Error::Failure("bad encoder input length".into()));
         }
-        Err(e) => return Err(Error::Unexpected(format!("encoder error: {e}"))),
+        Err(e) => return Err(Error::Failure(format!("encoder error: {e}"))),
     };
     *granule += GRANULE_STEP;
     let absgp = pre_skip as u64 + *granule;
@@ -1099,7 +1097,7 @@ fn encode_one_deferred(
     if let Some((data, g)) = last_packet.take() {
         writer
             .write_packet(data, OGG_SERIAL, PacketWriteEndInfo::NormalPacket, g)
-            .map_err(|_| Error::Unexpected("ogg write packet failed".into()))?;
+            .map_err(|_| Error::Failure("ogg write packet failed".into()))?;
         // Size check (#11): stop early if encoded output crosses the cap.
         let current_len = writer.inner().get_ref().len() as u64;
         if current_len > limits::MAX_FILE_BYTES {

@@ -63,15 +63,15 @@ pub fn resolve_ports(port: u16, content_port: Option<u16>) -> Result<(u16, u16),
 pub(crate) fn bind(ip: IpAddr, port: u16) -> Result<TcpListener, Error> {
     let l = TcpListener::bind(SocketAddr::new(ip, port)).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
-            Error::Unexpected(format!(
+            Error::Failure(format!(
                 "port {port} is already in use; pass --port / --content-port"
             ))
         } else {
-            Error::Unexpected(format!("cannot listen on {ip}:{port}: {e}"))
+            Error::Failure(format!("cannot listen on {ip}:{port}: {e}"))
         }
     })?;
     l.set_nonblocking(true)
-        .map_err(|e| Error::Unexpected(format!("cannot configure listener: {e}")))?;
+        .map_err(|e| Error::Failure(format!("cannot configure listener: {e}")))?;
     Ok(l)
 }
 
@@ -113,9 +113,9 @@ impl Renderer {
         let (tx, rx) = oneshot::channel();
         self.0
             .send(RenderJob::Render(src, tx))
-            .map_err(|_| Error::Unexpected("render thread is gone".into()))?;
+            .map_err(|_| Error::Failure("render thread is gone".into()))?;
         rx.await
-            .map_err(|_| Error::Unexpected("render thread dropped the job".into()))?
+            .map_err(|_| Error::Failure("render thread dropped the job".into()))?
     }
 }
 
@@ -171,7 +171,7 @@ fn url_host(bind: IpAddr, advertise: Option<&str>) -> Result<String, Error> {
 fn local_port(l: &TcpListener) -> Result<u16, Error> {
     l.local_addr()
         .map(|a| a.port())
-        .map_err(|e| Error::Unexpected(format!("cannot read the listening port: {e}")))
+        .map_err(|e| Error::Failure(format!("cannot read the listening port: {e}")))
 }
 
 /// Run both listeners until SIGINT or SIGTERM. Both ports and the control
@@ -218,9 +218,9 @@ pub fn serve(db_path: &Path, options: Options, fmt: crate::output::Format) -> Re
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| Error::Unexpected(format!("cannot start runtime: {e}")))?;
+        .map_err(|e| Error::Failure(format!("cannot start runtime: {e}")))?;
     rt.block_on(async move {
-        let io = |e: std::io::Error| Error::Unexpected(format!("server error: {e}"));
+        let io = |e: std::io::Error| Error::Failure(format!("server error: {e}"));
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         // Service managers stop with SIGTERM; without a handler the socket
         // file would be left behind.

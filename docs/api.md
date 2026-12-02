@@ -69,9 +69,12 @@ RFC 9457 `application/problem+json` with a stable `code` shared with the CLI's J
 | --- | --- |
 | 2 usage | 400 |
 | 3 not found | 404 |
-| 4 rejected input | 422 |
-| 6 conflict | 409 |
+| 4 invalid | 422 |
+| 4 refused | 422 |
+| 5 conflict | 409 |
 | (none) cross-origin write | 403 `forbidden` |
-| 1 unexpected | 500 |
+| 1 failure | 500 |
+| 8 storage | 500 |
+| 8 busy (database locked past the 5 s timeout) | 503 |
 
-A malformed query string or path segment is a 400, an unknown `/api/v1` path a 404 and a wrong method a 405 with an `Allow` header, all problem+json. `HEAD` works on every `GET` route. A well-formed value the server refuses (a limit out of range, a bad embed, a missing format) is a 422; an unknown enum value (`kind`, `format`) is malformed, so a 400. Exit 5 has no error: a wait timeout is a 200.
+A malformed query string or path segment is a 400, an unknown `/api/v1` path a 404 and a wrong method a 405 with an `Allow` header, all problem+json. `HEAD` works on every `GET` route. A well-formed value the server refuses (a limit out of range, a bad embed, a missing format) is a 422; an unknown enum value (`kind`, `format`) is malformed, so a 400. Exit 7 has no error: a wait timeout is a 200.

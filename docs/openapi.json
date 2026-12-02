@@ -147,7 +147,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -234,7 +234,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -314,7 +314,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -421,7 +421,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -509,7 +509,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -617,7 +617,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -715,7 +715,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -805,7 +805,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -895,7 +895,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -975,7 +975,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1065,7 +1065,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1173,7 +1173,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1264,7 +1264,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1355,7 +1355,7 @@
             }
           },
           "500": {
-            "description": "Anything else, including a database busy past its timeout.",
+            "description": "Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1719,7 +1719,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable identifier shared with the CLI: `usage`, `not_found`,\n`rejected_input`, `conflict` or `unexpected`."
+            "description": "Stable identifier shared with the CLI: `usage`, `not_found`,\n`invalid`, `refused`, `conflict`, `failure`,\n`storage` or `busy`."
           },
           "detail": {
             "type": "string",

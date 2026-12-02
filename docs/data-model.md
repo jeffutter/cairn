@@ -92,9 +92,9 @@ Default scope for CLI lists is strict: in a linked worktree, Artifacts of the pr
 
 ## Concurrency
 
-All writes use `BEGIN IMMEDIATE` on connections set to WAL, `foreign_keys=on`, `synchronous=NORMAL` and a 5 s `busy_timeout`. The next Revision number and the Artifact-exists check happen inside the transaction. Reads use plain transactions and never block on writers. A busy timeout exits 1 (database busy); a write to a deleted Artifact exits 3.
+All writes use `BEGIN IMMEDIATE` on connections set to WAL, `foreign_keys=on`, `synchronous=NORMAL` and a 5 s `busy_timeout`. The next Revision number and the Artifact-exists check happen inside the transaction. Reads use plain transactions and never block on writers. A busy timeout exits 8 with code `busy` (HTTP 503); a write to a deleted Artifact exits 3.
 
-`edit --base <rev>` (API `base_revision`) refuses a stale base: if the latest Revision is not `<rev>` the edit fails with exit 6 (HTTP 409), naming `latest_revision` and its author. Without `--base` the edit applies to the latest. The skill tells Agents to pass `--base` ([ADR 0007](adr/0007-immediate-write-transactions-and-optional-base-check.md)).
+`edit --base <rev>` (API `base_revision`) refuses a stale base: if the latest Revision is not `<rev>` the edit fails with exit 5 (HTTP 409), naming `latest_revision` and its author. Without `--base` the edit applies to the latest. The skill tells Agents to pass `--base` ([ADR 0007](adr/0007-immediate-write-transactions-and-optional-base-check.md)).
 
 ## Cleanup
 

@@ -61,17 +61,20 @@ Text forms:
 
 ## Exit codes
 
-One Rust table (an enum with descriptions) drives the CLI error handling and the generated skill, so they cannot disagree.
+Belay's `EXIT_TABLE` (crate `belay-core`) is the one table. It drives the CLI error handling and the generated skill, so they cannot disagree. Each error code belongs to one exit status, through belay's `Category`.
 
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | Unexpected error, including database busy past the 5 s timeout |
-| 2 | Usage error, including `delete` without `--yes` |
-| 3 | Not found, including a write to a deleted Artifact and `status` with no running server |
-| 4 | Rejected input: limits, bad Kind, missing embed target, invalid Mermaid, ambiguous or missing Section |
-| 5 | `comment list --wait` timed out with nothing new |
-| 6 | Conflict: `edit --base` named a stale Revision |
+| 1 | Unexpected error, or a check that found problems (`failure`) |
+| 2 | Malformed command line or request (`usage`), including `delete` without `--yes` |
+| 3 | Missing target or no running server (`not_found`), including a write to a deleted Artifact and `status` with no running server |
+| 4 | Content rejected, or a rule forbids the action (`invalid`, `refused`): limits, bad Kind, missing embed target, invalid Mermaid, ambiguous or missing Section; `get --out` through a symlink or a file/directory clash |
+| 5 | Another writer got there first (`conflict`): `edit --base` named a stale Revision |
+| 7 | Timed out, and a result is printed: `comment list --wait` with nothing new |
+| 8 | Database, schema or file system error (`storage`, `busy`), including a database busy past the 5 s timeout (`busy`) |
+
+Status 6 is retired and never used. `cairn skill` lists the rows above without it.
 
 `cairn skill --check` also exits 1 for a stale installed skill, a deliberate exception agreed when the skill was designed: its meaning is clear from the command, and a dedicated code would add a number every Agent must learn for one rarely used flag.
 
@@ -86,12 +89,12 @@ One Rust table (an enum with descriptions) drives the CLI error handling and the
 - `edit <id> <path|->` replaces the whole document.
 - `edit <id> --section "A > B" <path|->` replaces a Section (markdown only).
 - Both create a new Revision of the latest and print the new `abc123@4`.
-- `--base <rev>` refuses a stale base with exit 6.
+- `--base <rev>` refuses a stale base with exit 5.
 - `--addresses 12,14` posts "addressed in abc123@4" in each named Thread as the new Revision's author and role, on the Thread's own Revision. It never resolves a Thread. Ids are checked before anything is written and the replies share the Revision's transaction: an unknown id exits 3, a reply or another Artifact's comment exits 2, and neither leaves a Revision.
 
 ### get and outline
 
-`get <id>[@rev]` prints markdown or diagram source. `image`, `html` and `audio` need `--out <dir>` (exit 2 without it), write each file at its relative path and print `{"files": [{"path", "media_type", "size"}]}`; an audio Artifact writes its one converted `.ogg`; A `diagram` with `--out <dir>` writes the rendered SVG as `diagram.svg` (mermaid rendered as for `--render`, an svg diagram as stored; the stored source is never written) and prints the same file list; `--out` is rejected for markdown (exit 2). Existing regular files in `--out` are overwritten; symlinks below `--out` and file/directory clashes are refused (exit 1) before anything is written. `--section` is markdown only. `get --render` prints a diagram as SVG without a server: a mermaid diagram is rendered with the same renderer the content origin uses (a render failure exits 4, as at submit), an svg diagram is printed as stored. It exits 2 for other Kinds and conflicts with `--out` and `--section`. `outline <id>[@rev]` prints `{"sections": [{"path": "A > B", "level": 2, "line": 5, "bytes": 120}]}`, one entry per heading in document order; `line` is the 1-based line where the heading starts; `bytes` is the Section's size including children. A path that is not unique as a suffix carries `#n` (`Notes#2`) so it can be passed straight to `--section`. In a path, `\`, `>` and a `#` before trailing digits are backslash-escaped (`Issue \#12`, `A \> B`) so every printed path resolves to its own Section. `edit <id> --section "A > B" <path|->` replaces that Section; the new text must start with a heading line of the same level, contain no shallower heading, and not change the structure of the rest of the document (e.g. an unclosed code fence). `--base` works with it.
+`get <id>[@rev]` prints markdown or diagram source. `image`, `html` and `audio` need `--out <dir>` (exit 2 without it), write each file at its relative path and print `{"files": [{"path", "media_type", "size"}]}`; an audio Artifact writes its one converted `.ogg`; A `diagram` with `--out <dir>` writes the rendered SVG as `diagram.svg` (mermaid rendered as for `--render`, an svg diagram as stored; the stored source is never written) and prints the same file list; `--out` is rejected for markdown (exit 2). Existing regular files in `--out` are overwritten; symlinks below `--out` and file/directory clashes are refused (exit 4) before anything is written; a failed write is a file system error (exit 8). `--section` is markdown only. `get --render` prints a diagram as SVG without a server: a mermaid diagram is rendered with the same renderer the content origin uses (a render failure exits 4, as at submit), an svg diagram is printed as stored. It exits 2 for other Kinds and conflicts with `--out` and `--section`. `outline <id>[@rev]` prints `{"sections": [{"path": "A > B", "level": 2, "line": 5, "bytes": 120}]}`, one entry per heading in document order; `line` is the 1-based line where the heading starts; `bytes` is the Section's size including children. A path that is not unique as a suffix carries `#n` (`Notes#2`) so it can be passed straight to `--section`. In a path, `\`, `>` and a `#` before trailing digits are backslash-escaped (`Issue \#12`, `A \> B`) so every printed path resolves to its own Section. `edit <id> --section "A > B" <path|->` replaces that Section; the new text must start with a heading line of the same level, contain no shallower heading, and not change the structure of the rest of the document (e.g. an unclosed code fence). `--base` works with it.
 
 ### embeds
 
@@ -115,7 +118,7 @@ Filters: `--kind`, `--session`, `--mine`, `--open` (only Artifacts with an open 
 - `comment resolve <thread-id>` and `comment reopen <thread-id>`.
 - `comment list [<id>]` shows open Threads, on any Revision, for the caller's Artifacts: with an explicit `--session` it is the Artifacts that Session made any Revision of (project ignored); with none (the env fallback Session does not filter) it falls back to the same scope as `list` and takes the same two widening flags. `--all` includes resolved Threads. `--since <id>` returns only Threads holding a Comment newer than the id (the whole Thread, replies included), the incremental view; the open/`--all` rule still applies on top, so a new reply in a resolved Thread surfaces only with `--all`. With an explicit `<id>` the Session scope is ignored. `--lines` takes `a-b` or a single line; a reply (`--reply <root-comment-id>`) conflicts with both locators. `--wait` blocks until there is something new, `--timeout <secs>` (default 60).
 - Output includes `highest_comment_id`, the highest id ever issued (it does not drop when an Artifact is deleted); every read returns it so the Agent passes it as the next `--since`. Each Thread shows `revision`, `latest_revision`, `stale`, the quoted text and the locator.
-- `--wait` is the CLI polling sqlite every 500 ms; it needs no server. It returns as soon as a Thread holds a Comment newer than `--since` that the caller did not write (same author and Session), so the replies `edit --addresses` posts do not wake the editor's own wait (the returned Threads still show every reply); without `--since` the baseline is the highest Comment id when the command started, so a bare `--wait` means the next new Comment. A timeout is exit 5 and still prints the normal result (no Threads, the same `highest_comment_id`) on stdout, with nothing on stderr.
+- `--wait` is the CLI polling sqlite every 500 ms; it needs no server. It returns as soon as a Thread holds a Comment newer than `--since` that the caller did not write (same author and Session), so the replies `edit --addresses` posts do not wake the editor's own wait (the returned Threads still show every reply); without `--since` the baseline is the highest Comment id when the command started, so a bare `--wait` means the next new Comment. A timeout is exit 7 and still prints the normal result (no Threads, the same `highest_comment_id`) on stdout, with nothing on stderr.
 
 ### serve
 

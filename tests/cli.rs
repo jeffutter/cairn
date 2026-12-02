@@ -321,7 +321,7 @@ mod roundtrip {
                 .output()
                 .unwrap()
         };
-        assert_eq!(o.status.code(), Some(6));
+        assert_eq!(o.status.code(), Some(5));
         let v = json(&o.stderr);
         assert_eq!(v["code"], "conflict");
         let m = v["message"].as_str().unwrap();
@@ -595,6 +595,25 @@ mod list_delete {
         let f = dir.join("edit-input.md");
         std::fs::write(&f, text).unwrap();
         base(db).args(["edit", id]).arg(&f).output().unwrap()
+    }
+
+    #[test]
+    fn unusable_database_path_is_a_storage_error_with_exit_8() {
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file where a directory is needed fails for root too.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let o = base(&blocker.join("y.db"))
+            .args(["list", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(8),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(json(&o.stderr)["code"], "storage");
     }
 
     fn list(db: &std::path::Path, args: &[&str]) -> Vec<serde_json::Value> {
@@ -1060,7 +1079,7 @@ mod sections {
         ));
         // Stale base still conflicts.
         let out = edit_section(&db, &[&a, "--section", "Top v2", "--base", "1"], "# X\n");
-        assert_eq!(out.status.code(), Some(6));
+        assert_eq!(out.status.code(), Some(5));
         let out = edit_section(&db, &[&a, "--section", "Top v2", "--base", "2"], "# X\n");
         assert_eq!(out.status.code(), Some(0));
     }
@@ -1584,7 +1603,7 @@ mod comments {
         ok(&db, &["comment", "add", &id, "old"]);
         let before = highest(&db);
         let o = run(&db, &["comment", "list", "--wait", "--timeout", "1"]);
-        assert_eq!(o.status.code(), Some(5));
+        assert_eq!(o.status.code(), Some(7));
         assert!(o.stderr.is_empty());
         let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
         assert_eq!(v["threads"].as_array().unwrap().len(), 0);
@@ -1650,7 +1669,7 @@ mod comments {
                 ],
             )
         };
-        assert_eq!(wait("bot").status.code(), Some(5));
+        assert_eq!(wait("bot").status.code(), Some(7));
         // Someone else sees the reply as new.
         assert_eq!(wait("other").status.code(), Some(0));
         // A different author's later comment wakes the editor.
@@ -2375,7 +2394,7 @@ mod bundles {
         let out = d.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
         std::os::unix::fs::symlink(&target, out.join("index.html")).unwrap();
-        assert_eq!(code(&db, &["get", &id, "--out", s(&out)]), Some(1));
+        assert_eq!(code(&db, &["get", &id, "--out", s(&out)]), Some(4));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious");
         assert!(!out.join("logo.png").exists());
     }
@@ -2425,7 +2444,7 @@ mod bundles {
         let c = code(&db, &["get", &id, "--out", s(&out)]);
         std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).unwrap();
         if !writable {
-            assert_eq!(c, Some(1));
+            assert_eq!(c, Some(8));
             assert_eq!(
                 std::fs::read_to_string(out.join("index.html")).unwrap(),
                 "old"
@@ -2455,7 +2474,7 @@ mod bundles {
         let out = d.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
         std::os::unix::fs::symlink(&elsewhere, out.join("css")).unwrap();
-        assert_eq!(code(&db, &["get", &id, "--out", s(&out)]), Some(1));
+        assert_eq!(code(&db, &["get", &id, "--out", s(&out)]), Some(4));
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         assert!(!out.join("index.html").exists());
     }
@@ -2488,7 +2507,7 @@ mod bundles {
         .unwrap();
         drop(conn);
         let out = d.path().join("out");
-        assert_eq!(code(&db, &["get", &id, "--out", s(&out)]), Some(1));
+        assert_eq!(code(&db, &["get", &id, "--out", s(&out)]), Some(4));
         assert!(!out.exists() || std::fs::read_dir(&out).unwrap().count() == 0);
     }
 
@@ -2514,7 +2533,7 @@ mod bundles {
         let id = submit_site(d.path(), &db);
         let out = d.path().join("out");
         std::fs::create_dir_all(out.join("index.html")).unwrap();
-        assert_eq!(code(&db, &["get", &id, "--out", s(&out)]), Some(1));
+        assert_eq!(code(&db, &["get", &id, "--out", s(&out)]), Some(4));
         assert!(!out.join("logo.png").exists());
     }
 
@@ -2657,7 +2676,7 @@ mod diagrams {
         let o = run(&db, &["submit", &f]);
         assert_eq!(o.status.code(), Some(4));
         let v: serde_json::Value = serde_json::from_slice(&o.stderr).unwrap();
-        assert_eq!(v["code"], "rejected_input");
+        assert_eq!(v["code"], "invalid");
         assert!(v["message"].as_str().unwrap().starts_with("mermaid: "));
         let l = run(&db, &["list"]);
         let v: serde_json::Value = serde_json::from_slice(&l.stdout).unwrap();
@@ -2792,12 +2811,12 @@ mod diagrams {
         std::fs::write(&victim, "precious").unwrap();
         std::os::unix::fs::symlink(&victim, out.join("diagram.svg")).unwrap();
         let o = run(&db, &["get", &id, "--out", out.to_str().unwrap()]);
-        assert_eq!(o.status.code(), Some(1));
+        assert_eq!(o.status.code(), Some(4));
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
         std::fs::remove_file(out.join("diagram.svg")).unwrap();
         std::fs::create_dir(out.join("diagram.svg")).unwrap();
         let o = run(&db, &["get", &id, "--out", out.to_str().unwrap()]);
-        assert_eq!(o.status.code(), Some(1));
+        assert_eq!(o.status.code(), Some(4));
     }
 
     #[test]

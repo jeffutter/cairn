@@ -46,7 +46,7 @@ const DEFAULT_WAIT_SECS: u64 = 60;
 const MAX_WAIT_SECS: u64 = 300;
 /// Body limit of the multipart routes: the audio input cap plus room for
 /// part headers and `meta`, so an over-cap upload reaches the core check
-/// (422 `rejected_input`) instead of the extractor's 413. It is a transport
+/// (422 `invalid`) instead of the extractor's 413. It is a transport
 /// ceiling, not a storage limit: what gets stored is bounded by
 /// `limits::MAX_FILE_BYTES` after conversion.
 const MAX_UPLOAD_BYTES: usize = limits::MAX_AUDIO_INPUT_BYTES as usize + 2 * 1024 * 1024;
@@ -66,7 +66,8 @@ pub struct Problem {
     /// The message the CLI prints for the same failure.
     pub detail: String,
     /// Stable identifier shared with the CLI: `usage`, `not_found`,
-    /// `rejected_input`, `conflict` or `unexpected`.
+    /// `invalid`, `refused`, `conflict`, `failure`,
+    /// `storage` or `busy`.
     pub code: String,
 }
 
@@ -126,9 +127,9 @@ enum ProblemResponses {
     /// the detail names the latest Revision and its author. No read returns it.
     #[response(status = 409, content_type = "application/problem+json")]
     Conflict(Problem),
-    /// Anything else, including a database busy past its timeout.
+    /// Anything else: `failure`, `storage`, or (503) `busy`, a database busy past its timeout.
     #[response(status = 500, content_type = "application/problem+json")]
-    Unexpected(Problem),
+    Failure(Problem),
 }
 
 /// Added to every write route.
@@ -207,7 +208,7 @@ where
     let db_path = s.db_path.clone();
     tokio::task::spawn_blocking(move || f(&mut db::open(&db_path)?))
         .await
-        .map_err(|e| Error::Unexpected(format!("request task failed: {e}")))?
+        .map_err(|e| Error::Failure(format!("request task failed: {e}")))?
         .map_err(ApiError)
 }
 
@@ -1486,10 +1487,9 @@ mod tests {
         let n = |v: Value| v["items"].as_array().unwrap().len();
         assert_eq!(n(f.json("/api/v1/artifacts").await), 50);
         assert_eq!(n(f.json("/api/v1/artifacts?limit=200").await), 52);
-        f.problem("/api/v1/artifacts?limit=201", 422, "rejected_input")
+        f.problem("/api/v1/artifacts?limit=201", 422, "invalid")
             .await;
-        f.problem("/api/v1/artifacts?limit=0", 422, "rejected_input")
-            .await;
+        f.problem("/api/v1/artifacts?limit=0", 422, "invalid").await;
         f.problem("/api/v1/artifacts?limit=abc", 400, "usage").await;
         f.problem("/api/v1/artifacts?kind=nope", 400, "usage").await;
         f.problem("/api/v1/artifacts?older_than=soon", 400, "usage")
@@ -1621,7 +1621,7 @@ mod tests {
                 .unwrap()
                 .starts_with("attachment")
         );
-        f.problem(&format!("{base}?section=Nope"), 422, "rejected_input")
+        f.problem(&format!("{base}?section=Nope"), 422, "invalid")
             .await;
 
         let v = f.json(&format!("/api/v1/artifacts/{id}/outline")).await;
@@ -1640,12 +1640,8 @@ mod tests {
         )
         .await;
         let img = f.submit("pic", Kind::Image, &[("p.png", b"\x89PNG")], None);
-        f.problem(
-            &format!("/api/v1/artifacts/{img}/outline"),
-            422,
-            "rejected_input",
-        )
-        .await;
+        f.problem(&format!("/api/v1/artifacts/{img}/outline"), 422, "invalid")
+            .await;
     }
 
     #[tokio::test]
@@ -1659,12 +1655,8 @@ mod tests {
         assert_eq!(v["embeds"][0]["alt"], "alt");
         assert_eq!(v["embeds"][0]["target_revision"], 1);
         assert_eq!(v["embeds"][0]["dangling"], false);
-        f.problem(
-            &format!("/api/v1/artifacts/{img}/embeds"),
-            422,
-            "rejected_input",
-        )
-        .await;
+        f.problem(&format!("/api/v1/artifacts/{img}/embeds"), 422, "invalid")
+            .await;
         f.problem(
             &format!("/api/v1/artifacts/{id}/embeds?revision=0"),
             400,
@@ -1775,7 +1767,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let v: Value =
             serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(v["code"], "unexpected");
+        assert_eq!(v["code"], "storage");
     }
 
     #[test]
@@ -1785,7 +1777,10 @@ mod tests {
             (Error::NotFound(String::new()), 404),
             (Error::Rejected(String::new()), 422),
             (Error::Conflict(String::new()), 409),
-            (Error::Unexpected(String::new()), 500),
+            (Error::Refused(String::new()), 422),
+            (Error::Failure(String::new()), 500),
+            (Error::Storage(String::new()), 500),
+            (Error::Busy(String::new()), 503),
         ] {
             assert_eq!(ApiError(e).into_response().status().as_u16(), status);
         }
@@ -2224,7 +2219,7 @@ mod tests {
                 &[("part", &big[..])],
             )
             .await;
-        is_problem(&(st, r.clone()), 422, "rejected_input");
+        is_problem(&(st, r.clone()), 422, "invalid");
         let want = limits::check_audio_input(big.len() as u64)
             .expect_err("over the cap")
             .to_string();
@@ -2253,7 +2248,7 @@ mod tests {
                 &[("part", &big[..])],
             )
             .await;
-        is_problem(&(st, r.clone()), 422, "rejected_input");
+        is_problem(&(st, r.clone()), 422, "invalid");
         assert!(
             r["detail"]
                 .as_str()
@@ -2357,7 +2352,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_input_is_422() {
+    async fn invalid_is_422() {
         let f = Fixture::new();
         let md = r#"{"name":"a.md","kind":"markdown"}"#;
         // A diagram without a format, or a format on another Kind. (An unknown
@@ -2369,7 +2364,7 @@ mod tests {
             let r = f
                 .upload("POST", "/api/v1/artifacts", Some(meta), &[("a", b"# A\n")])
                 .await;
-            is_problem(&r, 422, "rejected_input");
+            is_problem(&r, 422, "invalid");
         }
         // Bad embed.
         let r = f
@@ -2380,13 +2375,13 @@ mod tests {
                 &[("a", b"![x](cairn:nope)\n")],
             )
             .await;
-        is_problem(&r, 422, "rejected_input");
+        is_problem(&r, 422, "invalid");
         // Over the per-file limit, and over the per-Revision limit by parts.
         let big = vec![b'a'; limits::MAX_FILE_BYTES as usize + 1];
         let r = f
             .upload("POST", "/api/v1/artifacts", Some(md), &[("a", &big)])
             .await;
-        is_problem(&r, 422, "rejected_input");
+        is_problem(&r, 422, "invalid");
         let part = vec![b'a'; limits::MAX_FILE_BYTES as usize];
         let html = r#"{"kind":"html","name":"s"}"#;
         let r = f
@@ -2397,14 +2392,14 @@ mod tests {
                 &[("index.html", &part), ("b.html", &part), ("c.html", &part)],
             )
             .await;
-        is_problem(&r, 422, "rejected_input");
+        is_problem(&r, 422, "invalid");
         // Too many files.
         let names: Vec<String> = (0..201).map(|i| format!("f{i}.txt")).collect();
         let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
         let r = f
             .upload("POST", "/api/v1/artifacts", Some(html), &files)
             .await;
-        is_problem(&r, 422, "rejected_input");
+        is_problem(&r, 422, "invalid");
         // Unsafe and duplicate paths, no entry page.
         for files in [
             vec![("index.html", &b"x"[..]), ("../x.js", &b"x"[..])],
@@ -2414,7 +2409,7 @@ mod tests {
             let r = f
                 .upload("POST", "/api/v1/artifacts", Some(html), &files)
                 .await;
-            is_problem(&r, 422, "rejected_input");
+            is_problem(&r, 422, "invalid");
         }
         // Nothing was stored.
         assert!(
@@ -2624,7 +2619,7 @@ mod tests {
             is_problem(&f.post_json(&uri, body).await, status, code);
         }
         let big = format!(r#"{{"body":"{}"}}"#, "a".repeat(70 * 1024));
-        is_problem(&f.post_json(&uri, &big).await, 422, "rejected_input");
+        is_problem(&f.post_json(&uri, &big).await, 422, "invalid");
         let r = f
             .post_json("/api/v1/artifacts/nope/comments", r#"{"body":"x"}"#)
             .await;

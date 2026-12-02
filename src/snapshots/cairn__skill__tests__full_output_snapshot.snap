@@ -6,7 +6,7 @@ expression: generate()
 name: cairn
 description: Submit documents, diagrams, images and html pages to cairn for human review, and read and answer the reviewer's Comments. Use when you want a human to review or comment on something you produced.
 cairn_version: 0.3.1
-hash: 900782cfd122c16bb50fc742b12feec41e031121cfde48822038524260084d2b
+hash: 7f2b08d9b956c1cfa5a34b491602d2fac36446c79b111a0012ba184d59d1a2d4
 ---
 
 # cairn
@@ -117,12 +117,13 @@ Accepted by every command.
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | Unexpected error, including database busy past the 5 s timeout |
-| 2 | Usage error, including `delete` without `--yes` |
-| 3 | Not found, including a write to a deleted Artifact and `status` with no running server |
-| 4 | Rejected input: limits, bad Kind, missing embed target, invalid Mermaid, ambiguous or missing Section |
-| 5 | `comment list --wait` timed out with nothing new |
-| 6 | Conflict: `edit --base` named a stale Revision |
+| 1 | Unexpected error, or a check that found problems |
+| 2 | Malformed command line or request |
+| 3 | Missing target or no running server |
+| 4 | Content rejected, or a rule forbids the action |
+| 5 | Another writer got there first |
+| 7 | Timed out, and a result is printed |
+| 8 | Database, schema or file system error |
 
 `cairn skill --check` also exits 1 when the installed skill is stale. In JSON mode errors print `{"code": ..., "message": ...}` on stderr.
 
@@ -151,7 +152,7 @@ cairn edit [OPTIONS] <ID> <PATH>
 
 - `<ID>`: Artifact id (no `@revision`)
 - `<PATH>`: File, directory (html Bundle) or `-` for stdin
-- `--base <BASE>`: Refuse unless this is still the latest Revision (exit 6)
+- `--base <BASE>`: Refuse unless this is still the latest Revision (exit 5)
 - `--section <SECTION>`: Replace only this markdown Section ("A > B"); the file must start with its heading
 - `--addresses <COMMENT_IDS>`: Reply "addressed in <ref>" in these Threads (root comment ids, comma-separated); they stay open
 
@@ -277,7 +278,7 @@ cairn comment list [OPTIONS] [TARGET]
 - `[TARGET]`: Only this Artifact (no `@revision`); ignores the Session scope
 - `--all`: Include resolved Threads
 - `--since <COMMENT_ID>`: Only Threads holding a Comment newer than this id, with all their replies; the open/--all rule still applies
-- `--wait`: Block until something newer than --since (default: the highest Comment id now) exists; exit 5 on timeout
+- `--wait`: Block until something newer than --since (default: the highest Comment id now) exists; exit 7 on timeout
 - `--timeout <SECS>`: Seconds to wait before giving up [default: 60]
 - `--all-projects`: Show Artifacts of every Project
 - `--all-worktrees`: Also show Artifacts of every linked worktree of the Project

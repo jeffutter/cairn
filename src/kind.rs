@@ -44,7 +44,7 @@ impl Kind {
             "image" => Ok(Kind::Image),
             "diagram" => Ok(Kind::Diagram),
             "audio" => Ok(Kind::Audio),
-            other => Err(Error::Unexpected(format!("unknown stored kind {other:?}"))),
+            other => Err(Error::Failure(format!("unknown stored kind {other:?}"))),
         }
     }
 
@@ -80,7 +80,7 @@ impl Kind {
             },
             // A diagram's media type comes from its Format, not its extension.
             Kind::Diagram => {
-                return Err(Error::Unexpected(
+                return Err(Error::Failure(
                     "diagram media type is decided by its format".into(),
                 ));
             }

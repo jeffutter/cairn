@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 
 use crate::artifact::hex;
 use crate::cli::Cli;
-use crate::error::{EXIT_CODES, Error};
+use crate::error::Error;
+use belay_core::EXIT_TABLE;
 
 const TEMPLATE: &str = include_str!("../skill/template.md");
 
@@ -55,7 +56,7 @@ pub fn run(check: Option<&str>) -> Result<u8, Error> {
             let installed = match std::fs::read_to_string(path) {
                 Ok(text) => text,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(1),
-                Err(e) => return Err(Error::Unexpected(format!("{path}: {e}"))),
+                Err(e) => return Err(Error::Storage(format!("{path}: {e}"))),
             };
             // Any difference is stale: a new version or hash, or a hand edit.
             Ok(u8::from(installed != current))
@@ -102,6 +103,9 @@ fn fill(template: &str, slots: &[(&str, &str)]) -> String {
     out
 }
 
+/// Row of `EXIT_TABLE` that no error uses and no command returns.
+const RETIRED_EXIT: u8 = 6;
+
 fn reference() -> String {
     let root = Cli::command();
     let mut out = String::from("## Reference\n\n");
@@ -112,8 +116,8 @@ fn reference() -> String {
     }
 
     out.push_str("\n### Exit codes\n\n| Code | Meaning |\n| --- | --- |\n");
-    for (code, meaning) in EXIT_CODES {
-        let _ = writeln!(out, "| {code} | {meaning} |");
+    for row in EXIT_TABLE.iter().filter(|r| r.code != RETIRED_EXIT) {
+        let _ = writeln!(out, "| {} | {} |", row.code, row.meaning);
     }
     out.push_str(
         "\n`cairn skill --check` also exits 1 when the installed skill is stale. \
@@ -323,9 +327,10 @@ mod tests {
     #[test]
     fn exit_codes_match_the_shared_table() {
         let text = generate();
-        for (code, meaning) in EXIT_CODES {
-            assert!(text.contains(&format!("| {code} | {meaning} |")));
+        for row in EXIT_TABLE.iter().filter(|r| r.code != RETIRED_EXIT) {
+            assert!(text.contains(&format!("| {} | {} |", row.code, row.meaning)));
         }
+        assert!(!text.contains("| 6 |"));
     }
 
     #[test]

@@ -95,7 +95,7 @@ pub fn submit(conn: &mut Connection, ctx: &Context, input: SubmitInput) -> Resul
                 break;
             }
         }
-        let id = id.ok_or_else(|| Error::Unexpected("could not allocate an artifact id".into()))?;
+        let id = id.ok_or_else(|| Error::Failure("could not allocate an artifact id".into()))?;
         tx.execute(
             "INSERT INTO revisions (artifact_id, number, author, role, session, created_at)
              VALUES (?1, 1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
@@ -308,7 +308,7 @@ pub fn diagram_format(conn: &Connection, id: &str) -> Result<Format, Error> {
         .ok_or_else(|| Error::NotFound(format!("no artifact {id}")))?;
     match (kind.as_str(), format) {
         ("diagram", Some(f)) => Format::parse(&f),
-        ("diagram", None) => Err(Error::Unexpected(format!("diagram {id} has no format"))),
+        ("diagram", None) => Err(Error::Failure(format!("diagram {id} has no format"))),
         _ => Err(Error::Rejected(format!("{id} is a {kind}, not a diagram"))),
     }
 }
@@ -637,10 +637,10 @@ pub fn read_blob_slice(
         .map_err(db_err)?;
     use std::io::{Read, Seek, SeekFrom};
     blob.seek(SeekFrom::Start(offset))
-        .map_err(|e| Error::Unexpected(format!("blob seek: {e}")))?;
+        .map_err(|e| Error::Storage(format!("blob seek: {e}")))?;
     let mut buf = vec![0u8; len];
     blob.read_exact(&mut buf)
-        .map_err(|e| Error::Unexpected(format!("blob read: {e}")))?;
+        .map_err(|e| Error::Storage(format!("blob read: {e}")))?;
     Ok(buf)
 }
 

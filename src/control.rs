@@ -64,9 +64,8 @@ impl Claim {
     pub(crate) fn acquire(db: &Path) -> Result<Claim, Error> {
         let socket = socket_path(db);
         let lock_path = with_suffix(&socket, ".lock");
-        let io = |e: std::io::Error| {
-            Error::Unexpected(format!("cannot lock {}: {e}", lock_path.display()))
-        };
+        let io =
+            |e: std::io::Error| Error::Storage(format!("cannot lock {}: {e}", lock_path.display()));
         let lock = File::options()
             .create(true)
             .truncate(false)
@@ -83,7 +82,7 @@ impl Claim {
                     Ok(Some(s)) => format!(" at {}", s.ui),
                     _ => String::new(),
                 };
-                Err(Error::Unexpected(format!(
+                Err(Error::Failure(format!(
                     "a cairn server{at} is already serving {}",
                     db.display()
                 )))
@@ -95,9 +94,8 @@ impl Claim {
     /// Bind the socket, readable and writable by this user only.
     pub(crate) fn listen(&self) -> Result<StdUnixListener, Error> {
         let path = &self.socket;
-        let io = |e: std::io::Error| {
-            Error::Unexpected(format!("cannot listen on {}: {e}", path.display()))
-        };
+        let io =
+            |e: std::io::Error| Error::Storage(format!("cannot listen on {}: {e}", path.display()));
         // Holding the lock means any socket here is a dead server's. Anything
         // else at this path is not ours to delete; bind then fails on it.
         match std::fs::symlink_metadata(path) {
@@ -158,7 +156,7 @@ async fn reply(stream: UnixStream, status: &Status) -> std::io::Result<()> {
 pub fn query(db: &Path) -> Result<Option<Status>, Error> {
     let path = socket_path(db);
     let fail = |e: &dyn std::fmt::Display| {
-        Error::Unexpected(format!(
+        Error::Failure(format!(
             "cannot ask the cairn server at {}: {e}",
             path.display()
         ))

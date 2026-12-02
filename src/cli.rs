@@ -100,7 +100,7 @@ pub enum Command {
         id: String,
         /// File, directory (html Bundle) or `-` for stdin
         path: String,
-        /// Refuse unless this is still the latest Revision (exit 6)
+        /// Refuse unless this is still the latest Revision (exit 5)
         #[arg(long)]
         base: Option<i64>,
         /// Replace only this markdown Section ("A > B"); the file must start with its heading
@@ -249,7 +249,7 @@ pub enum CommentAction {
         #[arg(long, value_name = "COMMENT_ID")]
         since: Option<i64>,
         /// Block until something newer than --since (default: the highest
-        /// Comment id now) exists; exit 5 on timeout
+        /// Comment id now) exists; exit 7 on timeout
         #[arg(long)]
         wait: bool,
         /// Seconds to wait before giving up

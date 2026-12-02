@@ -11,7 +11,7 @@ pub fn new_artifact_id() -> Result<String, crate::error::Error> {
     let mut buf = [0u8; 32];
     while id.len() < ID_LEN {
         getrandom::fill(&mut buf)
-            .map_err(|e| crate::error::Error::Unexpected(format!("no randomness: {e}")))?;
+            .map_err(|e| crate::error::Error::Failure(format!("no randomness: {e}")))?;
         for b in buf {
             if (b as usize) < limit && id.len() < ID_LEN {
                 id.push(ALPHABET[b as usize % ALPHABET.len()] as char);

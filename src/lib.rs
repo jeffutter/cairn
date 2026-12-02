@@ -58,11 +58,11 @@ fn write_stdout(bytes: &[u8]) -> Result<u8, Error> {
     let mut out = std::io::stdout().lock();
     out.write_all(bytes)
         .and_then(|_| out.flush())
-        .map_err(|e| Error::Unexpected(format!("write failed: {e}")))
+        .map_err(|e| Error::Storage(format!("write failed: {e}")))
         .map(|_| 0)
 }
 
-/// Run a command; the Ok value is the exit code (0, or 5 for a wait timeout).
+/// Run a command; the Ok value is the exit code (0, or 7 for a wait timeout).
 pub fn run(command: Command, ctx: &Context, fmt: Format) -> Result<u8, Error> {
     if let Command::Comment { action } = command {
         return run_comment(action, ctx, fmt);
@@ -222,7 +222,7 @@ fn run_comment(action: CommentAction, ctx: &Context, fmt: Format) -> Result<u8, 
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()
-                .map_err(|e| Error::Unexpected(format!("cannot start runtime: {e}")))?;
+                .map_err(|e| Error::Failure(format!("cannot start runtime: {e}")))?;
             let outcome = runtime.block_on(logic::comment_wait(
                 &c,
                 args,

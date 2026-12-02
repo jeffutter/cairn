@@ -51,9 +51,7 @@ impl Format {
         match s {
             "mermaid" => Ok(Format::Mermaid),
             "svg" => Ok(Format::Svg),
-            other => Err(Error::Unexpected(format!(
-                "unknown stored format {other:?}"
-            ))),
+            other => Err(Error::Failure(format!("unknown stored format {other:?}"))),
         }
     }
 
@@ -100,7 +98,7 @@ pub fn render_revision(
     let format = artifact::diagram_format(conn, id)?;
     let bytes = artifact::get(conn, id, revision)?;
     let text = String::from_utf8(bytes)
-        .map_err(|_| Error::Unexpected("stored diagram is not valid UTF-8".into()))?;
+        .map_err(|_| Error::Failure("stored diagram is not valid UTF-8".into()))?;
     match format {
         Format::Mermaid => render_mermaid(&text),
         Format::Svg => Ok(text),
@@ -151,7 +149,7 @@ struct Engine {
 
 impl Engine {
     fn start() -> Result<Engine, Error> {
-        let fail = |e: rquickjs::Error| Error::Unexpected(format!("mermaid engine: {e}"));
+        let fail = |e: rquickjs::Error| Error::Failure(format!("mermaid engine: {e}"));
         let rt = Runtime::new().map_err(fail)?;
         rt.set_memory_limit(MEMORY_LIMIT_BYTES);
         rt.set_max_stack_size(STACK_LIMIT_BYTES);
@@ -174,7 +172,7 @@ impl Engine {
                 .catch(&c)
                 .map_err(|e| e.to_string())
         })
-        .map_err(|e| Error::Unexpected(format!("mermaid engine: cannot load Pele: {e}")))?;
+        .map_err(|e| Error::Failure(format!("mermaid engine: cannot load Pele: {e}")))?;
         ENGINE_STARTS.fetch_add(1, Ordering::SeqCst);
         THREAD_STARTS.with(|c| c.set(c.get() + 1));
         Ok(Engine {

@@ -468,7 +468,7 @@ pub fn set_status(
         .map_err(db_err)?;
         let thread = load_threads(tx, "AND c.id = ?1", params![thread_id])?
             .pop()
-            .ok_or_else(|| Error::Unexpected("thread vanished".into()))?;
+            .ok_or_else(|| Error::Failure("thread vanished".into()))?;
         Ok(ThreadResult {
             thread,
             highest_comment_id: highest_comment_id(tx)?,
