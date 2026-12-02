@@ -11,8 +11,11 @@ fn main() -> ExitCode {
         Ok(parsed) => parsed,
         Err(status) => return status,
     };
-    // A tool with a human role always has a caller.
-    let caller = bc.caller().expect("cairn declares a human role");
+    // cairn has two roles (agent and reviewer; see `TOOL.human_role`), so belay
+    // always resolves a caller: an agent or a person, whichever is running it.
+    let caller = bc
+        .caller()
+        .expect("TOOL.human_role is set, so belay resolves a caller");
     let result = root
         .resolve(caller, bc.globals(), &env)
         .and_then(|(ctx, command)| cairn::run(command, &ctx, &bc));
