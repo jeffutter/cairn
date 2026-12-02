@@ -10,7 +10,7 @@
     # Pinned to the revision Cargo.lock names for every belay-* crate. Move both
     # together: edit this rev, run `nix flake lock`, and `cargo update -p belay-cli`
     # (and the other belay-* crates) to the same rev.
-    belay.url = "github:jeffutter/belay/471d7ce5dbeeace5c14df3684a5aaef2d994a7af";
+    belay.url = "github:jeffutter/belay/579eeeb976b2a877030ff222f532b9b39069811a";
     home-manager = {
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
