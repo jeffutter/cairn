@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use crate::artifact::{self, ListFilter, ListRow};
 use crate::cli::{Context, Role};
 use crate::comments;
-use crate::db::{self, db_err};
+use crate::db;
 use crate::embeds;
 use crate::error::Error;
 use crate::kind::Kind;
@@ -212,8 +212,7 @@ fn content_path(conn: &Connection, id: &str, rev: i64) -> Result<Option<(Kind, S
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()
-        .map_err(db_err)?;
+        .optional()?;
     let Some((kind, format)) = head else {
         return Ok(None);
     };
@@ -228,8 +227,7 @@ fn content_path(conn: &Connection, id: &str, rev: i64) -> Result<Option<(Kind, S
                 params![id, rev],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(db_err)?,
+            .optional()?,
     };
     Ok(path.map(|p| (kind, p)))
 }
@@ -587,13 +585,11 @@ fn thread_counts(text: &str, viewing: i64, threads: &[comments::Thread]) -> Vec<
 /// The Revision a request views: the named one if it exists, else the latest.
 /// `None` when the Artifact or the named Revision does not exist.
 fn viewing_rev(conn: &Connection, id: &str, rev: Option<i64>) -> Result<Option<i64>, Error> {
-    let latest: Option<i64> = conn
-        .query_row(
-            "SELECT MAX(number) FROM revisions WHERE artifact_id = ?1",
-            [id],
-            |r| r.get(0),
-        )
-        .map_err(db_err)?;
+    let latest: Option<i64> = conn.query_row(
+        "SELECT MAX(number) FROM revisions WHERE artifact_id = ?1",
+        [id],
+        |r| r.get(0),
+    )?;
     Ok(match (latest, rev) {
         (None, _) => None,
         (Some(l), None) => Some(l),
@@ -621,18 +617,15 @@ fn load_page(
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .optional()
-        .map_err(db_err)?;
+        .optional()?;
     let Some((name, kind, format, project, worktree)) = head else {
         return Ok(None);
     };
     let kind = Kind::parse(&kind)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT number, author, created_at FROM revisions
+    let mut stmt = conn.prepare(
+        "SELECT number, author, created_at FROM revisions
              WHERE artifact_id = ?1 ORDER BY number DESC",
-        )
-        .map_err(db_err)?;
+    )?;
     let revisions = stmt
         .query_map([id], |r| {
             Ok(RevInfo {
@@ -640,10 +633,8 @@ fn load_page(
                 author: r.get(1)?,
                 created_at: r.get(2)?,
             })
-        })
-        .map_err(db_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_err)?;
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
     let Some(latest) = revisions.first().map(|r| r.number) else {
         return Ok(None);
     };

@@ -10,7 +10,7 @@ use utoipa::ToSchema;
 use crate::bundle::{self, FileInput, Input, RawFile};
 use crate::cli::Context;
 use crate::comments;
-use crate::db::{db_err, write_tx};
+use crate::db::write_tx;
 use crate::diagram::Format;
 use crate::error::Error;
 use crate::ids::new_artifact_id;
@@ -89,7 +89,7 @@ pub fn submit(conn: &mut Connection, ctx: &Context, input: SubmitInput) -> Resul
                         input.format.map(Format::as_str)
                     ],
                 )
-                .map_err(db_err)?;
+                ?;
             if n == 1 {
                 id = Some(candidate);
                 break;
@@ -100,8 +100,7 @@ pub fn submit(conn: &mut Connection, ctx: &Context, input: SubmitInput) -> Resul
             "INSERT INTO revisions (artifact_id, number, author, role, session, created_at)
              VALUES (?1, 1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
             params![id, ctx.author, ctx.role.as_str(), ctx.session],
-        )
-        .map_err(db_err)?;
+        )?;
         insert_files(tx, &id, 1, &files)?;
         record_embeds(tx, input.kind == Kind::Markdown, &id, 1, None, &files)?;
         Ok(Ref { id, revision: 1 })
@@ -142,8 +141,7 @@ fn insert_files(
         tx.execute(
             "INSERT OR IGNORE INTO blobs (sha256, bytes) VALUES (?1, ?2)",
             params![sha, f.bytes],
-        )
-        .map_err(db_err)?;
+        )?;
         tx.execute(
             "INSERT INTO revision_files (artifact_id, revision, path, media_type, size, sha256)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -155,8 +153,7 @@ fn insert_files(
                 f.bytes.len() as i64,
                 sha
             ],
-        )
-        .map_err(db_err)?;
+        )?;
     }
     Ok(())
 }
@@ -211,8 +208,7 @@ impl EditPlan {
             .query_row("SELECT kind FROM artifacts WHERE id = ?1", [id], |r| {
                 r.get(0)
             })
-            .optional()
-            .map_err(db_err)?
+            .optional()?
             .ok_or_else(|| Error::NotFound(format!("no artifact {id}")))?;
         let kind = Kind::parse(&kind)?;
         let format = if kind == Kind::Diagram {
@@ -228,8 +224,7 @@ impl EditPlan {
                     "SELECT MAX(number) FROM revisions WHERE artifact_id = ?1",
                     [id],
                     |r| r.get::<_, Option<i64>>(0),
-                )
-                .map_err(db_err)?
+                )?
                 .ok_or_else(|| Error::NotFound(format!("artifact {id} has no revisions")))?;
             Latest {
                 tx: conn,
@@ -303,8 +298,7 @@ pub fn diagram_format(conn: &Connection, id: &str) -> Result<Format, Error> {
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()
-        .map_err(db_err)?
+        .optional()?
         .ok_or_else(|| Error::NotFound(format!("no artifact {id}")))?;
     match (kind.as_str(), format) {
         ("diagram", Some(f)) => Format::parse(&f),
@@ -320,8 +314,7 @@ pub fn markdown_text(conn: &Connection, id: &str, revision: Option<i64>) -> Resu
         .query_row("SELECT kind FROM artifacts WHERE id = ?1", [id], |r| {
             r.get(0)
         })
-        .optional()
-        .map_err(db_err)?
+        .optional()?
         .ok_or_else(|| Error::NotFound(format!("no artifact {id}")))?;
     let bytes = get(conn, id, revision)?;
     Ok(utf8_markdown(&kind, &bytes)?.to_string())
@@ -340,13 +333,10 @@ impl Latest<'_> {
     fn single_path(&self) -> Result<String, Error> {
         let mut stmt = self
             .tx
-            .prepare("SELECT path FROM revision_files WHERE artifact_id = ?1 AND revision = ?2")
-            .map_err(db_err)?;
+            .prepare("SELECT path FROM revision_files WHERE artifact_id = ?1 AND revision = ?2")?;
         let rows = stmt
-            .query_map(params![self.id, self.revision], |r| r.get::<_, String>(0))
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
+            .query_map(params![self.id, self.revision], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
         let mut it = rows.into_iter();
         match (it.next(), it.next()) {
             (Some(path), None) => Ok(path),
@@ -361,21 +351,16 @@ impl Latest<'_> {
     }
 
     fn single(&self) -> Result<(String, Vec<u8>), Error> {
-        let mut stmt = self
-            .tx
-            .prepare(
-                "SELECT f.path, b.bytes FROM revision_files f
+        let mut stmt = self.tx.prepare(
+            "SELECT f.path, b.bytes FROM revision_files f
                  JOIN blobs b ON b.sha256 = f.sha256
                  WHERE f.artifact_id = ?1 AND f.revision = ?2",
-            )
-            .map_err(db_err)?;
+        )?;
         let rows = stmt
             .query_map(params![self.id, self.revision], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
         let mut it = rows.into_iter();
         match (it.next(), it.next()) {
             (Some(row), None) => Ok(row),
@@ -409,17 +394,14 @@ fn check_preconditions(
         .query_row("SELECT kind FROM artifacts WHERE id = ?1", [id], |r| {
             r.get(0)
         })
-        .optional()
-        .map_err(db_err)?
+        .optional()?
         .ok_or_else(|| Error::NotFound(format!("no artifact {id}")))?;
-    let (latest, author): (i64, String) = conn
-        .query_row(
-            "SELECT number, author FROM revisions WHERE artifact_id = ?1
+    let (latest, author): (i64, String) = conn.query_row(
+        "SELECT number, author FROM revisions WHERE artifact_id = ?1
              ORDER BY number DESC LIMIT 1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map_err(db_err)?;
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     if let Some(b) = base
         && b != latest
     {
@@ -465,8 +447,7 @@ fn append_revision(
             "INSERT INTO revisions (artifact_id, number, author, role, session, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
             params![id, n, ctx.author, ctx.role.as_str(), ctx.session],
-        )
-        .map_err(db_err)?;
+        )?;
         insert_files(tx, id, n, &files)?;
         record_embeds(
             tx,
@@ -479,8 +460,7 @@ fn append_revision(
         tx.execute(
             "UPDATE artifacts SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?1",
             [id],
-        )
-        .map_err(db_err)?;
+        )?;
         let new_ref = Ref {
             id: id.to_string(),
             revision: n,
@@ -508,8 +488,7 @@ pub fn get_files(
         .query_row("SELECT kind FROM artifacts WHERE id = ?1", [id], |r| {
             r.get(0)
         })
-        .optional()
-        .map_err(db_err)?
+        .optional()?
         .ok_or_else(|| Error::NotFound(format!("no artifact {id}")))?;
     let rev = match revision {
         Some(r) => r,
@@ -518,17 +497,14 @@ pub fn get_files(
                 "SELECT MAX(number) FROM revisions WHERE artifact_id = ?1",
                 [id],
                 |r| r.get::<_, Option<i64>>(0),
-            )
-            .map_err(db_err)?
+            )?
             .ok_or_else(|| Error::NotFound(format!("artifact {id} has no revisions")))?,
     };
-    let mut stmt = conn
-        .prepare(
-            "SELECT f.path, f.media_type, f.size, b.bytes FROM revision_files f
+    let mut stmt = conn.prepare(
+        "SELECT f.path, f.media_type, f.size, b.bytes FROM revision_files f
              JOIN blobs b ON b.sha256 = f.sha256
              WHERE f.artifact_id = ?1 AND f.revision = ?2 ORDER BY f.path",
-        )
-        .map_err(db_err)?;
+    )?;
     let files = stmt
         .query_map(params![id, rev], |r| {
             Ok(StoredFile {
@@ -537,10 +513,8 @@ pub fn get_files(
                 size: r.get(2)?,
                 bytes: r.get(3)?,
             })
-        })
-        .map_err(db_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_err)?;
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
     if files.is_empty() {
         return Err(Error::NotFound(format!("no revision {id}@{rev}")));
     }
@@ -552,8 +526,7 @@ pub fn kind_of(conn: &Connection, id: &str) -> Result<Option<Kind>, Error> {
     conn.query_row("SELECT kind FROM artifacts WHERE id = ?1", [id], |r| {
         r.get::<_, String>(0)
     })
-    .optional()
-    .map_err(db_err)?
+    .optional()?
     .map(|k| Kind::parse(&k))
     .transpose()
 }
@@ -582,7 +555,7 @@ pub fn get_file(
         },
     )
     .optional()
-    .map_err(db_err)
+    .map_err(Error::from)
 }
 
 /// Lightweight file metadata without loading blob bytes.
@@ -614,7 +587,7 @@ pub fn file_info(
         },
     )
     .optional()
-    .map_err(db_err)
+    .map_err(Error::from)
 }
 
 /// Read bytes `[offset..offset+len)` from a blob identified by its sha256,
@@ -629,12 +602,9 @@ pub fn read_blob_slice(
         .query_row("SELECT rowid FROM blobs WHERE sha256 = ?1", [sha256], |r| {
             r.get(0)
         })
-        .optional()
-        .map_err(db_err)?
+        .optional()?
         .ok_or_else(|| Error::NotFound(format!("no blob {sha256}")))?;
-    let mut blob = conn
-        .blob_open("main", "blobs", "bytes", rowid, true)
-        .map_err(db_err)?;
+    let mut blob = conn.blob_open("main", "blobs", "bytes", rowid, true)?;
     use std::io::{Read, Seek, SeekFrom};
     blob.seek(SeekFrom::Start(offset))
         .map_err(|e| Error::Storage(format!("blob seek: {e}")))?;
@@ -648,8 +618,7 @@ pub fn read_blob_slice(
 pub fn get(conn: &Connection, id: &str, revision: Option<i64>) -> Result<Vec<u8>, Error> {
     let exists: bool = conn
         .query_row("SELECT 1 FROM artifacts WHERE id = ?1", [id], |_| Ok(true))
-        .optional()
-        .map_err(db_err)?
+        .optional()?
         .unwrap_or(false);
     if !exists {
         return Err(Error::NotFound(format!("no artifact {id}")));
@@ -661,8 +630,7 @@ pub fn get(conn: &Connection, id: &str, revision: Option<i64>) -> Result<Vec<u8>
                 "SELECT MAX(number) FROM revisions WHERE artifact_id = ?1",
                 [id],
                 |r| r.get::<_, Option<i64>>(0),
-            )
-            .map_err(db_err)?
+            )?
             .ok_or_else(|| Error::NotFound(format!("artifact {id} has no revisions")))?,
     };
     let (_, mut files) = get_files(conn, id, Some(rev))?;
@@ -775,13 +743,11 @@ pub fn detail(conn: &Connection, id: &str) -> Result<ArtifactDetail, Error> {
     let row = list(conn, &f)?
         .pop()
         .ok_or_else(|| Error::NotFound(format!("no artifact {id}")))?;
-    let (format, created_at) = conn
-        .query_row(
-            "SELECT format, created_at FROM artifacts WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map_err(db_err)?;
+    let (format, created_at) = conn.query_row(
+        "SELECT format, created_at FROM artifacts WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     Ok(ArtifactDetail {
         row,
         format,
@@ -794,12 +760,10 @@ fn revision_summaries(
     id: &str,
     only: Option<i64>,
 ) -> Result<Vec<RevisionSummary>, Error> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT number, author, role, session, created_at FROM revisions
+    let mut stmt = conn.prepare(
+        "SELECT number, author, role, session, created_at FROM revisions
              WHERE artifact_id = ?1 AND (?2 IS NULL OR number = ?2) ORDER BY number",
-        )
-        .map_err(db_err)?;
+    )?;
     stmt.query_map(params![id, only], |r| {
         Ok(RevisionSummary {
             number: r.get(0)?,
@@ -808,10 +772,9 @@ fn revision_summaries(
             session: r.get(3)?,
             created_at: r.get(4)?,
         })
-    })
-    .map_err(db_err)?
+    })?
     .collect::<Result<Vec<_>, _>>()
-    .map_err(db_err)
+    .map_err(Error::from)
 }
 
 /// Every Revision of an Artifact, oldest first. NotFound for no such Artifact.
@@ -829,12 +792,10 @@ pub fn manifest(conn: &Connection, id: &str, revision: i64) -> Result<RevisionMa
     let summary = revision_summaries(conn, id, Some(revision))?
         .pop()
         .ok_or_else(|| Error::NotFound(format!("no revision {id}@{revision}")))?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT path, media_type, size, sha256 FROM revision_files
+    let mut stmt = conn.prepare(
+        "SELECT path, media_type, size, sha256 FROM revision_files
              WHERE artifact_id = ?1 AND revision = ?2 ORDER BY path",
-        )
-        .map_err(db_err)?;
+    )?;
     let files = stmt
         .query_map(params![id, revision], |r| {
             Ok(FileEntry {
@@ -843,10 +804,8 @@ pub fn manifest(conn: &Connection, id: &str, revision: i64) -> Result<RevisionMa
                 size: r.get(2)?,
                 sha256: r.get(3)?,
             })
-        })
-        .map_err(db_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_err)?;
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(RevisionManifest {
         artifact: id.to_string(),
         revision: summary,
@@ -880,7 +839,7 @@ pub fn list(conn: &Connection, f: &ListFilter) -> Result<Vec<ListRow>, Error> {
         scope = f.scope.sql("a", 7)
     );
     let older = f.older_than_secs.map(|n| format!("-{n} seconds"));
-    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut stmt = conn.prepare(&sql)?;
     let [sn, sr, sa, sw] = f.scope.params();
     let rows = stmt
         .query_map(
@@ -912,10 +871,8 @@ pub fn list(conn: &Connection, f: &ListFilter) -> Result<Vec<ListRow>, Error> {
                     project_root: r.get(10)?,
                 })
             },
-        )
-        .map_err(db_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_err)?;
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
@@ -962,8 +919,7 @@ pub fn delete(conn: &mut Connection, ids: &[String]) -> Result<Vec<String>, Erro
         for id in &unique {
             let found = tx
                 .query_row("SELECT 1 FROM artifacts WHERE id = ?1", [id], |_| Ok(()))
-                .optional()
-                .map_err(db_err)?
+                .optional()?
                 .is_some();
             if !found {
                 missing.push(id.as_str());
@@ -976,14 +932,12 @@ pub fn delete(conn: &mut Connection, ids: &[String]) -> Result<Vec<String>, Erro
             )));
         }
         for id in &unique {
-            tx.execute("DELETE FROM artifacts WHERE id = ?1", [id])
-                .map_err(db_err)?;
+            tx.execute("DELETE FROM artifacts WHERE id = ?1", [id])?;
         }
         tx.execute(
             "DELETE FROM blobs WHERE sha256 NOT IN (SELECT sha256 FROM revision_files)",
             [],
-        )
-        .map_err(db_err)?;
+        )?;
         Ok(unique)
     })
 }

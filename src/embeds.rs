@@ -16,7 +16,6 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 
 use crate::artifact::parse_target;
-use crate::db::db_err;
 use crate::error::Error;
 use crate::kind::Kind;
 
@@ -133,8 +132,7 @@ pub fn record(
                 [&r.target_id],
                 |row| row.get(0),
             )
-            .optional()
-            .map_err(db_err)?;
+            .optional()?;
         let exists = kind.is_some();
         let resolved: Option<i64> = match kind {
             None => None,
@@ -151,15 +149,12 @@ pub fn record(
                             params![r.target_id, n],
                             |row| row.get(0),
                         )
-                        .optional()
-                        .map_err(db_err)?,
-                    None => tx
-                        .query_row(
-                            "SELECT MAX(number) FROM revisions WHERE artifact_id = ?1",
-                            [&r.target_id],
-                            |row| row.get(0),
-                        )
-                        .map_err(db_err)?,
+                        .optional()?,
+                    None => tx.query_row(
+                        "SELECT MAX(number) FROM revisions WHERE artifact_id = ?1",
+                        [&r.target_id],
+                        |row| row.get(0),
+                    )?,
                 }
             }
         };
@@ -185,7 +180,7 @@ pub fn record(
                 r.pinned.is_some()
             ],
         )
-        .map_err(db_err)?;
+        ?;
     }
     Ok(())
 }
@@ -223,8 +218,7 @@ pub fn resolve(conn: &Connection, text: &str) -> Result<Vec<ResolvedEmbed>, Erro
                 [&r.target_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()
-            .map_err(db_err)?;
+            .optional()?;
         let revision: Option<i64> = match (&target, r.pinned) {
             (None, _) => None,
             (Some(_), Some(n)) => conn
@@ -233,15 +227,12 @@ pub fn resolve(conn: &Connection, text: &str) -> Result<Vec<ResolvedEmbed>, Erro
                     params![r.target_id, n],
                     |row| row.get(0),
                 )
-                .optional()
-                .map_err(db_err)?,
-            (Some(_), None) => conn
-                .query_row(
-                    "SELECT MAX(number) FROM revisions WHERE artifact_id = ?1",
-                    [&r.target_id],
-                    |row| row.get(0),
-                )
-                .map_err(db_err)?,
+                .optional()?,
+            (Some(_), None) => conn.query_row(
+                "SELECT MAX(number) FROM revisions WHERE artifact_id = ?1",
+                [&r.target_id],
+                |row| row.get(0),
+            )?,
         };
         let (kind, format) = match (&target, revision) {
             (Some((k, f)), Some(_)) => (Some(k.clone()), f.clone()),
@@ -271,12 +262,10 @@ pub struct EmbedList {
 /// The embeds recorded for a Revision, in document order. Does not join on
 /// `artifacts`, so embeds of deleted targets still list.
 pub fn for_revision(conn: &Connection, id: &str, revision: i64) -> Result<Vec<Embed>, Error> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT ordinal, target_id, target_revision, pinned FROM embeds
+    let mut stmt = conn.prepare(
+        "SELECT ordinal, target_id, target_revision, pinned FROM embeds
              WHERE artifact_id = ?1 AND revision = ?2 ORDER BY ordinal",
-        )
-        .map_err(db_err)?;
+    )?;
     stmt.query_map(params![id, revision], |r| {
         Ok(Embed {
             ordinal: r.get(0)?,
@@ -284,10 +273,9 @@ pub fn for_revision(conn: &Connection, id: &str, revision: i64) -> Result<Vec<Em
             target_revision: r.get(2)?,
             pinned: r.get(3)?,
         })
-    })
-    .map_err(db_err)?
+    })?
     .collect::<Result<Vec<_>, _>>()
-    .map_err(db_err)
+    .map_err(Error::from)
 }
 
 #[cfg(test)]

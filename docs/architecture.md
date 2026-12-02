@@ -41,7 +41,7 @@ CLI and server write the same database concurrently. WAL mode makes that safe; w
 
 ## Configuration and state
 
-- The database is the only durable state on disk; a running `serve` adds `<database>.sock` and `<database>.sock.lock` beside it. Database path: `--db`, then `CAIRN_DB`, then `$XDG_DATA_HOME/cairn/cairn.db` (fallback `~/.local/share/cairn/cairn.db`, also on macOS). The directory and schema are created on first use by any subcommand; there is no `init`. One database per user.
+- The database is the only durable state on disk; a running `serve` adds `<database>.sock` and `<database>.sock.lock` beside it, and an upgrade holds `<database>.migrate.lock` (belay-sqlite) while it runs. Database path: `--db`, then `CAIRN_DB`, then `$XDG_DATA_HOME/cairn/cairn.db` (fallback `~/.local/share/cairn/cairn.db`, also on macOS; with none of `HOME` and `XDG_DATA_HOME` set it is a storage error, exit 8). The directory and schema are created on first use by any subcommand; there is no `init`. One database per user.
 - No config file in v1. Everything is a flag with an env var; the full list is in [cli.md](cli.md#global-flags).
 - The database is created with `auto_vacuum=FULL` so deleting shrinks the file.
 

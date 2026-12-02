@@ -6,7 +6,6 @@ use belay_cli::{ByteSource, Globals, Parsed, PositionalText};
 use belay_core::{Caller, Specs, ToolInfo};
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::config::resolve_db_path_from_env;
 use crate::diagram::Format;
 use crate::kind::Kind;
 
@@ -306,17 +305,18 @@ pub struct Context {
 
 impl Cli {
     /// Build the `Context` from belay's resolved caller and flags.
-    pub fn resolve(self, caller: &Caller, globals: &Globals) -> (Context, Command) {
+    pub fn resolve(
+        self,
+        caller: &Caller,
+        globals: &Globals,
+        env: &belay_core::Env,
+    ) -> Result<(Context, Command), crate::error::Error> {
         let role = match caller.role {
             belay_core::Role::Agent => Role::Agent,
             belay_core::Role::Human => Role::Reviewer,
         };
-        // `--db` as typed wins; an empty or absent one falls through to
-        // CAIRN_DB and the data directory.
-        let db_path = match globals.db.as_ref().filter(|p| !p.as_os_str().is_empty()) {
-            Some(p) => p.clone(),
-            None => resolve_db_path_from_env(None),
-        };
+        // `--db`, then CAIRN_DB, then the data directory; empty counts as unset.
+        let db_path = belay_sqlite::resolve_path(&TOOL, globals.db.as_deref(), env)?;
         let ctx = Context {
             role,
             author: caller.author.clone(),
@@ -329,7 +329,7 @@ impl Cli {
             // An empty value is meaningful ("disable detection"), so keep it.
             project: self.project,
         };
-        (ctx, self.command)
+        Ok((ctx, self.command))
     }
 }
 
@@ -351,8 +351,10 @@ mod tests {
             .chain(["get", "x"])
             .map(Into::into)
             .collect();
-        let (bc, root) = belay_cli::Cli::parse::<Cli>(&TOOL, args, env).unwrap();
-        root.resolve(bc.caller().unwrap(), bc.globals()).0
+        let (bc, root) = belay_cli::Cli::parse::<Cli>(&TOOL, args, env.clone()).unwrap();
+        root.resolve(bc.caller().unwrap(), bc.globals(), &env)
+            .unwrap()
+            .0
     }
 
     #[test]
@@ -361,6 +363,34 @@ mod tests {
         assert_eq!(ctx.role, Role::Agent);
         assert_eq!(ctx.author, "agent");
         assert_eq!(ctx.db_path, PathBuf::from("/d.db"));
+    }
+
+    #[test]
+    fn db_path_precedence_and_missing_home() {
+        let p = |args: &[&str], vars: &[(&str, &str)]| resolve(args, vars).db_path;
+        assert_eq!(
+            p(&["--db", "/f.db"], &[("CAIRN_DB", "/e.db")]),
+            PathBuf::from("/f.db")
+        );
+        assert_eq!(p(&[], &[("CAIRN_DB", "/e.db")]), PathBuf::from("/e.db"));
+        let both = [("XDG_DATA_HOME", "/x"), ("HOME", "/h")];
+        assert_eq!(p(&[], &both), PathBuf::from("/x/cairn/cairn.db"));
+        assert_eq!(
+            p(&[], &[("HOME", "/h")]),
+            PathBuf::from("/h/.local/share/cairn/cairn.db")
+        );
+    }
+
+    #[test]
+    fn missing_home_and_xdg_is_a_storage_error() {
+        let env = belay_core::Env::default();
+        let args = ["cairn", "get", "x"].map(Into::into).to_vec();
+        let (bc, root) = belay_cli::Cli::parse::<Cli>(&TOOL, args, env.clone()).unwrap();
+        let err = root
+            .resolve(bc.caller().unwrap(), bc.globals(), &env)
+            .unwrap_err();
+        assert_eq!(err.code(), "storage");
+        assert_eq!(err.exit_code(), 8);
     }
 
     #[test]

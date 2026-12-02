@@ -37,6 +37,15 @@ pub enum Error {
     /// A text argument or a `-` path could not be read (belay's text types).
     #[error(transparent)]
     Input(#[from] belay_cli::TextError),
+    /// Locating, opening, migrating or writing the database (belay-sqlite).
+    #[error(transparent)]
+    Database(#[from] belay_sqlite::Error),
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        belay_sqlite::Error::from(e).into()
+    }
 }
 
 impl Categorize for Error {
@@ -51,6 +60,7 @@ impl Categorize for Error {
             Error::Storage(_) => Category::Storage,
             Error::Busy(_) => Category::Busy,
             Error::Input(e) => e.category(),
+            Error::Database(e) => e.category(),
         }
     }
 }
@@ -102,6 +112,22 @@ mod tests {
             (Error::Conflict("x".into()), "conflict", 5, 409),
             (Error::Storage("x".into()), "storage", 8, 500),
             (Error::Busy("x".into()), "busy", 8, 503),
+            (
+                belay_sqlite::Error::LockTimeout { path: "x".into() }.into(),
+                "busy",
+                8,
+                503,
+            ),
+            (
+                belay_sqlite::Error::SchemaTooNew {
+                    found: 5,
+                    supported: 4,
+                }
+                .into(),
+                "storage",
+                8,
+                500,
+            ),
         ];
         for (err, code, exit, status) in cases {
             assert_eq!(err.code(), code);

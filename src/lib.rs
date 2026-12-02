@@ -4,7 +4,6 @@ pub mod audio;
 pub mod bundle;
 pub mod cli;
 pub mod comments;
-pub mod config;
 pub mod control;
 pub mod db;
 pub mod diagram;

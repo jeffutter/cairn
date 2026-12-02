@@ -3,20 +3,10 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
+use belay_sqlite::Database;
+use rusqlite::{Connection, Transaction};
 
 use crate::error::Error;
-
-pub const BUSY_TIMEOUT_MS: u32 = 5000;
-
-pub fn db_err(e: rusqlite::Error) -> Error {
-    if let rusqlite::Error::SqliteFailure(f, _) = &e
-        && matches!(f.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-    {
-        return Error::Busy("database busy".into());
-    }
-    Error::Storage(format!("database error: {e}"))
-}
 
 const SCHEMA_V1: &str = "
 CREATE TABLE artifacts (
@@ -108,118 +98,27 @@ DROP TABLE artifacts;
 ALTER TABLE artifacts_new RENAME TO artifacts;
 ";
 
-/// Open (creating the directory and file on first use) and migrate.
-pub fn open(path: &Path) -> Result<Connection, Error> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| Error::Storage(format!("cannot create {}: {e}", dir.display())))?;
-    }
-    let conn = Connection::open(path).map_err(db_err)?;
-    configure(&conn).map_err(db_err)?;
-    migrate(&conn)?;
-    Ok(conn)
-}
+/// Cairn's schema. Item N takes the database from version N to N + 1, so
+/// `user_version` is 4 on a current database.
+pub const DATABASE: Database = Database {
+    migrations: &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4],
+    setup,
+};
 
-fn configure(conn: &Connection) -> rusqlite::Result<()> {
-    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))?;
-    // auto_vacuum only takes effect on a database with no tables yet, so it
-    // is set before the schema exists and before WAL is enabled.
+/// Runs before WAL and before any migration (belay's order).
+fn setup(conn: &Connection) -> rusqlite::Result<()> {
+    // auto_vacuum only takes effect on a database with no tables yet.
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version == 0 {
         conn.pragma_update(None, "auto_vacuum", "FULL")?;
     }
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(())
 }
 
-fn migrate(conn: &Connection) -> Result<(), Error> {
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(db_err)?;
-    if version < 1 {
-        // Immediate, and re-check the version inside, so two first-use
-        // processes cannot both create the schema.
-        let tx =
-            Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(db_err)?;
-        let v: i64 = tx
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(db_err)?;
-        if v < 1 {
-            tx.execute_batch(SCHEMA_V1).map_err(db_err)?;
-            tx.pragma_update(None, "user_version", 1).map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)?;
-    }
-    if version < 2 {
-        let tx =
-            Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(db_err)?;
-        let v: i64 = tx
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(db_err)?;
-        if v < 2 {
-            tx.execute_batch(SCHEMA_V2).map_err(db_err)?;
-            tx.pragma_update(None, "user_version", 2).map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)?;
-    }
-    if version < 3 {
-        let tx =
-            Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(db_err)?;
-        let v: i64 = tx
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(db_err)?;
-        if v < 3 {
-            tx.execute_batch(SCHEMA_V3).map_err(db_err)?;
-            tx.pragma_update(None, "user_version", 3).map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)?;
-    }
-    if version < 4 {
-        // PRAGMA foreign_keys is a no-op inside a transaction, so the toggle
-        // must sit outside BEGIN/COMMIT.
-        conn.pragma_update(None, "foreign_keys", "OFF")
-            .map_err(db_err)?;
-        let done = rebuild_artifacts(conn);
-        // Restore on every path: a connection left with FKs off writes
-        // everything after it unenforced.
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(db_err)?;
-        done?;
-    }
-    Ok(())
-}
-
-/// Rebuild `artifacts` with a widened CHECK. Must be called with
-/// `foreign_keys=OFF` (outside the transaction) so `DROP TABLE artifacts`
-/// does not cascade-delete child rows.
-fn rebuild_artifacts(conn: &Connection) -> Result<(), Error> {
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(db_err)?;
-    let v: i64 = tx
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(db_err)?;
-    if v < 4 {
-        tx.execute_batch(SCHEMA_V4).map_err(db_err)?;
-        // Verify no FK violations were introduced before committing.
-        let mut stmt = tx
-            .prepare("SELECT DISTINCT \"table\" FROM pragma_foreign_key_check")
-            .map_err(db_err)?;
-        let offenders: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(db_err)?
-            .filter_map(|x| x.ok())
-            .collect();
-        if !offenders.is_empty() {
-            return Err(Error::Storage(format!(
-                "foreign_key_check failed after artifacts rebuild: {}",
-                offenders.join(", ")
-            )));
-        }
-        tx.pragma_update(None, "user_version", 4).map_err(db_err)?;
-    }
-    tx.commit().map_err(db_err)?;
-    Ok(())
+/// Open (creating the directory and file on first use) and migrate.
+pub fn open(path: &Path) -> Result<Connection, Error> {
+    Ok(DATABASE.open(path)?)
 }
 
 /// Run `f` in a `BEGIN IMMEDIATE` transaction. Every write goes through here.
@@ -227,27 +126,12 @@ pub fn write_tx<T>(
     conn: &mut Connection,
     f: impl FnOnce(&Transaction) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(db_err)?;
-    let out = f(&tx)?;
-    tx.commit().map_err(db_err)?;
-    Ok(out)
+    belay_sqlite::write(conn, f)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn db_err_maps_lock_contention_to_busy_and_the_rest_to_storage() {
-        for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
-            let e = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
-            assert!(matches!(db_err(e), Error::Busy(_)), "{code}");
-        }
-        let e = rusqlite::Error::QueryReturnedNoRows;
-        assert!(matches!(db_err(e), Error::Storage(_)));
-    }
 
     fn pragma(conn: &Connection, name: &str) -> String {
         conn.query_row(&format!("PRAGMA {name}"), [], |r| {
@@ -295,6 +179,23 @@ mod tests {
     }
 
     #[test]
+    fn newer_schema_is_refused_as_storage() {
+        use belay_core::{Categorize, Category};
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("new.db");
+        Connection::open(&p)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 5")
+            .unwrap();
+        let err = open(&p).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Database(belay_sqlite::Error::SchemaTooNew { .. })
+        ));
+        assert_eq!(err.category(), Category::Storage);
+    }
+
+    #[test]
     fn reopen_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("c.db");
@@ -327,21 +228,27 @@ mod tests {
             )
             .unwrap();
         }
-        let mut conn = open(&p).unwrap();
-        assert_eq!(pragma(&conn, "user_version"), "4");
-        for table in [
+        let tables = [
             "artifacts",
             "revisions",
             "blobs",
             "revision_files",
             "comments",
             "embeds",
-        ] {
-            let n: i64 = conn
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(n, 1, "{table} lost its row during migration");
-        }
+        ];
+        let count = |conn: &Connection, table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        let before: Vec<i64> = {
+            let raw = Connection::open(&p).unwrap();
+            tables.iter().map(|t| count(&raw, t)).collect()
+        };
+        assert_eq!(before, vec![1; tables.len()]);
+        let mut conn = open(&p).unwrap();
+        assert_eq!(pragma(&conn, "user_version"), "4");
+        let after: Vec<i64> = tables.iter().map(|t| count(&conn, t)).collect();
+        assert_eq!(before, after, "child rows changed during migration");
         // foreign_key_check yields one row per violation; none means clean.
         let violations: Vec<String> = conn
             .prepare("SELECT \"table\" FROM pragma_foreign_key_check")
@@ -386,7 +293,7 @@ mod tests {
             // still holds the write lock.
             let err = second.execute_batch("BEGIN IMMEDIATE").unwrap_err();
             assert_eq!(
-                db_err(err).to_string(),
+                Error::from(err).to_string(),
                 "database busy",
                 "second writer must be refused while the first tx is open"
             );

@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::artifact::parse_target;
 use crate::cli::Context;
-use crate::db::{db_err, write_tx};
+use crate::db::write_tx;
 use crate::error::Error;
 use crate::limits;
 use crate::scope::ScopeFilter;
@@ -104,7 +104,7 @@ fn highest_comment_id(conn: &Connection) -> Result<i64, Error> {
         [],
         |r| r.get(0),
     )
-    .map_err(db_err)
+    .map_err(Error::from)
 }
 
 /// A cheap fingerprint of everything the review UI shows for one Artifact:
@@ -113,25 +113,21 @@ fn highest_comment_id(conn: &Connection) -> Result<i64, Error> {
 /// activity on other Artifacts never changes it. The resolved Threads are
 /// listed by id rather than summed, so no two distinct sets share a marker.
 pub fn change_marker(conn: &Connection, artifact: &str) -> Result<String, Error> {
-    let tx = conn.unchecked_transaction().map_err(db_err)?;
+    let tx = conn.unchecked_transaction()?;
     let latest = latest_revision(&tx, artifact)?;
-    let newest: i64 = tx
-        .query_row(
-            "SELECT COALESCE(MAX(id), 0) FROM comments WHERE artifact_id = ?1",
-            [artifact],
-            |r| r.get(0),
-        )
-        .map_err(db_err)?;
-    let resolved: String = tx
-        .query_row(
-            "SELECT COALESCE(group_concat(id, ','), '') FROM
+    let newest: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(id), 0) FROM comments WHERE artifact_id = ?1",
+        [artifact],
+        |r| r.get(0),
+    )?;
+    let resolved: String = tx.query_row(
+        "SELECT COALESCE(group_concat(id, ','), '') FROM
                (SELECT id FROM comments
                 WHERE artifact_id = ?1 AND parent_id IS NULL AND status = 'resolved'
                 ORDER BY id)",
-            [artifact],
-            |r| r.get(0),
-        )
-        .map_err(db_err)?;
+        [artifact],
+        |r| r.get(0),
+    )?;
     Ok(format!("{newest}-{resolved}-{latest}"))
 }
 
@@ -140,8 +136,7 @@ fn latest_revision(conn: &Connection, artifact: &str) -> Result<i64, Error> {
         "SELECT MAX(number) FROM revisions WHERE artifact_id = ?1",
         [artifact],
         |r| r.get::<_, Option<i64>>(0),
-    )
-    .map_err(db_err)?
+    )?
     .ok_or_else(|| Error::NotFound(format!("no artifact {artifact}")))
 }
 
@@ -174,8 +169,7 @@ pub fn add(
                         [parent],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
-                    .optional()
-                    .map_err(db_err)?
+                    .optional()?
                     .ok_or_else(|| Error::NotFound(format!("no comment {parent}")))?;
                 if p_parent.is_some() {
                     return Err(Error::Usage(format!(
@@ -203,8 +197,7 @@ pub fn add(
                         [&id],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
-                    .optional()
-                    .map_err(db_err)?
+                    .optional()?
                     .ok_or_else(|| Error::NotFound(format!("no artifact {id}")))?;
                 let latest = latest_revision(tx, &id)?;
                 let revision = rev_opt.unwrap_or(latest);
@@ -257,8 +250,7 @@ fn insert_comment(
             loc.and_then(|l| l.section_path.as_deref()),
             parent_id.is_none().then_some("open"),
         ],
-    )
-    .map_err(db_err)?;
+    )?;
     Ok(tx.last_insert_rowid())
 }
 
@@ -280,8 +272,7 @@ pub(crate) fn check_addressable(
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .optional()
-            .map_err(db_err)?
+            .optional()?
             .ok_or_else(|| Error::NotFound(format!("no comment {id}")))?;
         if parent.is_some() {
             return Err(Error::Usage(format!(
@@ -384,8 +375,7 @@ fn resolve_locator(
             params![id, revision],
             |_| Ok(()),
         )
-        .optional()
-        .map_err(db_err)?
+        .optional()?
         .is_some();
     if !exists {
         return Err(Error::NotFound(format!("no revision {id}@{revision}")));
@@ -450,8 +440,7 @@ pub fn set_status(
                 [thread_id],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(db_err)?;
+            .optional()?;
         match parent {
             None => return Err(Error::NotFound(format!("no comment {thread_id}"))),
             Some(Some(_)) => {
@@ -464,8 +453,7 @@ pub fn set_status(
         tx.execute(
             "UPDATE comments SET status = ?2 WHERE id = ?1",
             params![thread_id, status],
-        )
-        .map_err(db_err)?;
+        )?;
         let thread = load_threads(tx, "AND c.id = ?1", params![thread_id])?
             .pop()
             .ok_or_else(|| Error::Failure("thread vanished".into()))?;
@@ -495,7 +483,7 @@ fn list_inner(
     exclude_own: bool,
 ) -> Result<CommentList, Error> {
     // One snapshot so highest_comment_id covers everything the list shows.
-    let tx = conn.unchecked_transaction().map_err(db_err)?;
+    let tx = conn.unchecked_transaction()?;
     let highest = highest_comment_id(&tx)?;
     if let Some(a) = &q.artifact {
         latest_revision(&tx, a)?;
@@ -562,7 +550,7 @@ fn load_threads(
                 c.line_start, c.line_end, c.quoted_text, c.section_path
          FROM comments c WHERE c.parent_id IS NULL {filter} ORDER BY c.id"
     );
-    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let mut stmt = conn.prepare(&sql)?;
     let mut threads = stmt
         .query_map(args, |r| {
             let revision: i64 = r.get(2)?;
@@ -587,16 +575,12 @@ fn load_threads(
                 },
                 replies: Vec::new(),
             })
-        })
-        .map_err(db_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_err)?;
-    let mut rstmt = conn
-        .prepare(
-            "SELECT id, author, role, session, body, created_at FROM comments
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut rstmt = conn.prepare(
+        "SELECT id, author, role, session, body, created_at FROM comments
              WHERE parent_id = ?1 ORDER BY id",
-        )
-        .map_err(db_err)?;
+    )?;
     for t in &mut threads {
         t.replies = rstmt
             .query_map([t.id], |r| {
@@ -608,10 +592,8 @@ fn load_threads(
                     body: r.get(4)?,
                     created_at: r.get(5)?,
                 })
-            })
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
     }
     Ok(threads)
 }
