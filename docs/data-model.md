@@ -84,7 +84,7 @@ Revisions and Comments record `author` (free text) and `role`. Both are unverifi
 
 ## Project and worktree scope
 
-Detection shells out to `git rev-parse --path-format=absolute --git-common-dir --show-toplevel` from the cwd. The root checkout is the parent of the common dir; the project name is its last path segment. The worktree is the toplevel and counts as linked only when it differs from the root, otherwise it is null. Outside a repo, with `git` missing, or in a bare repo there is no scope and never an error. A submodule is its own project.
+Detection is `belay_git::detect` from the cwd, which runs `git` and returns canonical paths. The root checkout is the project root; the project name is its last path segment. The worktree is set only in a linked worktree, otherwise it is null. A submodule is its own project. Outside a repo, in a bare repo, or in a linked worktree whose root git does not record (a separate git directory not named `.git` and no `core.worktree`) there is no scope. A `git` that cannot run, or a path git reports that cannot be made canonical (including one containing a newline), is a storage error (exit 8), not a silent no-scope. `GIT_DIR` and `GIT_WORK_TREE` in the environment apply. `--project none` skips detection.
 
 The Artifact stores `project_name` (filter, display), `project_root` (absolute path, disambiguates two checkouts that share a last segment) and `worktree`. Revisions and Comments carry no project. Moves and renames are not handled in v1.
 

@@ -48,8 +48,9 @@ pub struct Cli {
     #[command(flatten)]
     pub global: GlobalArgs,
 
-    /// Project root path or name (default: detected from the cwd)
-    #[arg(long, global = true, env = "CAIRN_PROJECT")]
+    /// Project root path or name, or `none` for no Project (default: detected
+    /// from the cwd; env: CAIRN_PROJECT, where empty means unset)
+    #[arg(long, global = true)]
     pub project: Option<String>,
 
     #[command(subcommand)]
@@ -317,6 +318,17 @@ impl Cli {
         };
         // `--db`, then CAIRN_DB, then the data directory; empty counts as unset.
         let db_path = belay_sqlite::resolve_path(&TOOL, globals.db.as_deref(), env)?;
+        // The flag wins; an empty CAIRN_PROJECT is unset (`Env::get` skips
+        // empty values), and an empty `--project` is a usage error.
+        let project = match self.project {
+            Some(p) if p.is_empty() => {
+                return Err(crate::error::Error::Usage(
+                    "--project must not be empty; use `--project none` for no Project".into(),
+                ));
+            }
+            Some(p) => Some(p),
+            None => env.get("CAIRN_PROJECT").map(str::to_string),
+        };
         let ctx = Context {
             role,
             author: caller.author.clone(),
@@ -326,8 +338,7 @@ impl Cli {
                 .then(|| caller.session.clone())
                 .flatten(),
             db_path,
-            // An empty value is meaningful ("disable detection"), so keep it.
-            project: self.project,
+            project,
         };
         Ok((ctx, self.command))
     }

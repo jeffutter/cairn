@@ -25,8 +25,8 @@ pub struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    pub fn selection(&self) -> scope::Selection {
-        scope::select(self.ctx.project.as_deref(), &self.cwd)
+    pub fn selection(&self) -> Result<scope::Selection, Error> {
+        Ok(scope::select(self.ctx.project.as_deref(), &self.cwd)?)
     }
 }
 
@@ -170,7 +170,7 @@ pub fn submit(
     if !input.dir {
         input.files[0].path = name.clone();
     }
-    let scope = scope::for_write(c.selection()).map_err(Error::Usage)?;
+    let scope = scope::for_write(c.selection()?).map_err(Error::Usage)?;
     let mut conn = db::open(&ctx.db_path)?;
     artifact::submit(
         &mut conn,
@@ -249,7 +249,7 @@ pub fn list(c: &Ctx, a: ListArgs) -> Result<Vec<artifact::ListRow>, Error> {
         older_than_secs,
         limit: a.limit,
         scope: scope::ScopeFilter::build(
-            &c.selection(),
+            &c.selection()?,
             a.all_projects,
             a.all_worktrees,
             a.project_root.as_deref(),
@@ -542,7 +542,7 @@ pub fn comment_query(c: &Ctx, a: CommentListArgs) -> Result<comments::ListQuery,
         all: a.all,
         since: a.since,
         scope: scope::ScopeFilter::build(
-            &c.selection(),
+            &c.selection()?,
             a.all_projects,
             a.all_worktrees,
             a.project_root.as_deref(),

@@ -6,7 +6,7 @@ expression: generate()
 name: cairn
 description: Submit documents, diagrams, images and html pages to cairn for human review, and read and answer the reviewer's Comments. Use when you want a human to review or comment on something you produced.
 cairn_version: 0.3.1
-hash: e967c82bc67b6318f7c1c8e2166141c28a3c6352a8c807e51c8ae42ab317bc6e
+hash: 17eedf4836d416da7b4c9c31abc92b175968160952a2514641e8e7ac3e338ea8
 ---
 
 # cairn
@@ -110,7 +110,7 @@ Accepted by every command.
 - `--role <ROLE>`: The caller's role (`CAIRN_ROLE`) [values: agent, reviewer]
 - `--author <AUTHOR>`: Author name; defaults to the role name (`CAIRN_AUTHOR`)
 - `--session <SESSION>`: Session label; falls back to CLAUDE_CODE_SESSION_ID (`CAIRN_SESSION`)
-- `--project <PROJECT>`: Project root path or name (default: detected from the cwd) [env: CAIRN_PROJECT]
+- `--project <PROJECT>`: Project root path or name, or `none` for no Project (default: detected from the cwd; env: CAIRN_PROJECT, where empty means unset)
 
 ### Exit codes
 

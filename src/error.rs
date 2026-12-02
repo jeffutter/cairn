@@ -40,6 +40,9 @@ pub enum Error {
     /// Locating, opening, migrating or writing the database (belay-sqlite).
     #[error(transparent)]
     Database(#[from] belay_sqlite::Error),
+    /// Git could not say which Project the working directory belongs to.
+    #[error(transparent)]
+    Git(#[from] belay_git::Error),
 }
 
 impl From<rusqlite::Error> for Error {
@@ -61,6 +64,7 @@ impl Categorize for Error {
             Error::Busy(_) => Category::Busy,
             Error::Input(e) => e.category(),
             Error::Database(e) => e.category(),
+            Error::Git(e) => e.category(),
         }
     }
 }

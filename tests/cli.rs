@@ -2173,15 +2173,33 @@ mod scoping {
             list(&db, &t, &["--project", target.to_str().unwrap()]),
             ["d.md"]
         );
-        // "none" and the empty string disable detection on a write.
-        for off in ["none", ""] {
-            let o = run(
-                &db,
-                &root,
-                &["--project", off, "submit", f.to_str().unwrap()],
-            );
-            assert_eq!(o.status.code(), Some(0));
-        }
+        // "none" disables detection on a write, and so does CAIRN_PROJECT=none.
+        let o = run(
+            &db,
+            &root,
+            &["--project", "none", "submit", f.to_str().unwrap()],
+        );
+        assert_eq!(o.status.code(), Some(0));
+        let o = cmd(&db, &root)
+            .env("CAIRN_PROJECT", "none")
+            .args(["submit", f.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(0));
+        // An empty CAIRN_PROJECT is unset: detection runs and finds the repo.
+        let o = cmd(&db, &root)
+            .env("CAIRN_PROJECT", "")
+            .args(["submit", f.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(0));
+        // An empty --project is a usage error.
+        let o = run(
+            &db,
+            &root,
+            &["--project", "", "submit", f.to_str().unwrap()],
+        );
+        assert_eq!(o.status.code(), Some(2));
         let v = ok(&db, &t, &["list", "--all-worktrees"]);
         let nulls = v["artifacts"]
             .as_array()
@@ -2215,15 +2233,23 @@ mod scoping {
             .args(["submit", f.to_str().unwrap()])
             .output()
             .unwrap();
+        // The scope is unknown, which is a storage error, not a silent no-scope.
         assert_eq!(
             o.status.code(),
-            Some(0),
+            Some(8),
             "{}",
             String::from_utf8_lossy(&o.stderr)
         );
         let o = cmd(&db, &root)
             .env("PATH", &empty)
             .arg("list")
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(8));
+        // `--project none` never runs git.
+        let o = cmd(&db, &root)
+            .env("PATH", &empty)
+            .args(["--project", "none", "submit", f.to_str().unwrap()])
             .output()
             .unwrap();
         assert_eq!(o.status.code(), Some(0));

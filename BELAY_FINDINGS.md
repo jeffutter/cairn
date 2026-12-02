@@ -131,6 +131,22 @@ Rule used (src/scope.rs `parse_rev_parse` lines 36-62, `normalize_root` lines 85
 Result: 0 rows differ, 0 missing, 1 same. No linked worktree appears in the backup, so the separate-git-dir / `core.worktree` case is not
 exercised by this data. NULL worktree matches what the rule yields (none); belay should compare NULL, not empty string.
 
+### Resolved in CAI-30
+
+`src/scope.rs` now detects through `belay_git::detect`. Recomputed for the one audited row on this machine:
+
+```
+$ git -C /home/jeffutter/windmill rev-parse --is-bare-repository --show-toplevel --git-dir --git-common-dir
+false
+/home/jeffutter/windmill
+.git
+.git
+```
+
+Not bare, git-dir == common-dir, so `Scope::Checkout { root: /home/jeffutter/windmill }`, worktree null. That equals the stored
+`/home/jeffutter/windmill|NULL`: same, 0 rows differ. No row has a linked worktree, so the separate-git-dir case (no scope) is covered
+only by the unit test `linked_worktree_of_a_separate_git_dir_has_no_scope`. The backup db was not touched.
+
 ### Mac database
 
 Unchecked. It is not reachable from this machine, so none of the findings above apply to it.

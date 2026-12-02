@@ -1,11 +1,10 @@
 //! Project and Worktree scoping: which git Project (and linked Worktree) an
 //! Artifact belongs to, and which Artifacts a read shows by default.
 //!
-//! Detection shells out to `git` and never fails: no git, no repo, a bare repo
-//! or any other problem just means "no scope".
+//! Detection is `belay_git::detect`: no repo or a bare repo is "no scope", but
+//! git that cannot run is an error, because the scope is then unknown.
 
 use std::path::Path;
-use std::process::Command;
 
 use rusqlite::types::Value;
 
@@ -36,46 +35,23 @@ fn last_segment(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
-/// Parse the output of
-/// `git rev-parse --path-format=absolute --git-common-dir --show-toplevel`.
-fn parse_rev_parse(out: &str) -> Option<Scope> {
-    let mut lines = out.lines();
-    let common = lines.next()?.trim_end();
-    let toplevel = lines.next()?.trim_end();
-    if common.is_empty() || toplevel.is_empty() {
-        return None;
-    }
-    let common = Path::new(common);
-    // A normal repository's common dir is `<root>/.git`, shared by every linked
-    // worktree. A submodule's lives under `<super>/.git/modules/`, so the
-    // toplevel is its own root.
-    let root = match (common.file_name(), common.parent()) {
-        (Some(n), Some(parent)) if n == ".git" => parent.to_string_lossy().into_owned(),
-        _ => toplevel.to_string(),
-    };
-    let worktree = (toplevel != root).then(|| toplevel.to_string());
-    Some(Scope {
-        name: last_segment(&root),
-        root,
-        worktree,
+/// The Scope of `cwd`, or `None` when it has no root checkout (see
+/// `belay_git::detect`; paths come back canonical).
+fn detect(cwd: &Path) -> Result<Option<Scope>, belay_git::Error> {
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    Ok(match belay_git::detect(cwd)? {
+        belay_git::Scope::None => None,
+        belay_git::Scope::Checkout { root } => Some(Scope {
+            name: last_segment(&path(&root)),
+            root: path(&root),
+            worktree: None,
+        }),
+        belay_git::Scope::Worktree { root, worktree } => Some(Scope {
+            name: last_segment(&path(&root)),
+            root: path(&root),
+            worktree: Some(path(&worktree)),
+        }),
     })
-}
-
-fn detect_git(cwd: &Path) -> Option<Scope> {
-    let out = Command::new("git")
-        .args([
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-            "--show-toplevel",
-        ])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_rev_parse(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// A root path as stored and compared: a relative path is taken from `cwd`,
@@ -104,18 +80,18 @@ fn normalize_root(p: &str, cwd: &Path) -> String {
 
 /// Resolve `--project` against the cwd.
 /// - unset: detect from the cwd;
-/// - empty or `none`: no scope;
+/// - `none`: no scope, without running git;
 /// - a path (absolute, containing `/`, or starting with `.`): that root,
 ///   relative paths taken from the cwd (the Worktree is kept only if the cwd is
 ///   in a Worktree of that same root);
 /// - anything else: a name.
-pub fn select(project: Option<&str>, cwd: &Path) -> Selection {
-    match project {
-        None => detect_git(cwd).map_or(Selection::None, Selection::Scope),
-        Some("") | Some("none") => Selection::None,
+pub fn select(project: Option<&str>, cwd: &Path) -> Result<Selection, belay_git::Error> {
+    Ok(match project {
+        None => detect(cwd)?.map_or(Selection::None, Selection::Scope),
+        Some("none") => Selection::None,
         Some(p) if Path::new(p).is_absolute() || p.contains('/') || p.starts_with('.') => {
             let root = normalize_root(p, cwd);
-            let worktree = detect_git(cwd)
+            let worktree = detect(cwd)?
                 .filter(|d| d.root == root)
                 .and_then(|d| d.worktree);
             Selection::Scope(Scope {
@@ -125,7 +101,7 @@ pub fn select(project: Option<&str>, cwd: &Path) -> Selection {
             })
         }
         Some(name) => Selection::Name(name.to_string()),
-    }
+    })
 }
 
 /// The Scope to store on a new Artifact. A bare name cannot say where, so it
@@ -240,42 +216,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_root_checkout() {
-        let s = parse_rev_parse("/src/cairn/.git\n/src/cairn\n").unwrap();
-        assert_eq!(s.name, "cairn");
-        assert_eq!(s.root, "/src/cairn");
-        assert_eq!(s.worktree, None);
-    }
-
-    #[test]
-    fn parses_linked_worktree() {
-        let s = parse_rev_parse("/src/cairn/.git\n/wt/feature\n").unwrap();
-        assert_eq!(s.root, "/src/cairn");
-        assert_eq!(s.worktree.as_deref(), Some("/wt/feature"));
-    }
-
-    #[test]
-    fn submodule_is_its_own_project() {
-        let s = parse_rev_parse("/src/super/.git/modules/lib\n/src/super/lib\n").unwrap();
-        assert_eq!(s.name, "lib");
-        assert_eq!(s.root, "/src/super/lib");
-        assert_eq!(s.worktree, None);
-    }
-
-    #[test]
-    fn garbage_is_no_scope() {
-        assert_eq!(parse_rev_parse(""), None);
-        assert_eq!(parse_rev_parse("/only/one/line\n"), None);
-    }
-
-    #[test]
     fn project_flag_forms() {
         let cwd = Path::new("/nonexistent");
-        assert_eq!(select(Some(""), cwd), Selection::None);
-        assert_eq!(select(Some("none"), cwd), Selection::None);
-        assert_eq!(select(Some("cairn"), cwd), Selection::Name("cairn".into()));
+        assert_eq!(select(Some("none"), cwd).unwrap(), Selection::None);
         assert_eq!(
-            select(Some("/no/such/dir/proj"), cwd),
+            select(Some("cairn"), cwd).unwrap(),
+            Selection::Name("cairn".into())
+        );
+        assert_eq!(
+            select(Some("/no/such/dir/proj"), cwd).unwrap(),
             Selection::Scope(Scope {
                 name: "proj".into(),
                 root: "/no/such/dir/proj".into(),
@@ -318,20 +267,23 @@ mod tests {
             other => panic!("expected a scope, got {other:?}"),
         };
         let here = cwd.to_string_lossy().into_owned();
-        assert_eq!(root(select(Some("."), &cwd)), here);
+        assert_eq!(root(select(Some("."), &cwd).unwrap()), here);
         assert_eq!(
-            root(select(Some("./repo"), &cwd)),
+            root(select(Some("./repo"), &cwd).unwrap()),
             cwd.join("repo").to_string_lossy()
         );
         assert_eq!(
-            root(select(Some("repo/"), &cwd)),
+            root(select(Some("repo/"), &cwd).unwrap()),
             cwd.join("repo").to_string_lossy()
         );
         assert_eq!(
-            root(select(Some("../x"), &cwd.join("repo"))),
+            root(select(Some("../x"), &cwd.join("repo")).unwrap()),
             cwd.join("x").to_string_lossy()
         );
-        assert_eq!(select(Some("repo"), &cwd), Selection::Name("repo".into()));
+        assert_eq!(
+            select(Some("repo"), &cwd).unwrap(),
+            Selection::Name("repo".into())
+        );
     }
 
     #[test]
@@ -343,5 +295,83 @@ mod tests {
             f.root.as_deref(),
             Some(cwd.join("repo").to_string_lossy().as_ref())
         );
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(["-c", "protocol.file.allow=always"])
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    fn scope_of(dir: &Path) -> Option<Scope> {
+        match select(None, dir).unwrap() {
+            Selection::None => None,
+            Selection::Scope(s) => Some(s),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn s(p: &Path) -> String {
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn detects_checkout_linked_worktree_and_submodule() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+
+        let found = scope_of(&repo).unwrap();
+        assert_eq!(found.name, "repo");
+        assert_eq!(found.root, s(&repo));
+        assert_eq!(found.worktree, None);
+
+        let wt = base.join("wt");
+        git(&repo, &["worktree", "add", "-q", &s(&wt), "-b", "feat"]);
+        let found = scope_of(&wt).unwrap();
+        assert_eq!(found.root, s(&repo));
+        assert_eq!(found.worktree, Some(s(&wt)));
+
+        let sup = base.join("sup");
+        std::fs::create_dir(&sup).unwrap();
+        git(&sup, &["init", "-q", "-b", "main"]);
+        git(&sup, &["submodule", "add", "-q", &s(&repo), "lib"]);
+        let found = scope_of(&sup.join("lib")).unwrap();
+        assert_eq!(found.name, "lib");
+        assert_eq!(found.root, s(&sup.join("lib")));
+        assert_eq!(found.worktree, None);
+    }
+
+    #[test]
+    fn linked_worktree_of_a_separate_git_dir_has_no_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (work, gitdir, wt) = (base.join("work"), base.join("store"), base.join("wt"));
+        std::fs::create_dir(&work).unwrap();
+        git(
+            &work,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                &s(&gitdir),
+            ],
+        );
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&work, &["worktree", "add", "-q", &s(&wt), "-b", "feat"]);
+        assert_eq!(scope_of(&wt), None);
+        assert_eq!(scope_of(&work).unwrap().root, s(&work));
     }
 }
