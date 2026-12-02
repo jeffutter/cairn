@@ -1,5 +1,162 @@
 # Belay port findings
 
+## Belay findings
+
+Each entry is one problem on the belay side (or a port-side gap belay could close). Evidence is in the
+sections below: "Text arguments (CAI-28)", "Parity log (CAI-26)", "Parity (CAI-36)" and the CAI-22 ticket
+comments. Belay checkout is de39ed5 (`crates/belay-cli/src/text.rs`). Belay itself was not changed. Findings 8
+and 9 are review notes from CAI-29 and CAI-30 whose evidence is the commit messages and `src/config.rs`,
+`src/scope.rs`.
+
+### Finding 1: global_args! has no extension point
+
+- **Tried**: add a cairn-specific global `--project` flag next to belay's generated global flags.
+- **Expected**: `belay_cli::global_args!` lets a tool append its own global args.
+- **Happened**: the macro generates a fixed `GlobalArgs` and cannot be extended, so `project` is declared on `Cli`
+  beside `GlobalArgs` (`src/cli.rs:36-54`).
+- **Suggested fix**: let `global_args!` accept extra fields, or provide a derive that flattens tool-specific globals.
+- **Workaround**: `project` sits beside `GlobalArgs` in `Cli`. Works, but it is not documented as a "global" flag.
+
+### Finding 2: clear_empty_vars does not exist
+
+- **Tried**: preserve cairn's "empty environment variable means unset" behavior by calling the belay helper named in the design notes.
+- **Expected**: a `clear_empty_vars` function in belay.
+- **Happened**: no such function exists in belay code. `Env` already treats an empty value as unset for the variables it reads.
+- **Suggested fix**: correct the design notes, or add the helper if tools with their own env reads need it.
+- **Workaround**: none needed for belay-read variables. Cairn rejects an empty `--project` itself (`src/cli.rs:322-326`).
+
+### Finding 3: finish() cannot be wired until Render and Categorize exist
+
+- **Tried**: make belay's `Cli::parse` and `finish` the front door of `main` in CAI-22, before the result types were ported.
+- **Expected**: `finish` could be adopted first and the output and error types ported later.
+- **Happened**: `finish` requires `Render` and `Categorize` for the tool, so the front door could only be partly wired until CAI-25 and CAI-26.
+- **Suggested fix**: document the ordering in the port guide, or offer a minimal passthrough that accepts a plain error type.
+- **Workaround**: port in the order parse (CAI-22), Categorize (CAI-25), Render and Report (CAI-26).
+
+### Finding 4: usage and error JSON is nested and the clap prefix is dropped
+
+- **Tried**: keep the old stderr shape `{"code","message"}` and the clap `error: ` prefix.
+- **Expected**: the tool controls the error body.
+- **Happened**: belay emits `{"error":{"code","message"}}` (`ErrorBody`) and drops the `error: ` prefix. Usage errors had this shape from CAI-22, runtime errors from CAI-26.
+- **Suggested fix**: none for belay if the shape is intended. Document it as a contract in the port guide so each tool updates its docs and skill text at once.
+- **Workaround**: `docs/cli.md`, `skill/purpose.md` and `tests/cli.rs` were updated to the new shape (see "Parity log (CAI-26)").
+
+### Finding 5: belay dependencies track branch = main
+
+- **Tried**: depend on belay crates from Git.
+- **Expected**: a tag or release to pin.
+- **Happened**: `Cargo.toml` uses `git = , branch = "main"` for all belay crates, so a belay push changes cairn's build when `Cargo.lock` is refreshed. The unused-dependency warnings also appeared between CAI-22 and the tickets that used each crate.
+- **Suggested fix**: publish tagged releases of the belay crates.
+- **Workaround**: `Cargo.lock` pins the revision. The checkout at de39ed5 is the reference.
+
+### Finding 6: error format follows the stdout format
+
+- **Tried**: print errors as text while stdout was JSON (and the reverse) through `Cli::parse`.
+- **Expected**: errors format independently of stdout.
+- **Happened**: the error format is chosen from the same decision as stdout (`src/main.rs`), so there is one switch, not two.
+- **Suggested fix**: document it. Add a separate error format only if a tool needs it.
+- **Workaround**: none. Cairn accepts one switch (same precedence as the removed `output::decide`).
+
+### Finding 7: ByteSource::resolve reads stdin eagerly and cannot say whether the path is "-"
+
+- **Tried**: check "submitting from stdin requires --kind and --name" before reading stdin.
+- **Expected**: a query for whether the source is stdin before `resolve`.
+- **Happened**: `ByteSource` has no such query and `resolve` reads stdin eagerly (up to 100 MiB), so a producer on the pipe is drained before the check runs in `logic::submit`. Same exit 2.
+- **Suggested fix**: add `ByteSource::is_stdin()`.
+- **Workaround**: the check runs after the read, in `logic::submit`.
+
+### Finding 8: empty PATH is rejected only with clap's generic wording
+
+- **Tried**: `cairn submit ""` and `cairn edit <id> ""`.
+- **Expected**: belay's field-specific wording for an empty input.
+- **Happened**: exit 2 from clap's PathBuf parser: "a value is required for '<PATH>'".
+- **Suggested fix**: give `ByteSource::arg` a custom parser that names the field.
+- **Workaround**: none needed. Test `empty_submit_and_edit_paths_exit_two` pins the behavior.
+
+### Finding 9: TooLong has no byte counts
+
+- **Tried**: over-limit comment body, and stdin over the 100 MiB transport ceiling.
+- **Expected**: a message with the limit and the size, as `limits::check_comment` and the old CLI gave.
+- **Happened**: `TextCause::TooLong` prints "body: the input is over the size limit" (or "path: ..."), exit 4, with no counts.
+- **Suggested fix**: carry the limit and observed size in `TooLong`.
+- **Workaround**: `comments::add` still runs `check_comment` for API and UI callers. The test `over_cap_stdin_submit_exits_four_naming_the_cap` asserts the new text.
+
+### Finding 10: PositionalText help shows the required body as [BODY]
+
+- **Tried**: `cairn comment add --help` and the generated skill reference.
+- **Expected**: `<BODY>` for a required argument.
+- **Happened**: usage is `cairn comment add [OPTIONS] <TARGET> [BODY]` because the file flag can replace the body (`Shape::SOLE_ARG` is false). Clap still refuses a missing body with exit 2.
+- **Suggested fix**: render a required-by-either-source argument distinctly, such as `<BODY | --body-file FILE>`.
+- **Workaround**: none. The generated skill reference carries the optional-looking form.
+
+### Finding 11: terminal refusal for "submit -" is untestable in cairn
+
+- **Tried**: `submit -` with a terminal on stdin (`TextCause::Terminal`, exit 2).
+- **Expected**: a way to simulate a terminal.
+- **Happened**: the cairn test harness has no pty and belay has no injectable terminal check for downstream tests.
+- **Suggested fix**: expose a test constructor for `Input` with a terminal flag in `belay-test`.
+- **Workaround**: belay's own tests cover it. Cairn does not test it. Listed under "Not verified".
+
+### Finding 12: eager database path resolution fails database-free commands
+
+- **Tried**: `cairn skill` with `HOME`, `XDG_DATA_HOME` and `CAIRN_DB` unset (CAI-29 review).
+- **Expected**: exit 0, as the old binary did for commands that never open the database.
+- **Happened**: belay-sqlite path resolution runs before dispatch, so exit 8 `storage` "cannot locate the database: set --db, CAIRN_DB, XDG_DATA_HOME or HOME" (the old binary exited 0 using a relative database).
+- **Suggested fix**: resolve the database path lazily, when a command opens it.
+- **Workaround**: none. Only an environment without HOME and XDG is affected.
+
+### Finding 13: explicit --project still needs git
+
+- **Tried**: `--project <path>` with git missing from PATH (CAI-30 review).
+- **Expected**: an explicit path never runs git.
+- **Happened**: `select()` in `src/scope.rs` runs `belay_git::detect(cwd)` first, so it exits 8 when git is missing. (`CAIRN_PROJECT=""` now means unset, a deliberate change.)
+- **Suggested fix**: skip detection when the caller supplied the project explicitly.
+- **Workaround**: none. The case needs a machine without git.
+
+### Finding 14: a failed server ask is now exit 8 and stale-socket handling changed
+
+- **Tried**: `view --url` when the `serve` socket is stale or missing (CAI-31).
+- **Expected**: the old exit 1 `unexpected`.
+- **Happened**: `belay-discovery` classifies the failure as `storage`, exit 8, and handles a stale socket itself.
+- **Suggested fix**: document the category for discovery failures in the port guide.
+- **Workaround**: none. Docs and tests were updated.
+
+### Finding 15: skill --check output and the stale EXIT_CODES reference
+
+- **Tried**: `cairn skill --check` after CAI-32.
+- **Expected**: the exit-code table still comes from `error::EXIT_CODES`.
+- **Happened**: the table now comes from belay-skill, and `CLAUDE.md:32` still names `error::EXIT_CODES` (stale). `skill --check` output is now printed.
+- **Suggested fix**: update `CLAUDE.md` (cairn side). Belay needs no change.
+- **Workaround**: none. `CLAUDE.md` is left for a follow-up.
+
+### Finding 16: reading the baseline database with sqlite3 removes its -wal and -shm files
+
+- **Tried**: two read-only `sqlite3` calls on `backup.db` for the CAI-36 parity run.
+- **Expected**: no filesystem change in the baseline directory.
+- **Happened**: as the last connection to close, sqlite3 removed the empty `backup.db-wal` and `backup.db-shm`. The data file sha256 is unchanged.
+- **Suggested fix**: none in belay. Open baseline copies only, or use `immutable=1`.
+- **Workaround**: all runs used copies. The data file is byte identical.
+
+#### Behaviour changes, not findings
+
+- `CAIRN_AGENT` became `CAIRN_AUTHOR` (the leftover uses were fixed in CAI-36).
+- The skill's maintainer-review reference (`references/cairn.md:13`) says exit 6. The edit conflict is exit 5 now. It lives outside the repo and was not edited.
+
+## Audit results
+
+- Caller audit ("Empty-path callers"): no caller passes an empty `--db` or path on purpose. Only `CAIRN_DB=""` or an unset interpolated variable can, and an empty path is rejected at parse.
+- Stored paths ("Stored paths (CAI-21)", "Resolved in CAI-30"): foreign key check is clean. 1 stored root, `/home/jeffutter/windmill` with NULL worktree, equals the new scope rule.
+- The Mac database was not checked.
+
+## Not verified
+
+- The Mac database (not reachable from this machine).
+- `nix flake check` and crane vendoring of the git dependencies (CAI-22), and the CI workflows (CAI-35), were not run.
+- `submit -` on a terminal (no pty in the test harness).
+- The Herdr mod was not run (only read for exit-code handling).
+- The home-manager maintainer-review file was not edited.
+- Findings 12, 13 and 14 rest on the CAI-29, CAI-30 and CAI-31 review notes and one-off runs recorded there, not re-run for this write-up.
+
 ## Empty-path callers
 
 Scope: after the port, an empty `--db`, `submit PATH` or `edit ID PATH` is rejected at parse. Today an
