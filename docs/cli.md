@@ -130,7 +130,7 @@ Filters: `--kind`, `--session`, `--mine`, `--open` (only Artifacts with an open 
 
 ### status
 
-`status` asks the server running on this database where it is, over the control socket, and prints `{"ui": "http://127.0.0.1:51234", "content": "http://127.0.0.1:51235", "ui_port": 51234, "content_port": 51235}`. It does not open the database. With no server it exits 3.
+`status` asks the server running on this database where it is, over the control socket, and prints `{"ui": "http://127.0.0.1:51234", "content": "http://127.0.0.1:51235", "ui_port": 51234, "content_port": 51235, "version": "0.3.1", "pid": 4242}` (`version` and `pid` identify the server process; a server from before they existed omits them). The text form is the two `ui` and `content` lines. It does not open the database. With no server it exits 3; a server that cannot be asked or answers badly exits 8.
 
 ### skill
 

@@ -10,7 +10,6 @@ use serde::Serialize;
 
 use crate::artifact::{ListRow, Ref};
 use crate::comments::{Added, CommentList, ThreadResult};
-use crate::control::Status;
 use crate::embeds::EmbedList;
 use crate::sections::Outline;
 
@@ -40,7 +39,6 @@ plain_report!(
     EmbedList,
     Added,
     ThreadResult,
-    Status,
 );
 
 /// `comment list`, and how it ended: a `--wait` that timed out with nothing new
@@ -245,16 +243,6 @@ impl Render for ServeStarted {
             "ui       {}\ncontent  {}\nreviewer {}\n",
             self.ui, self.content, self.reviewer
         )
-    }
-}
-
-impl Render for Status {
-    fn json(&self) -> serde_json::Result<String> {
-        serde_json::to_string(self)
-    }
-
-    fn text(&self, _: &Style) -> String {
-        format!("ui       {}\ncontent  {}\n", self.ui, self.content)
     }
 }
 

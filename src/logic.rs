@@ -89,8 +89,8 @@ pub fn view(
     }
     let base = match url.map(str::trim).filter(|u| !u.is_empty()) {
         Some(u) => u.trim_end_matches('/').to_string(),
-        None => match control::query(&c.ctx.db_path)? {
-            Some(server) => server.ui,
+        None => match belay_discovery::query::<control::Status>(&c.ctx.db_path)? {
+            Some(server) => server.app.ui,
             None => {
                 let port = default_port
                     .and_then(|p| p.trim().parse::<u16>().ok())

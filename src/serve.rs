@@ -1,5 +1,6 @@
 //! `cairn serve`: two loopback listeners in one process, plus the control
-//! socket that reports where they are (`control`).
+//! socket that reports where they are (`belay_discovery`, with `control::Status`
+//! as the app part of its reply).
 //!
 //! The UI port serves the review UI (`ui`) and never any Artifact bytes. The
 //! content port serves every Agent-supplied byte at `/a/<id>/<rev>/<path>`,
@@ -181,14 +182,30 @@ pub fn serve(db_path: &Path, options: Options, bc: &belay_cli::Cli) -> Result<()
     let host = url_host(options.bind, options.advertise_host.as_deref())?;
     // Create and migrate the database up front so a bad path fails here.
     db::open(db_path)?;
-    // Declared first so it drops last: the socket file outlives the listeners.
-    let claim = control::Claim::acquire(db_path)?;
+    let claim = belay_discovery::Claim::acquire(db_path).map_err(|e| match e {
+        // belay's message does not carry the holder's URL; name it here.
+        belay_discovery::Error::AlreadyServing { db, holder } => {
+            let at = holder
+                .as_ref()
+                .and_then(|h| h.app.get("ui"))
+                .and_then(|u| u.as_str())
+                .map(|u| format!(" at {u}"))
+                .unwrap_or_default();
+            Error::Failure(format!(
+                "a cairn server{at} is already serving {}",
+                db.display()
+            ))
+        }
+        other => other.into(),
+    })?;
     let ui_listener = bind(options.bind, options.ui_port)?;
     let content_listener = bind(options.bind, options.content_port)?;
     // Everything below uses the ports actually bound, never the requested 0.
     let ui_port = local_port(&ui_listener)?;
     let content_port = local_port(&content_listener)?;
-    let control_listener = claim.listen()?;
+    // Bound is declared before the runtime, so it drops after the listeners:
+    // the socket file outlives them.
+    let bound = claim.bind()?;
     let exposed = !options.bind.is_loopback();
     let ui = ui_router(
         db_path.to_path_buf(),
@@ -210,6 +227,10 @@ pub fn serve(db_path: &Path, options: Options, bc: &belay_cli::Cli) -> Result<()
         ui_port,
         content_port,
     };
+    let answerer = bound.answerer(&belay_discovery::ServerStatus::current(
+        env!("CARGO_PKG_VERSION"),
+        status.clone(),
+    ))?;
     let started = crate::output::ServeStarted {
         ui: status.ui.clone(),
         content: status.content.clone(),
@@ -238,8 +259,8 @@ pub fn serve(db_path: &Path, options: Options, bc: &belay_cli::Cli) -> Result<()
         };
         let ui_l = tokio::net::TcpListener::from_std(ui_listener).map_err(io)?;
         let content_l = tokio::net::TcpListener::from_std(content_listener).map_err(io)?;
-        let control_l = tokio::net::UnixListener::from_std(control_listener).map_err(io)?;
-        tokio::spawn(control::answer(control_l, status));
+        // It only ends on a listener failure; the servers do not depend on it.
+        tokio::spawn(answerer.run());
         // Printed once signals are handled and the socket is answering.
         bc.emit(&started)
             .map_err(|e| Error::Failure(format!("cannot write: {e}")))?;

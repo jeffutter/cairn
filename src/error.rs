@@ -43,6 +43,9 @@ pub enum Error {
     /// Git could not say which Project the working directory belongs to.
     #[error(transparent)]
     Git(#[from] belay_git::Error),
+    /// Claiming the socket of a database, or asking its server (belay-discovery).
+    #[error(transparent)]
+    Discovery(#[from] belay_discovery::Error),
 }
 
 impl From<rusqlite::Error> for Error {
@@ -65,6 +68,7 @@ impl Categorize for Error {
             Error::Input(e) => e.category(),
             Error::Database(e) => e.category(),
             Error::Git(e) => e.category(),
+            Error::Discovery(e) => e.category(),
         }
     }
 }
@@ -116,6 +120,26 @@ mod tests {
             (Error::Conflict("x".into()), "conflict", 5, 409),
             (Error::Storage("x".into()), "storage", 8, 500),
             (Error::Busy("x".into()), "busy", 8, 503),
+            (
+                belay_discovery::Error::AlreadyServing {
+                    db: "x".into(),
+                    holder: None,
+                }
+                .into(),
+                "failure",
+                1,
+                500,
+            ),
+            (
+                belay_discovery::Error::Reply {
+                    path: "x".into(),
+                    reason: "y".into(),
+                }
+                .into(),
+                "storage",
+                8,
+                500,
+            ),
             (
                 belay_sqlite::Error::LockTimeout { path: "x".into() }.into(),
                 "busy",

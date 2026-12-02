@@ -3151,6 +3151,17 @@ mod serve {
         assert_eq!(status["ui"], ui);
         assert_eq!(server.startup["ui"], ui);
         assert_eq!(server.startup["content"], status["content"]);
+        assert_eq!(
+            status["content"],
+            format!("http://127.0.0.1:{content_port}")
+        );
+        assert!(status["pid"].as_u64().unwrap() > 0, "{status}");
+        assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+        let text = client(&db, &["status", "--text"]);
+        assert_eq!(
+            String::from_utf8_lossy(&text.stdout),
+            format!("ui       {ui}\ncontent  http://127.0.0.1:{content_port}\n")
+        );
 
         // The reported port answers, so the Host check knows the real port.
         let mut s = TcpStream::connect(("127.0.0.1", ui_port as u16)).unwrap();

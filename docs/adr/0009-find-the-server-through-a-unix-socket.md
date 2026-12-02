@@ -7,3 +7,7 @@ The path is derived from the database path, so the server and a CLI that would w
 We rejected a port file: it goes stale when the server dies, and a reader cannot tell. This does not change [ADR 0001](0001-single-binary-direct-database-access.md): the socket carries only the server's address, and the CLI still reads and writes the database directly, with or without a server.
 
 Consequences: a second `serve` on the same database exits 1, even on other ports; `serve` needs a filesystem that allows unix sockets and a database path short enough for one (about 100 bytes).
+
+## Update
+
+The socket protocol (path, lock, one-line `status` request, flat JSON reply) is now implemented by the `belay-discovery` crate rather than `src/control.rs`, which keeps only cairn's app fields (`ui`, `content`, `ui_port`, `content_port`). The reply gains `version` and `pid`; old and new binaries still read each other's replies. A failed ask is now exit 8 (storage) instead of 1.

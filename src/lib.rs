@@ -61,7 +61,7 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
         return Ok(Reply::new(skill::run(check.as_deref())?));
     }
     if let Command::Status = command {
-        let status = control::query(&ctx.db_path)?.ok_or_else(|| {
+        let status = belay_discovery::query::<control::Status>(&ctx.db_path)?.ok_or_else(|| {
             Error::NotFound(format!(
                 "no cairn server is running for {}",
                 ctx.db_path.display()
