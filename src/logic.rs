@@ -74,14 +74,9 @@ fn read_input(source: Source) -> Result<bundle::Input, Error> {
 }
 
 /// The UI URL of `target`. The base is `url` (`--url` / `CAIRN_URL`), else the
-/// URL the server running on the database reports, else the default loopback
-/// UI port, `default_port` (the adapter's `CAIRN_PORT`) or 7878.
-pub fn view(
-    c: &Ctx,
-    target: &str,
-    url: Option<&str>,
-    default_port: Option<&str>,
-) -> Result<String, Error> {
+/// URL the server running on the database reports, else the loopback UI at
+/// `port` (settled by the adapter from `CAIRN_PORT` or its default).
+pub fn view(c: &Ctx, target: &str, url: Option<&str>, port: u16) -> Result<String, Error> {
     let (id, rev) = artifact::parse_target(target)?;
     if !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(Error::Usage(format!("bad artifact id in {target:?}")));
@@ -90,13 +85,7 @@ pub fn view(
         Some(u) => u.trim_end_matches('/').to_string(),
         None => match belay_discovery::query::<control::Status>(&c.ctx.db_path)? {
             Some(server) => server.app.ui,
-            None => {
-                let port = default_port
-                    .and_then(|p| p.trim().parse::<u16>().ok())
-                    .filter(|p| *p >= 1)
-                    .unwrap_or(7878);
-                format!("http://127.0.0.1:{port}")
-            }
+            None => format!("http://127.0.0.1:{port}"),
         },
     };
     Ok(match rev {

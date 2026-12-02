@@ -55,6 +55,9 @@ pub enum Error {
     /// A refusal or failure of `get --out` (belay's `write_tree`).
     #[error(transparent)]
     Tree(#[from] belay_cli::TreeError),
+    /// A tool variable held a value its flag would not take (`stated`).
+    #[error(transparent)]
+    Flag(#[from] belay_cli::FlagError),
 }
 
 impl From<rusqlite::Error> for Error {
@@ -80,6 +83,7 @@ impl Categorize for Error {
             Error::Discovery(e) => e.category(),
             Error::Skill(e) => e.category(),
             Error::Tree(e) => e.category(),
+            Error::Flag(e) => e.category(),
             Error::Cli(e) => e.category(),
         }
     }
@@ -167,6 +171,19 @@ mod tests {
                 "storage",
                 8,
                 500,
+            ),
+            (
+                {
+                    let mut env = belay_core::Env::default();
+                    env.vars
+                        .insert("CAIRN_PORT".into(), "not-a-port".into());
+                    belay_cli::stated::<crate::cli::Port, u16>(None, &crate::cli::TOOL, &env)
+                        .unwrap_err()
+                        .into()
+                },
+                "usage",
+                2,
+                400,
             ),
         ];
         for (err, code, exit, status) in cases {

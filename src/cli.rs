@@ -1,8 +1,9 @@
 //! The clap tree and the resolved invocation context.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 
-use belay_cli::{ByteSource, Globals, Parsed, PositionalText};
+use belay_cli::{ByteSource, Globals, Parsed, PositionalText, stated, variable};
 use belay_core::{Caller, Specs, ToolInfo};
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -36,6 +37,22 @@ pub const TOOL: ToolInfo = ToolInfo {
 // --session) and has no way to add more, so `project` sits beside them in `Cli`.
 belay_cli::global_args!("CAIRN", human = "reviewer");
 
+// cairn's own flags that also read an environment variable. Named once here so
+// the lookup (`stated`) and the help text (`variable`) cannot drift apart.
+belay_cli::env_flag!(Port, "port", "PORT");
+belay_cli::env_flag!(ContentPort, "content-port", "CONTENT_PORT");
+belay_cli::env_flag!(Bind, "bind", "BIND");
+belay_cli::env_flag!(AdvertiseHost, "advertise-host", "ADVERTISE_HOST");
+belay_cli::env_flag!(ReviewerName, "reviewer-name", "REVIEWER");
+belay_cli::env_flag!(Url, "url", "URL");
+belay_cli::env_flag!(Project, "project", "PROJECT");
+
+/// Defaults for the flags whose value can come from the environment, kept beside
+/// the lookups that apply them so help text and code cite one value.
+pub const DEFAULT_UI_PORT: u16 = 7878;
+pub const DEFAULT_BIND: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+pub const DEFAULT_REVIEWER: &str = "reviewer";
+
 impl Parsed for Cli {
     fn globals(&self) -> Globals {
         self.global.values()
@@ -48,9 +65,15 @@ pub struct Cli {
     #[command(flatten)]
     pub global: GlobalArgs,
 
-    /// Project root path or name, or `none` for no Project (default: detected
-    /// from the cwd; env: CAIRN_PROJECT, where empty means unset)
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        value_name = "PROJECT",
+        help = format!(
+            "Project root path or name, or `none` for no Project (default: detected from the cwd; `{}`, where empty means unset)",
+            variable::<Project>(&TOOL)
+        )
+    )]
     pub project: Option<String>,
 
     #[command(subcommand)]
@@ -70,24 +93,51 @@ pub enum Command {
     /// Serve the web UI and the untrusted-content port (loopback unless --bind)
     #[belay(local, hidden_from_skill)]
     Serve {
-        /// UI port; 0 picks a free port
-        #[arg(long, env = "CAIRN_PORT", default_value_t = 7878)]
-        port: u16,
-        /// Untrusted-content port; 0 picks a free port (default: the UI port + 1,
-        /// or a free port when --port is 0)
-        #[arg(long, env = "CAIRN_CONTENT_PORT")]
+        #[arg(
+            long,
+            value_name = "PORT",
+            help = format!(
+                "UI port; 0 picks a free port (default {DEFAULT_UI_PORT}; `{}`)",
+                variable::<Port>(&TOOL)
+            )
+        )]
+        port: Option<u16>,
+        #[arg(
+            long,
+            value_name = "PORT",
+            help = format!(
+                "Untrusted-content port; 0 picks a free port (default: the UI port + 1, or a free port when --port is 0; `{}`)",
+                variable::<ContentPort>(&TOOL)
+            )
+        )]
         content_port: Option<u16>,
-        /// Address to listen on; 0.0.0.0 exposes the UI to the network, and
-        /// then anyone who can reach the ports can read and comment
-        #[arg(long, env = "CAIRN_BIND", default_value = "127.0.0.1")]
-        bind: std::net::IpAddr,
-        /// Host name to put in the URLs the server reports, for browsers on other
-        /// machines; needs a non-loopback --bind
-        #[arg(long, env = "CAIRN_ADVERTISE_HOST", value_name = "HOST")]
+        #[arg(
+            long,
+            value_name = "IP",
+            help = format!(
+                "Address to listen on; 0.0.0.0 exposes the UI to the network, and then anyone who can reach the ports can read and comment (default 127.0.0.1; `{}`)",
+                variable::<Bind>(&TOOL)
+            )
+        )]
+        bind: Option<IpAddr>,
+        #[arg(
+            long,
+            value_name = "HOST",
+            help = format!(
+                "Host name to put in the URLs the server reports, for browsers on other machines; needs a non-loopback --bind (`{}`)",
+                variable::<AdvertiseHost>(&TOOL)
+            )
+        )]
         advertise_host: Option<String>,
-        /// Author name the UI posts under (always with role reviewer)
-        #[arg(long, env = "CAIRN_REVIEWER", default_value = "reviewer")]
-        reviewer_name: String,
+        #[arg(
+            long,
+            value_name = "NAME",
+            help = format!(
+                "Author name the UI posts under (always with role reviewer; default {DEFAULT_REVIEWER}; `{}`)",
+                variable::<ReviewerName>(&TOOL)
+            )
+        )]
+        reviewer_name: Option<String>,
     },
     /// Store a new Artifact and print its ref
     #[belay(writes, needs_dir)]
@@ -141,8 +191,14 @@ pub enum Command {
     View {
         /// `abc123` or `abc123@2`
         target: String,
-        /// UI base URL (default: the running server's, else http://127.0.0.1:<CAIRN_PORT or 7878>)
-        #[arg(long, env = "CAIRN_URL")]
+        #[arg(
+            long,
+            value_name = "URL",
+            help = format!(
+                "UI base URL (default: the running server's, else http://127.0.0.1:<port>; `{}`)",
+                variable::<Url>(&TOOL)
+            )
+        )]
         url: Option<String>,
     },
     /// Ask the running `cairn serve` for its URL and ports (exit 3 if none is running)
@@ -326,8 +382,7 @@ impl Cli {
                     "--project must not be empty; use `--project none` for no Project".into(),
                 ));
             }
-            Some(p) => Some(p),
-            None => env.get("CAIRN_PROJECT").map(str::to_string),
+            given => stated::<Project, String>(given, &TOOL, env)?,
         };
         let ctx = Context {
             role,

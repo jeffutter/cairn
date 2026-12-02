@@ -21,6 +21,7 @@ pub mod skill;
 pub mod ui;
 
 use belay_core::{RawText, Reply};
+use belay_cli::stated;
 use cli::{Command, CommentAction, Context};
 use error::Error;
 use logic::GetOutput;
@@ -46,6 +47,15 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
         reviewer_name,
     } = command
     {
+        use cli::{AdvertiseHost, Bind, ContentPort, Port, ReviewerName};
+        let port = stated::<Port, u16>(port, &cli::TOOL, bc.env())?.unwrap_or(cli::DEFAULT_UI_PORT);
+        let content_port = stated::<ContentPort, u16>(content_port, &cli::TOOL, bc.env())?;
+        let bind = stated::<Bind, std::net::IpAddr>(bind, &cli::TOOL, bc.env())?
+            .unwrap_or(cli::DEFAULT_BIND);
+        let advertise_host =
+            stated::<AdvertiseHost, String>(advertise_host, &cli::TOOL, bc.env())?;
+        let reviewer_name = stated::<ReviewerName, String>(reviewer_name, &cli::TOOL, bc.env())?
+            .unwrap_or_else(|| cli::DEFAULT_REVIEWER.to_string());
         let (ui_port, content_port) = serve::resolve_ports(port, content_port)?;
         let options = serve::Options {
             bind,
@@ -76,12 +86,13 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
     let mut input = belay_cli::Input::stdin();
     Ok(match command {
         Command::View { target, url } => {
-            let port = bc.env().get("CAIRN_PORT").map(str::to_owned);
+            use cli::{Port, Url};
+            let url = stated::<Url, String>(url, &cli::TOOL, bc.env())?;
+            let port = stated::<Port, u16>(None, &cli::TOOL, bc.env())?
+                .filter(|p| *p != 0)
+                .unwrap_or(cli::DEFAULT_UI_PORT);
             Reply::new(RawText::line(&logic::view(
-                &c,
-                &target,
-                url.as_deref(),
-                port.as_deref(),
+                &c, &target, url.as_deref(), port,
             )?))
         }
         Command::Submit {

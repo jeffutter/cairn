@@ -10,6 +10,12 @@ fn cairn() -> Command {
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",
         "PI_CODING_AGENT",
+        "CAIRN_PORT",
+        "CAIRN_CONTENT_PORT",
+        "CAIRN_BIND",
+        "CAIRN_ADVERTISE_HOST",
+        "CAIRN_REVIEWER",
+        "CAIRN_URL",
     ] {
         c.env_remove(v);
     }
@@ -2790,9 +2796,6 @@ mod serve {
 
     fn serve_cmd(db: &std::path::Path) -> std::process::Command {
         let mut c = cairn();
-        for v in ["CAIRN_PORT", "CAIRN_CONTENT_PORT", "CAIRN_REVIEWER"] {
-            c.env_remove(v);
-        }
         c.arg("--db").arg(db).arg("serve");
         c
     }
@@ -2875,9 +2878,6 @@ mod serve {
 
     fn client(db: &std::path::Path, args: &[&str]) -> std::process::Output {
         let mut c = cairn();
-        for v in ["CAIRN_URL", "CAIRN_PORT"] {
-            c.env_remove(v);
-        }
         c.arg("--db").arg(db).args(args).output().unwrap()
     }
 
@@ -3024,9 +3024,6 @@ mod view {
 
     fn run(args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
         let mut c = cairn();
-        for v in ["CAIRN_URL", "CAIRN_PORT"] {
-            c.env_remove(v);
-        }
         for (k, v) in env {
             c.env(k, v);
         }
@@ -3657,5 +3654,163 @@ mod audio {
             "{}",
             String::from_utf8_lossy(&o.stderr)
         );
+    }
+}
+
+mod env_vars {
+    use super::cairn;
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    /// Start `serve` on a free UI port with `env` set, read its startup line,
+    /// then kill it. Panics if `serve` does not reach the point of printing.
+    fn serve_startup(env: &[(&str, &str)]) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cairn();
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let mut child = c
+            .arg("--db")
+            .arg(dir.path().join("s.db"))
+            .args(["serve", "--port", "0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .expect("startup line");
+        child.kill().ok();
+        child.wait().ok();
+        assert!(!line.is_empty(), "serve printed no startup line");
+        serde_json::from_str(&line).expect("startup JSON")
+    }
+
+    /// Run `view` against a database that cannot exist, so only the URL/port
+    /// logic runs. Returns (exit code, stdout, stderr).
+    fn view(args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+        let mut c = cairn();
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.args(["--db", "/nonexistent/dir/x.db", "view"]).args(args);
+        let out = c.output().unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+
+    /// Run `serve` to completion (it must fail fast before binding), returning
+    /// (exit code, stderr).
+    fn serve_exit(env: &[(&str, &str)]) -> (i32, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cairn();
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let out = c
+            .arg("--db")
+            .arg(dir.path().join("c.db"))
+            .args(["serve", "--port", "0"])
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+
+    #[test]
+    fn empty_port_is_unset_for_view() {
+        let (code, stdout, _) = view(&["abc1"], &[("CAIRN_PORT", "")]);
+        assert_eq!(code, 0);
+        assert_eq!(stdout.trim_end(), "http://127.0.0.1:7878/a/abc1");
+    }
+
+    #[test]
+    fn empty_url_is_unset_for_view() {
+        let (code, with_var, _) = view(&["abc1"], &[("CAIRN_URL", "")]);
+        let (_, without_var, _) = view(&["abc1"], &[]);
+        assert_eq!(code, 0);
+        assert_eq!(with_var, without_var);
+        assert_eq!(without_var.trim_end(), "http://127.0.0.1:7878/a/abc1");
+    }
+
+    #[test]
+    fn unparsable_port_exits_two_naming_the_variable() {
+        let (code, _, stderr) = view(&["abc1"], &[("CAIRN_PORT", "not-a-port")]);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.contains("CAIRN_PORT"), "{stderr}");
+    }
+
+    #[test]
+    fn empty_content_port_is_unset_for_serve() {
+        // An empty CAIRN_CONTENT_PORT used to exit 2 ("invalid value ''"). Now it
+        // is unset, so the default rule gives a second free port beside --port 0.
+        let s = serve_startup(&[("CAIRN_CONTENT_PORT", "")]);
+        let ui = s["ui"].as_str().unwrap();
+        let content = s["content"].as_str().unwrap();
+        assert!(ui.starts_with("http://127.0.0.1:") && content.starts_with("http://127.0.0.1:"));
+        assert_ne!(ui, content);
+    }
+
+    #[test]
+    fn empty_bind_is_unset_and_defaults_to_loopback() {
+        let s = serve_startup(&[("CAIRN_BIND", "")]);
+        assert!(s["ui"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+    }
+
+    #[test]
+    fn empty_advertise_host_is_unset() {
+        // An empty CAIRN_ADVERTISE_HOST used to count as set and fail the
+        // non-loopback-bind check. Unset now, so a loopback server starts.
+        let s = serve_startup(&[("CAIRN_ADVERTISE_HOST", "")]);
+        assert!(s["ui"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+    }
+
+    #[test]
+    fn empty_reviewer_is_unset_and_uses_the_default_name() {
+        let s = serve_startup(&[("CAIRN_REVIEWER", "")]);
+        assert_eq!(s["reviewer"], "reviewer");
+    }
+
+    #[test]
+    fn unparsable_content_port_exits_two_naming_the_variable() {
+        let (code, stderr) = serve_exit(&[("CAIRN_CONTENT_PORT", "not-a-port")]);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.contains("CAIRN_CONTENT_PORT"), "{stderr}");
+    }
+
+    #[test]
+    fn unparsable_bind_exits_two_naming_the_variable() {
+        let (code, stderr) = serve_exit(&[("CAIRN_BIND", "not-an-ip")]);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.contains("CAIRN_BIND"), "{stderr}");
+    }
+
+    // Precedence pins: an explicit empty value stated on the command line still
+    // reaches the tool unchanged (belay's rule), so it outranks the variable.
+    #[test]
+    fn explicit_empty_reviewer_reaches_the_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = cairn()
+            .arg("--db")
+            .arg(dir.path().join("s.db"))
+            .args(["serve", "--port", "0", "--reviewer-name", ""])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        child.kill().ok();
+        child.wait().ok();
+        let s: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(s["reviewer"], "");
     }
 }
