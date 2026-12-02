@@ -21,12 +21,13 @@ pub mod serve;
 pub mod skill;
 pub mod ui;
 
-use std::io::{Read, Write};
+use std::io::Read;
 
+use belay_core::{RawText, Reply};
 use cli::{Command, CommentAction, Context};
 use error::Error;
 use logic::GetOutput;
-use output::{Deleted, Files, Format, Listing, emit};
+use output::{CommentsResult, Deleted, Files, Listing};
 
 /// Read stdin for a submitted path, up to the coarse transport ceiling. The
 /// per-file and per-Revision limits are decided in `bundle::prepare`.
@@ -54,18 +55,12 @@ fn cwd() -> std::path::PathBuf {
     std::env::current_dir().unwrap_or_default()
 }
 
-fn write_stdout(bytes: &[u8]) -> Result<u8, Error> {
-    let mut out = std::io::stdout().lock();
-    out.write_all(bytes)
-        .and_then(|_| out.flush())
-        .map_err(|e| Error::Storage(format!("write failed: {e}")))
-        .map(|_| 0)
-}
-
-/// Run a command; the Ok value is the exit code (0, or 7 for a wait timeout).
-pub fn run(command: Command, ctx: &Context, fmt: Format) -> Result<u8, Error> {
+/// Run a command and return its result for belay to write. `serve` is the one
+/// command that prints before it ends (once its ports are bound), so it gets
+/// `bc`.
+pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply, Error> {
     if let Command::Comment { action } = command {
-        return run_comment(action, ctx, fmt);
+        return run_comment(action, ctx);
     }
     if let Command::Serve {
         port,
@@ -83,10 +78,11 @@ pub fn run(command: Command, ctx: &Context, fmt: Format) -> Result<u8, Error> {
             advertise_host,
             reviewer: reviewer_name,
         };
-        return serve::serve(&ctx.db_path, options, fmt);
+        serve::serve(&ctx.db_path, options, bc)?;
+        return Ok(Reply::new(RawText::empty()));
     }
     if let Command::Skill { check } = command {
-        return skill::run(check.as_deref());
+        return Ok(Reply::new(skill::run(check.as_deref())?));
     }
     if let Command::Status = command {
         let status = control::query(&ctx.db_path)?.ok_or_else(|| {
@@ -95,38 +91,35 @@ pub fn run(command: Command, ctx: &Context, fmt: Format) -> Result<u8, Error> {
                 ctx.db_path.display()
             ))
         })?;
-        emit(fmt, &status);
-        return Ok(0);
+        return Ok(Reply::new(status));
     }
     let c = logic::Ctx { ctx, cwd: cwd() };
     let mut stdin = read_stdin_input;
-    match command {
+    Ok(match command {
         Command::View { target, url } => {
             let port = std::env::var("CAIRN_PORT").ok();
-            println!(
-                "{}",
-                logic::view(&c, &target, url.as_deref(), port.as_deref())?
-            );
+            Reply::new(RawText::line(&logic::view(
+                &c,
+                &target,
+                url.as_deref(),
+                port.as_deref(),
+            )?))
         }
         Command::Submit {
             path,
             kind,
             name,
             format,
-        } => emit(
-            fmt,
-            &logic::submit(&c, &path, kind, name, format, &mut stdin)?,
-        ),
+        } => Reply::new(logic::submit(&c, &path, kind, name, format, &mut stdin)?),
         Command::Edit {
             id,
             path,
             base,
             section,
             addresses,
-        } => emit(
-            fmt,
-            &logic::edit(&c, &id, &path, base, section, &addresses, &mut stdin)?,
-        ),
+        } => Reply::new(logic::edit(
+            &c, &id, &path, base, section, &addresses, &mut stdin,
+        )?),
         Command::List {
             kind,
             mine,
@@ -137,7 +130,7 @@ pub fn run(command: Command, ctx: &Context, fmt: Format) -> Result<u8, Error> {
             all_worktrees,
             project_root,
         } => {
-            let rows = logic::list(
+            let artifacts = logic::list(
                 &c,
                 logic::ListArgs {
                     kind,
@@ -150,22 +143,22 @@ pub fn run(command: Command, ctx: &Context, fmt: Format) -> Result<u8, Error> {
                     project_root,
                 },
             )?;
-            emit(fmt, &Listing { artifacts: &rows });
+            Reply::new(Listing { artifacts })
         }
         Command::Delete { ids, yes } => {
             let deleted = logic::delete(&c, &ids, yes)?;
-            emit(fmt, &Deleted { deleted });
+            Reply::new(Deleted { deleted })
         }
-        Command::Outline { target } => emit(fmt, &logic::outline(&c, &target)?),
-        Command::Embeds { target } => emit(fmt, &logic::embeds(&c, &target)?),
+        Command::Outline { target } => Reply::new(logic::outline(&c, &target)?),
+        Command::Embeds { target } => Reply::new(logic::embeds(&c, &target)?),
         Command::Get {
             target,
             section,
             out,
             render,
         } => match logic::get(&c, &target, section, out, render)? {
-            GetOutput::Bytes(bytes) => return write_stdout(&bytes),
-            GetOutput::Files(files) => emit(fmt, &Files { files }),
+            GetOutput::Bytes(bytes) => Reply::new(RawText::done(bytes)),
+            GetOutput::Files(files) => Reply::new(Files { files }),
         },
         Command::Comment { .. }
         | Command::Serve { .. }
@@ -173,11 +166,10 @@ pub fn run(command: Command, ctx: &Context, fmt: Format) -> Result<u8, Error> {
         | Command::Status => {
             unreachable!("handled above")
         }
-    }
-    Ok(0)
+    })
 }
 
-fn run_comment(action: CommentAction, ctx: &Context, fmt: Format) -> Result<u8, Error> {
+fn run_comment(action: CommentAction, ctx: &Context) -> Result<Reply, Error> {
     let c = logic::Ctx { ctx, cwd: cwd() };
     match action {
         CommentAction::Add {
@@ -189,13 +181,13 @@ fn run_comment(action: CommentAction, ctx: &Context, fmt: Format) -> Result<u8, 
         } => {
             let mut stdin = read_stdin_comment;
             let r = logic::comment_add(&c, &target, &body, lines, section, reply, &mut stdin)?;
-            emit(fmt, &r);
+            Ok(Reply::new(r))
         }
         CommentAction::Resolve { thread_id } => {
-            emit(fmt, &logic::comment_set_status(&c, thread_id, true)?)
+            Ok(Reply::new(logic::comment_set_status(&c, thread_id, true)?))
         }
         CommentAction::Reopen { thread_id } => {
-            emit(fmt, &logic::comment_set_status(&c, thread_id, false)?)
+            Ok(Reply::new(logic::comment_set_status(&c, thread_id, false)?))
         }
         CommentAction::List {
             target,
@@ -216,8 +208,10 @@ fn run_comment(action: CommentAction, ctx: &Context, fmt: Format) -> Result<u8, 
                 project_root,
             };
             if !wait {
-                emit(fmt, &logic::comment_list(&c, args)?);
-                return Ok(0);
+                return Ok(Reply::new(CommentsResult {
+                    list: logic::comment_list(&c, args)?,
+                    timed_out: false,
+                }));
             }
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
@@ -229,13 +223,11 @@ fn run_comment(action: CommentAction, ctx: &Context, fmt: Format) -> Result<u8, 
                 std::time::Duration::from_secs(timeout),
                 true,
             ))?;
-            let (r, exit) = match outcome {
-                comments::WaitOutcome::Ready(r) => (r, 0),
-                comments::WaitOutcome::TimedOut(r) => (r, error::EXIT_WAIT_TIMEOUT),
+            let (list, timed_out) = match outcome {
+                comments::WaitOutcome::Ready(r) => (r, false),
+                comments::WaitOutcome::TimedOut(r) => (r, true),
             };
-            emit(fmt, &r);
-            return Ok(exit);
+            Ok(Reply::new(CommentsResult { list, timed_out }))
         }
     }
-    Ok(0)
 }

@@ -138,3 +138,27 @@ Unchecked. It is not reachable from this machine, so none of the findings above 
 ### Untouched
 
 The original `backup.db` was not modified: sha256 `0cd789d4...b3567` before and after. The Mac database was not accessed.
+
+## Parity log (CAI-26: Report and Render)
+
+Old binary: `target/debug/cairn` built at 5927e34 (before the port), copied aside. New binary: the same build
+after the port. Each binary ran on its own copy of one database (one markdown Artifact with a Comment, one
+svg diagram Artifact), `CAIRN_PROJECT=none`, with `--json` and with `--text`. stdout, stderr, exit code and
+the files written by `--out` were diffed with `diff -r`.
+
+Identical in both formats: `list`, `get <markdown>`, `get <diagram>`, `get <diagram> --out o`,
+`get <diagram> --render`, `outline`, `embeds`, `comment list <id>`, `comment list`,
+`comment list <id> --wait --timeout 1` (exit 7 kept), `comment add`, `edit`, `view`, `view --url`,
+`get <markdown> --out` (error), text-format errors.
+
+Deliberate differences:
+
+- JSON errors on stderr are `{"error":{"code","message"}}` (belay's `ErrorBody`), not `{"code","message"}`.
+  Usage errors already had this shape since CAI-22. `docs/cli.md`, `skill/purpose.md` (so the skill
+  snapshot and its hash) and `tests/cli.rs` were updated.
+- Usage error text names the binary `cairn` from `TOOL`, not argv[0] (only visible here because the old
+  copy was renamed `old-cairn`).
+- The `cairn skill` hash changes only because of the `purpose.md` sentence above.
+
+Format rule: belay's `decide` has the same precedence as the removed `output::decide` (flags, `CAIRN_FORMAT`,
+agent marker, terminal) and the same four markers, so detection is unchanged.

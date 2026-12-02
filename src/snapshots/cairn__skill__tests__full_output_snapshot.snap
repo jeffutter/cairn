@@ -6,14 +6,14 @@ expression: generate()
 name: cairn
 description: Submit documents, diagrams, images and html pages to cairn for human review, and read and answer the reviewer's Comments. Use when you want a human to review or comment on something you produced.
 cairn_version: 0.3.1
-hash: 7f2b08d9b956c1cfa5a34b491602d2fac36446c79b111a0012ba184d59d1a2d4
+hash: 82518c785935fd3f68cff4374334b1f46a21c66f24bb3aac0fa8ee6f2905a7f8
 ---
 
 # cairn
 
 Use cairn to get a human's review of a document, image, diagram, or html page. Submit it as an Artifact. The human reads it in a web UI and writes Comments in Threads. Read the Comments and answer them by editing the Artifact. Each edit creates a new Revision.
 
-Commands print JSON on stdout when any of `AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, or `PI_CODING_AGENT` is set, or when stdout is not a terminal. `get` prints raw content instead. Pass `--json` or set `CAIRN_FORMAT=json` to force JSON. Pass `--text` or set `CAIRN_FORMAT=text` to force text. Errors on stderr follow the same format. JSON errors have a `code` and a `message`. Exit codes are listed under "Exit codes". Run `cairn <command> --help` for the flags of one command.
+Commands print JSON on stdout when any of `AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, or `PI_CODING_AGENT` is set, or when stdout is not a terminal. `get` prints raw content instead. Pass `--json` or set `CAIRN_FORMAT=json` to force JSON. Pass `--text` or set `CAIRN_FORMAT=text` to force text. Errors on stderr follow the same format. JSON errors are an `error` object with a `code` and a `message`. Exit codes are listed under "Exit codes". Run `cairn <command> --help` for the flags of one command.
 
 ## Workflow
 

@@ -1,104 +1,76 @@
-//! The one output layer: the format decision and a renderer for every typed
-//! command result. Commands build a value and call [`emit`]; none of them
-//! chooses a format or formats text itself.
+//! The typed command results and their renderings. Each result implements
+//! belay's `Report` and `Render`; belay chooses the format and writes it
+//! (`belay_cli::Cli::emit` / `finish`), so no command formats anything itself.
 //!
 //! JSON is the serialized core type (the same shapes the API returns). Text is
-//! a short human rendering, defined next to the type by [`Render`].
+//! a short human rendering, defined next to the type.
 
+use belay_core::{Render, Report, Status as Outcome, Style, Warning};
 use serde::Serialize;
 
 use crate::artifact::{ListRow, Ref};
 use crate::comments::{Added, CommentList, ThreadResult};
 use crate::control::Status;
 use crate::embeds::EmbedList;
-use crate::error::Error;
 use crate::sections::Outline;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
-    Json,
-    Text,
-}
+/// Implements `Report` (always done, no warnings) for results that need
+/// nothing else.
+macro_rules! plain_report {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl Report for $ty {
+            fn status(&self) -> Outcome {
+                Outcome::Done
+            }
 
-/// Env vars that mark a coding-agent session; any one set to a non-empty value
-/// means JSON output. Claude Code sets all three. No verified marker is known
-/// for other harnesses: add one here, or have the harness export
-/// `CAIRN_FORMAT=json`.
-pub const AGENT_ENV_VARS: &[&str] = &[
-    "AI_AGENT",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "PI_CODING_AGENT",
-];
-
-/// The `--json` / `--text` global flags.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Flags {
-    pub json: bool,
-    pub text: bool,
-}
-
-/// Decide the format for one stream. Precedence, high to low:
-///
-/// 1. `--json` / `--text` (both is a usage error).
-/// 2. `CAIRN_FORMAT=json|text` (anything else is a usage error; empty is unset).
-/// 3. An agent session ([`AGENT_ENV_VARS`]): JSON.
-/// 4. `is_tty`: text on a terminal, JSON otherwise.
-///
-/// Pure: the environment and the terminal check are inputs, so tests need
-/// neither a real environment nor a real terminal.
-pub fn decide(
-    flags: Flags,
-    env: &dyn Fn(&str) -> Option<String>,
-    is_tty: bool,
-) -> Result<Format, Error> {
-    match (flags.json, flags.text) {
-        (true, true) => {
-            return Err(Error::Usage(
-                "--json and --text are mutually exclusive".into(),
-            ));
+            fn warnings(&self) -> &[Warning] {
+                &[]
+            }
         }
-        (true, false) => return Ok(Format::Json),
-        (false, true) => return Ok(Format::Text),
-        (false, false) => {}
-    }
-    let set = |k: &str| env(k).filter(|v| !v.is_empty());
-    if let Some(v) = set("CAIRN_FORMAT") {
-        return match v.as_str() {
-            "json" => Ok(Format::Json),
-            "text" => Ok(Format::Text),
-            _ => Err(Error::Usage(format!(
-                "CAIRN_FORMAT must be json or text, got {v:?}"
-            ))),
-        };
-    }
-    if AGENT_ENV_VARS.iter().any(|k| set(k).is_some()) || !is_tty {
-        return Ok(Format::Json);
-    }
-    Ok(Format::Text)
+    )+};
 }
 
-/// A command result's human rendering. Each line ends with a newline.
-pub trait Render {
-    fn text(&self) -> String;
+plain_report!(
+    Ref,
+    Deleted,
+    Listing,
+    Files,
+    ServeStarted,
+    Outline,
+    EmbedList,
+    Added,
+    ThreadResult,
+    Status,
+);
+
+/// `comment list`, and how it ended: a `--wait` that timed out with nothing new
+/// still prints the list, but exits 7. JSON and text are the list's own.
+pub struct CommentsResult {
+    pub list: CommentList,
+    pub timed_out: bool,
 }
 
-/// Print `value` to stdout in `fmt`.
-pub fn emit<T: Serialize + Render>(fmt: Format, value: &T) {
-    match fmt {
-        Format::Json => println!(
-            "{}",
-            serde_json::to_string(value).expect("result serializes")
-        ),
-        Format::Text => print!("{}", value.text()),
+impl Report for CommentsResult {
+    fn status(&self) -> Outcome {
+        if self.timed_out {
+            Outcome::TimedOut
+        } else {
+            Outcome::Done
+        }
+    }
+
+    fn warnings(&self) -> &[Warning] {
+        &[]
     }
 }
 
-/// The line printed on stderr for `err`.
-pub fn render_error(fmt: Format, err: &Error) -> String {
-    match fmt {
-        Format::Json => err.to_json(),
-        Format::Text => format!("error: {err}"),
+impl Render for CommentsResult {
+    fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(&self.list)
+    }
+
+    fn text(&self, _: &Style) -> String {
+        comment_table(&self.list)
     }
 }
 
@@ -110,8 +82,8 @@ pub struct Deleted {
 
 /// `list` result.
 #[derive(Serialize)]
-pub struct Listing<'a> {
-    pub artifacts: &'a [ListRow],
+pub struct Listing {
+    pub artifacts: Vec<ListRow>,
 }
 
 /// One file written by `get --out`.
@@ -137,27 +109,43 @@ pub struct ServeStarted {
 }
 
 impl Render for Ref {
-    fn text(&self) -> String {
+    fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+
+    fn text(&self, _: &Style) -> String {
         format!("{self}\n")
     }
 }
 
 impl Render for Deleted {
-    fn text(&self) -> String {
+    fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+
+    fn text(&self, _: &Style) -> String {
         format!("deleted {}\n", self.deleted.join(" "))
     }
 }
 
-impl Render for Listing<'_> {
-    fn text(&self) -> String {
-        list_table(self.artifacts)
+impl Render for Listing {
+    fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+
+    fn text(&self, _: &Style) -> String {
+        list_table(&self.artifacts)
     }
 }
 
 impl Render for Outline {
     /// One line per heading, indented by level: the full path (what `--section`
     /// takes), then its size in bytes.
-    fn text(&self) -> String {
+    fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+
+    fn text(&self, _: &Style) -> String {
         let mut out = String::new();
         for e in &self.sections {
             let indent = "  ".repeat(usize::from(e.level.saturating_sub(1)));
@@ -170,7 +158,11 @@ impl Render for Outline {
 impl Render for EmbedList {
     /// One line per embed: `L<line> cairn:<id>[@N] <kind>[/<format>]`, then
     /// `-> @<rev>` for an unpinned reference or `dangling`.
-    fn text(&self) -> String {
+    fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+
+    fn text(&self, _: &Style) -> String {
         let mut out = String::new();
         for e in &self.embeds {
             out.push_str(&format!("L{} cairn:{}", e.line, e.target_id));
@@ -197,7 +189,11 @@ impl Render for EmbedList {
 }
 
 impl Render for Added {
-    fn text(&self) -> String {
+    fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+
+    fn text(&self, _: &Style) -> String {
         let at = format!("{}@{}", self.artifact_id, self.revision);
         let mut out = if self.id == self.thread_id {
             format!("#{} {at}", self.id)
@@ -216,20 +212,22 @@ impl Render for Added {
 }
 
 impl Render for ThreadResult {
-    fn text(&self) -> String {
+    fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+
+    fn text(&self, _: &Style) -> String {
         let t = &self.thread;
         format!("#{} {}@{} {}\n", t.id, t.artifact_id, t.revision, t.status)
     }
 }
 
-impl Render for CommentList {
-    fn text(&self) -> String {
-        comment_table(self)
-    }
-}
-
 impl Render for Files {
-    fn text(&self) -> String {
+    fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+
+    fn text(&self, _: &Style) -> String {
         self.files
             .iter()
             .map(|f| format!("{}  {}  {} bytes\n", f.path, f.media_type, f.size))
@@ -238,7 +236,11 @@ impl Render for Files {
 }
 
 impl Render for ServeStarted {
-    fn text(&self) -> String {
+    fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+
+    fn text(&self, _: &Style) -> String {
         format!(
             "ui       {}\ncontent  {}\nreviewer {}\n",
             self.ui, self.content, self.reviewer
@@ -247,7 +249,11 @@ impl Render for ServeStarted {
 }
 
 impl Render for Status {
-    fn text(&self) -> String {
+    fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+
+    fn text(&self, _: &Style) -> String {
         format!("ui       {}\ncontent  {}\n", self.ui, self.content)
     }
 }
@@ -336,114 +342,7 @@ mod tests {
     use super::*;
     use crate::sections::OutlineEntry;
 
-    const J: Flags = Flags {
-        json: true,
-        text: false,
-    };
-    const T: Flags = Flags {
-        json: false,
-        text: true,
-    };
-    const NONE: Flags = Flags {
-        json: false,
-        text: false,
-    };
-
-    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |k| {
-            pairs
-                .iter()
-                .find(|(n, _)| *n == k)
-                .map(|(_, v)| v.to_string())
-        }
-    }
-
-    fn d(flags: Flags, pairs: &[(&str, &str)], tty: bool) -> Result<Format, Error> {
-        decide(flags, &env(pairs), tty)
-    }
-
-    #[test]
-    fn flags_beat_everything() {
-        let all = [
-            ("CAIRN_FORMAT", "text"),
-            ("AI_AGENT", "x"),
-            ("CLAUDECODE", "1"),
-        ];
-        for tty in [false, true] {
-            assert_eq!(d(J, &all, tty).unwrap(), Format::Json);
-            assert_eq!(
-                d(T, &[("CAIRN_FORMAT", "json"), ("CLAUDECODE", "1")], tty).unwrap(),
-                Format::Text
-            );
-        }
-        // A bad CAIRN_FORMAT is not consulted when a flag decides.
-        assert_eq!(
-            d(T, &[("CAIRN_FORMAT", "yaml")], true).unwrap(),
-            Format::Text
-        );
-    }
-
-    #[test]
-    fn both_flags_are_a_usage_error() {
-        let both = Flags {
-            json: true,
-            text: true,
-        };
-        let err = d(both, &[], true).unwrap_err();
-        assert_eq!(err.exit_code(), 2);
-    }
-
-    #[test]
-    fn cairn_format_beats_agent_and_tty() {
-        for tty in [false, true] {
-            assert_eq!(
-                d(NONE, &[("CAIRN_FORMAT", "text"), ("CLAUDECODE", "1")], tty).unwrap(),
-                Format::Text
-            );
-            assert_eq!(
-                d(NONE, &[("CAIRN_FORMAT", "json")], tty).unwrap(),
-                Format::Json
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_cairn_format_is_a_usage_error() {
-        for bad in ["yaml", "JSON", " json"] {
-            let err = d(NONE, &[("CAIRN_FORMAT", bad)], false).unwrap_err();
-            assert_eq!(err.exit_code(), 2, "{bad:?}");
-            assert_eq!(err.code(), "usage");
-        }
-        // Empty counts as unset.
-        assert_eq!(
-            d(NONE, &[("CAIRN_FORMAT", "")], true).unwrap(),
-            Format::Text
-        );
-    }
-
-    #[test]
-    fn each_agent_var_forces_json_even_on_a_terminal() {
-        for var in AGENT_ENV_VARS {
-            assert_eq!(d(NONE, &[(var, "1")], true).unwrap(), Format::Json, "{var}");
-            // Set but empty is not a marker.
-            assert_eq!(d(NONE, &[(var, "")], true).unwrap(), Format::Text, "{var}");
-        }
-        assert_eq!(AGENT_ENV_VARS.len(), 4);
-    }
-
-    #[test]
-    fn terminal_decides_when_nothing_else_does() {
-        assert_eq!(d(NONE, &[], true).unwrap(), Format::Text);
-        assert_eq!(d(NONE, &[], false).unwrap(), Format::Json);
-    }
-
-    #[test]
-    fn errors_render_per_format() {
-        let e = Error::NotFound("no such artifact".into());
-        let j: serde_json::Value = serde_json::from_str(&render_error(Format::Json, &e)).unwrap();
-        assert_eq!(j["code"], "not_found");
-        assert_eq!(render_error(Format::Text, &e), "error: no such artifact");
-    }
+    const STYLE: Style = Style { color: false };
 
     #[test]
     fn ref_text_is_the_bare_ref() {
@@ -451,7 +350,7 @@ mod tests {
             id: "4hk8zc4q".into(),
             revision: 1,
         };
-        assert_eq!(r.text(), "4hk8zc4q@1\n");
+        assert_eq!(r.text(&STYLE), "4hk8zc4q@1\n");
     }
 
     #[test]
@@ -459,7 +358,7 @@ mod tests {
         let del = Deleted {
             deleted: vec!["a".into(), "b".into()],
         };
-        assert_eq!(del.text(), "deleted a b\n");
+        assert_eq!(del.text(&STYLE), "deleted a b\n");
         let files = Files {
             files: vec![FileEntry {
                 path: "css/a.css".into(),
@@ -467,7 +366,7 @@ mod tests {
                 size: 12,
             }],
         };
-        assert_eq!(files.text(), "css/a.css  text/css  12 bytes\n");
+        assert_eq!(files.text(&STYLE), "css/a.css  text/css  12 bytes\n");
     }
 
     #[test]
@@ -495,7 +394,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            o.text(),
+            o.text(&STYLE),
             "A  (100 bytes)\n  A > B  (40 bytes)\n    A > B > C  (10 bytes)\n"
         );
     }
@@ -507,6 +406,6 @@ mod tests {
             content: "http://127.0.0.1:2".into(),
             reviewer: "me".into(),
         };
-        assert_eq!(s.text().lines().count(), 3);
+        assert_eq!(s.text(&STYLE).lines().count(), 3);
     }
 }

@@ -5,6 +5,8 @@
 
 use std::fmt::Write as _;
 
+use belay_core::RawText;
+
 use clap::{Arg, ArgAction, Command as ClapCommand, CommandFactory};
 use sha2::{Digest, Sha256};
 
@@ -44,22 +46,25 @@ pub fn generate() -> String {
 }
 
 /// `cairn skill [--check <path>]`: returns the process exit code.
-pub fn run(check: Option<&str>) -> Result<u8, Error> {
+pub fn run(check: Option<&str>) -> Result<RawText, Error> {
     let current = generate();
     match check {
-        None => {
-            print!("{current}");
-            Ok(0)
-        }
+        None => Ok(RawText::done(current)),
         Some(path) => {
             // A missing file is stale: there is no current installed copy.
             let installed = match std::fs::read_to_string(path) {
                 Ok(text) => text,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(1),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(RawText::findings(""));
+                }
                 Err(e) => return Err(Error::Storage(format!("{path}: {e}"))),
             };
             // Any difference is stale: a new version or hash, or a hand edit.
-            Ok(u8::from(installed != current))
+            Ok(if installed == current {
+                RawText::empty()
+            } else {
+                RawText::findings("")
+            })
         }
     }
 }
@@ -246,6 +251,7 @@ fn arg_line(arg: &Arg) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use belay_core::Report as _;
 
     fn walk_all<'a>(cmd: &'a ClapCommand, f: &mut dyn FnMut(&'a ClapCommand)) {
         for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
@@ -339,22 +345,28 @@ mod tests {
         let path = dir.path().join("SKILL.md");
         let p = path.to_str().unwrap();
         std::fs::write(&path, generate()).unwrap();
-        assert_eq!(run(Some(p)).unwrap(), 0);
+        assert_eq!(run(Some(p)).unwrap().status().exit(), 0);
         std::fs::write(
             &path,
             generate().replace("cairn_version: ", "cairn_version: 0.0."),
         )
         .unwrap();
-        assert_eq!(run(Some(p)).unwrap(), 1);
+        assert_eq!(run(Some(p)).unwrap().status().exit(), 1);
         std::fs::write(&path, format!("{}x", generate())).unwrap();
-        assert_eq!(run(Some(p)).unwrap(), 1);
+        assert_eq!(run(Some(p)).unwrap().status().exit(), 1);
     }
 
     #[test]
     fn check_exits_1_when_the_file_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nope.md");
-        assert_eq!(run(Some(missing.to_str().unwrap())).unwrap(), 1);
+        assert_eq!(
+            run(Some(missing.to_str().unwrap()))
+                .unwrap()
+                .status()
+                .exit(),
+            1
+        );
     }
 
     #[test]

@@ -95,7 +95,7 @@ mod roundtrip {
         let db = dir.path().join("c.db");
         let out = base(&db).args(["get", "nope"]).output().unwrap();
         assert_eq!(out.status.code(), Some(3));
-        assert_eq!(json(&out.stderr)["code"], "not_found");
+        assert_eq!(json(&out.stderr)["error"]["code"], "not_found");
 
         let md = dir.path().join("a.md");
         std::fs::write(&md, "x").unwrap();
@@ -323,8 +323,8 @@ mod roundtrip {
         };
         assert_eq!(o.status.code(), Some(5));
         let v = json(&o.stderr);
-        assert_eq!(v["code"], "conflict");
-        let m = v["message"].as_str().unwrap();
+        assert_eq!(v["error"]["code"], "conflict");
+        let m = v["error"]["message"].as_str().unwrap();
         assert!(
             m.contains("latest_revision is 2") && m.contains("alice"),
             "{m}"
@@ -613,7 +613,7 @@ mod list_delete {
             "{}",
             String::from_utf8_lossy(&o.stderr)
         );
-        assert_eq!(json(&o.stderr)["code"], "storage");
+        assert_eq!(json(&o.stderr)["error"]["code"], "storage");
     }
 
     fn list(db: &std::path::Path, args: &[&str]) -> Vec<serde_json::Value> {
@@ -972,7 +972,7 @@ mod sections {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        json(&out.stderr)["message"]
+        json(&out.stderr)["error"]["message"]
             .as_str()
             .unwrap_or_default()
             .to_string()
@@ -2676,8 +2676,13 @@ mod diagrams {
         let o = run(&db, &["submit", &f]);
         assert_eq!(o.status.code(), Some(4));
         let v: serde_json::Value = serde_json::from_slice(&o.stderr).unwrap();
-        assert_eq!(v["code"], "invalid");
-        assert!(v["message"].as_str().unwrap().starts_with("mermaid: "));
+        assert_eq!(v["error"]["code"], "invalid");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("mermaid: ")
+        );
         let l = run(&db, &["list"]);
         let v: serde_json::Value = serde_json::from_slice(&l.stdout).unwrap();
         assert!(v["artifacts"].as_array().unwrap().is_empty());
@@ -3381,7 +3386,7 @@ mod output_format {
         let o = run(&db, &["outline", "nosuch"], &[]);
         assert_eq!(o.status.code(), Some(3));
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&o.stderr).unwrap()["code"],
+            serde_json::from_slice::<serde_json::Value>(&o.stderr).unwrap()["error"]["code"],
             "not_found"
         );
         for o in [

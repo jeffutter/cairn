@@ -177,7 +177,7 @@ fn local_port(l: &TcpListener) -> Result<u16, Error> {
 /// Run both listeners until SIGINT or SIGTERM. Both ports and the control
 /// socket are bound before anything runs, so a taken port or a second server on
 /// the same database fails fast with a non-zero exit.
-pub fn serve(db_path: &Path, options: Options, fmt: crate::output::Format) -> Result<u8, Error> {
+pub fn serve(db_path: &Path, options: Options, bc: &belay_cli::Cli) -> Result<(), Error> {
     let host = url_host(options.bind, options.advertise_host.as_deref())?;
     // Create and migrate the database up front so a bad path fails here.
     db::open(db_path)?;
@@ -241,14 +241,15 @@ pub fn serve(db_path: &Path, options: Options, fmt: crate::output::Format) -> Re
         let control_l = tokio::net::UnixListener::from_std(control_listener).map_err(io)?;
         tokio::spawn(control::answer(control_l, status));
         // Printed once signals are handled and the socket is answering.
-        crate::output::emit(fmt, &started);
+        bc.emit(&started)
+            .map_err(|e| Error::Failure(format!("cannot write: {e}")))?;
         let (a, b) = tokio::join!(
             axum::serve(ui_l, ui).with_graceful_shutdown(shutdown(stop_rx.clone())),
             axum::serve(content_l, content).with_graceful_shutdown(shutdown(stop_rx)),
         );
         a.map_err(io)?;
         b.map_err(io)?;
-        Ok(0)
+        Ok(())
     })
 }
 

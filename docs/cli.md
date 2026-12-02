@@ -32,14 +32,14 @@ Role is attribution only: both roles may run every command, including `delete`.
 
 ## Output contract
 
-Every command's result is one typed value that is rendered as JSON or as text by a single output layer (`src/output.rs`). The format is decided once, per stream, in `output::decide`; first match wins:
+Every command's result is one typed value that is rendered as JSON or as text by belay (`belay_cli::Cli::emit` / `finish`); the result types implement belay's `Report` and `Render` in `src/output.rs`. The format is decided once per stream by `belay_core::decide`; first match wins:
 
 1. `--json` or `--text` (global; giving both exits 2).
 2. `CAIRN_FORMAT=json|text` (any other non-empty value exits 2).
-3. An agent session: any of `AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `PI_CODING_AGENT` set to a non-empty value gives JSON. Claude Code sets the first three; pi sets `AI_AGENT=pi` and `PI_CODING_AGENT=true` (pi.dev/docs/latest/environment-variables). For another harness, add its variable to `output::AGENT_ENV_VARS`, or export `CAIRN_FORMAT=json` there.
+3. An agent session: any of `AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `PI_CODING_AGENT` set to a non-empty value gives JSON. Claude Code sets the first three; pi sets `AI_AGENT=pi` and `PI_CODING_AGENT=true` (pi.dev/docs/latest/environment-variables). For another harness, export `CAIRN_FORMAT=json` there (the marker list is belay's `AGENT_MARKERS`).
 4. Otherwise text if the stream is a terminal, JSON if not (a pipe, a file, captured output).
 
-Errors on stderr use the same decision with stderr's terminal-ness: JSON `{"code", "message"}` with a stable `code` shared with the API, or on a terminal (and with `--text` / `CAIRN_FORMAT=text`) one line `error: <message>`. Exit codes do not depend on the format. A parse error that happens before the flags are known uses the environment and stderr only.
+Errors on stderr use the same decision with stderr's terminal-ness: JSON `{"error": {"code", "message"}}` with a stable `code` shared with the API, or on a terminal (and with `--text` / `CAIRN_FORMAT=text`) one line `error: <message>`. Exit codes do not depend on the format. A parse error that happens before the flags are known uses the environment and stderr only.
 
 JSON shapes are the same serialized core types the API returns. `get` prints raw content (markdown or diagram source) in every mode; only the file list of an image, html, diagram or audio `get --out` follows the format. `view` prints the URL and `skill` prints SKILL.md in every mode.
 
