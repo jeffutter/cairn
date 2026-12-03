@@ -1,29 +1,16 @@
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use belay_core::Category;
 use belay_test::assert_error;
 
+// Not every helper in the shared module is used by this crate; tests/cli.rs
+// drives git.
+#[allow(dead_code)]
+mod support;
+
 fn run(db: &Path, args: &[&str]) -> Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_cairn"));
-    for v in [
-        "CAIRN_ROLE",
-        "CAIRN_AUTHOR",
-        "CAIRN_SESSION",
-        "CLAUDE_CODE_SESSION_ID",
-        "CAIRN_PROJECT",
-        "CAIRN_FORMAT",
-        "AI_AGENT",
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "PI_CODING_AGENT",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-    ] {
-        c.env_remove(v);
-    }
-    c.env("CAIRN_DB", db).args(args).output().unwrap()
+    support::run(db, args)
 }
 
 fn ok(db: &Path, args: &[&str]) -> serde_json::Value {

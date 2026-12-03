@@ -1,5 +1,3 @@
-use std::process::Command;
-
 use belay_core::{Category, Status};
 use belay_test::{assert_error, assert_status};
 
@@ -19,59 +17,17 @@ fn assert_exit(out: &std::process::Output, want: u8) {
     );
 }
 
-/// The binary with the output-format environment cleared, so results do not
-/// depend on where `cargo test` runs (a Claude Code session sets all of these).
-fn cairn() -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_cairn"));
-    for v in [
-        "CAIRN_FORMAT",
-        "AI_AGENT",
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "PI_CODING_AGENT",
-        "CAIRN_PORT",
-        "CAIRN_CONTENT_PORT",
-        "CAIRN_BIND",
-        "CAIRN_ADVERTISE_HOST",
-        "CAIRN_REVIEWER",
-        "CAIRN_URL",
-    ] {
-        c.env_remove(v);
-    }
-    c
-}
+mod support;
 
 mod roundtrip {
-    use super::{Category, assert_error, cairn};
+    use super::{Category, assert_error};
     use belay_test::{Terminals, run_in_terminals};
     use std::io::Write;
     use std::process::Stdio;
     use std::time::Duration;
 
-    fn base(db: &std::path::Path) -> std::process::Command {
-        let mut c = cairn();
-        for v in [
-            "CAIRN_ROLE",
-            "CAIRN_AUTHOR",
-            "CAIRN_SESSION",
-            "CLAUDE_CODE_SESSION_ID",
-            "CAIRN_DB",
-            "CAIRN_PROJECT",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(v);
-        }
-        // Not inside any repo, so detection finds no scope.
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the binary under test runs in a scratch dir outside any repo"
-        )]
-        c.current_dir(std::env::temp_dir());
-        c.arg("--db").arg(db);
-        c
-    }
+    // Every run is isolated and names its own database; see tests/support.
+    use super::support::with_db as base;
 
     fn json(b: &[u8]) -> serde_json::Value {
         serde_json::from_slice(b).unwrap()
@@ -706,7 +662,6 @@ mod roundtrip {
     fn submit_missing_file_reports_read_error_not_no_file_name() {
         let dir = tempfile::tempdir().unwrap();
         let o = base(&dir.path().join("c.db"))
-            .current_dir(dir.path())
             .args(["submit", "missing.md"])
             .output()
             .unwrap();
@@ -729,19 +684,11 @@ mod roundtrip {
                 "submit", "notes.md", "--kind", "markdown", "--format", "svg",
             ],
         ] {
-            let o = base(&db)
-                .current_dir(dir.path())
-                .args(&args)
-                .output()
-                .unwrap();
+            let o = base(&db).args(&args).output().unwrap();
             assert_error(&o, Category::Invalid);
             assert!(String::from_utf8_lossy(&o.stderr).contains("--format applies only"));
         }
-        let o = base(&db)
-            .current_dir(dir.path())
-            .args(["list"])
-            .output()
-            .unwrap();
+        let o = base(&db).args(["list"]).output().unwrap();
         assert_eq!(
             json(&o.stdout)["artifacts"].as_array().map(|a| a.len()),
             Some(0)
@@ -763,11 +710,7 @@ mod roundtrip {
             ["submit", "x.svg", "--format", "svg"],
             ["submit", "x.mmd", "--format", "mermaid"],
         ] {
-            let o = base(&db)
-                .current_dir(dir.path())
-                .args(args)
-                .output()
-                .unwrap();
+            let o = base(&db).args(args).output().unwrap();
             assert_eq!(
                 o.status.code(),
                 Some(0),
@@ -801,32 +744,10 @@ mod roundtrip {
 }
 
 mod list_delete {
-    use super::{Category, assert_error, cairn};
+    use super::{Category, assert_error};
 
-    fn base(db: &std::path::Path) -> std::process::Command {
-        let mut c = cairn();
-        for v in [
-            "CAIRN_ROLE",
-            "CAIRN_AUTHOR",
-            "CAIRN_SESSION",
-            "CLAUDE_CODE_SESSION_ID",
-            "CAIRN_DB",
-            "CAIRN_PROJECT",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(v);
-        }
-        // Not inside any repo, so detection finds no scope.
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the binary under test runs in a scratch dir outside any repo"
-        )]
-        c.current_dir(std::env::temp_dir());
-        c.arg("--db").arg(db);
-        c
-    }
+    // Every run is isolated and names its own database; see tests/support.
+    use super::support::with_db as base;
 
     fn json(b: &[u8]) -> serde_json::Value {
         serde_json::from_slice(b).unwrap()
@@ -1154,34 +1075,12 @@ mod list_delete {
 }
 
 mod sections {
-    use super::{Category, assert_error, cairn};
+    use super::{Category, assert_error};
     use std::io::Write;
     use std::process::Stdio;
 
-    fn base(db: &std::path::Path) -> std::process::Command {
-        let mut c = cairn();
-        for v in [
-            "CAIRN_ROLE",
-            "CAIRN_AUTHOR",
-            "CAIRN_SESSION",
-            "CLAUDE_CODE_SESSION_ID",
-            "CAIRN_DB",
-            "CAIRN_PROJECT",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(v);
-        }
-        // Not inside any repo, so detection finds no scope.
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the binary under test runs in a scratch dir outside any repo"
-        )]
-        c.current_dir(std::env::temp_dir());
-        c.arg("--db").arg(db);
-        c
-    }
+    // Every run is isolated and names its own database; see tests/support.
+    use super::support::with_db as base;
 
     fn json(b: &[u8]) -> serde_json::Value {
         serde_json::from_slice(b).unwrap()
@@ -1348,34 +1247,12 @@ mod sections {
 }
 
 mod comments {
-    use super::{Category, Status, assert_error, assert_status, cairn};
+    use super::{Category, Status, assert_error, assert_status};
 
     const DOC: &str = "# A\n\nalpha\n\n## B\n\nbeta\ngamma\n\n# C\n\ndelta\n";
 
-    fn base(db: &std::path::Path) -> std::process::Command {
-        let mut c = cairn();
-        for v in [
-            "CAIRN_ROLE",
-            "CAIRN_AUTHOR",
-            "CAIRN_SESSION",
-            "CLAUDE_CODE_SESSION_ID",
-            "CAIRN_DB",
-            "CAIRN_PROJECT",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(v);
-        }
-        // Not inside any repo, so detection finds no scope.
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the binary under test runs in a scratch dir outside any repo"
-        )]
-        c.current_dir(std::env::temp_dir());
-        c.arg("--db").arg(db);
-        c
-    }
+    // Every run is isolated and names its own database; see tests/support.
+    use super::support::with_db as base;
 
     fn run(db: &std::path::Path, args: &[&str]) -> std::process::Output {
         base(db).args(args).output().unwrap()
@@ -2056,33 +1933,10 @@ mod comments {
 }
 
 mod scoping {
-    use super::{Category, assert_error, cairn};
+    use super::support::{self, git};
+    use super::{Category, assert_error};
     use std::path::{Path, PathBuf};
     use std::process::Command;
-
-    fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args([
-                "-c",
-                "protocol.file.allow=always",
-                "-c",
-                "init.defaultBranch=main",
-            ])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
 
     /// A temp dir with a canonical path (rev-parse reports canonical paths).
     fn tmp() -> (tempfile::TempDir, PathBuf) {
@@ -2105,21 +1959,8 @@ mod scoping {
     }
 
     fn cmd(db: &Path, cwd: &Path) -> Command {
-        let mut c = cairn();
-        for v in [
-            "CAIRN_ROLE",
-            "CAIRN_AUTHOR",
-            "CAIRN_SESSION",
-            "CLAUDE_CODE_SESSION_ID",
-            "CAIRN_DB",
-            "CAIRN_PROJECT",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(v);
-        }
-        c.arg("--db").arg(db).current_dir(cwd);
+        let mut c = support::in_dir(cwd);
+        c.arg("--db").arg(db);
         c
     }
 
@@ -2579,31 +2420,12 @@ mod scoping {
 }
 
 mod bundles {
-    use super::{Category, assert_error, cairn};
+    use super::{Category, assert_error};
     use std::path::{Path, PathBuf};
 
+    use super::support;
     fn run(db: &Path, args: &[&str]) -> std::process::Output {
-        let mut c = cairn();
-        for v in [
-            "CAIRN_ROLE",
-            "CAIRN_AUTHOR",
-            "CAIRN_SESSION",
-            "CLAUDE_CODE_SESSION_ID",
-            "CAIRN_DB",
-            "CAIRN_PROJECT",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(v);
-        }
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the binary under test runs in a scratch dir outside any repo"
-        )]
-        c.current_dir(std::env::temp_dir());
-        c.arg("--db").arg(db).args(args);
-        c.output().unwrap()
+        support::run(db, args)
     }
 
     fn ok(db: &Path, args: &[&str]) -> serde_json::Value {
@@ -2830,35 +2652,16 @@ mod bundles {
 }
 
 mod diagrams {
-    use super::{Category, assert_error, cairn};
+    use super::{Category, assert_error};
     use std::path::Path;
 
+    use super::support;
     #[cfg(not(cairn_pele_stub))]
     const FLOW: &str = "flowchart LR\n A[Start] --> B{Ok?}\n B -->|yes| C[Done]\n";
     const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>x</script></svg>";
 
     fn run(db: &Path, args: &[&str]) -> std::process::Output {
-        let mut c = cairn();
-        for v in [
-            "CAIRN_ROLE",
-            "CAIRN_AUTHOR",
-            "CAIRN_SESSION",
-            "CLAUDE_CODE_SESSION_ID",
-            "CAIRN_DB",
-            "CAIRN_PROJECT",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(v);
-        }
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the binary under test runs in a scratch dir outside any repo"
-        )]
-        c.current_dir(std::env::temp_dir());
-        c.arg("--db").arg(db).args(args);
-        c.output().unwrap()
+        support::run(db, args)
     }
 
     fn id_of(o: &std::process::Output) -> String {
@@ -3074,11 +2877,12 @@ mod diagrams {
 }
 
 mod serve {
-    use super::{Category, assert_error, cairn};
+    use super::{Category, assert_error};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::process::Stdio;
 
+    use super::support;
     fn free_port() -> u16 {
         TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -3088,8 +2892,8 @@ mod serve {
     }
 
     pub(super) fn serve_cmd(db: &std::path::Path) -> std::process::Command {
-        let mut c = cairn();
-        c.arg("--db").arg(db).arg("serve");
+        let mut c = support::with_db(db);
+        c.arg("serve");
         c
     }
 
@@ -3170,8 +2974,7 @@ mod serve {
     }
 
     pub(super) fn client(db: &std::path::Path, args: &[&str]) -> std::process::Output {
-        let mut c = cairn();
-        c.arg("--db").arg(db).args(args).output().unwrap()
+        support::run(db, args)
     }
 
     #[test]
@@ -3261,8 +3064,7 @@ mod serve {
         std::fs::create_dir(&page).unwrap();
         std::fs::write(page.join("index.html"), "<h1>hi</h1>").unwrap();
         let sub = {
-            let mut c = cairn();
-            c.env_remove("CAIRN_PROJECT").arg("--db").arg(&db);
+            let mut c = support::with_db(&db);
             c.args(["submit"]).arg(&page).output().unwrap()
         };
         assert!(sub.status.success(), "{sub:?}");
@@ -3437,36 +3239,12 @@ mod serve {
 }
 
 mod doctor {
-    use super::cairn;
     use super::serve::Server;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
 
-    /// cairn in a scratch dir outside any repo, with the identity, project and
-    /// git env cleared, so the parts do not depend on where `cargo test` runs.
-    fn base(db: &Path) -> Command {
-        let mut c = cairn();
-        for v in [
-            "CAIRN_ROLE",
-            "CAIRN_AUTHOR",
-            "CAIRN_SESSION",
-            "CLAUDE_CODE_SESSION_ID",
-            "CAIRN_DB",
-            "CAIRN_PROJECT",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(v);
-        }
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the binary under test runs in a scratch dir outside any repo"
-        )]
-        c.current_dir(std::env::temp_dir());
-        c.arg("--db").arg(db);
-        c
-    }
+    // Isolated, in the database's own scratch dir, outside any repo; see
+    // tests/support.
+    use super::support::with_db as base;
 
     fn doctor_json(db: &Path) -> serde_json::Value {
         let out = base(db).arg("doctor").output().unwrap();
@@ -3584,14 +3362,9 @@ mod doctor {
 }
 
 mod read_only {
-    use super::{Category, Status, assert_error, assert_status, cairn};
+    use super::support::with_db as base;
+    use super::{Category, Status, assert_error, assert_status};
     use std::path::{Path, PathBuf};
-
-    fn base(db: &Path) -> std::process::Command {
-        let mut c = cairn();
-        c.arg("--db").arg(db);
-        c
-    }
 
     fn json(b: &[u8]) -> serde_json::Value {
         serde_json::from_slice(b).unwrap()
@@ -3824,14 +3597,18 @@ mod read_only {
 }
 
 mod view {
-    use super::{Category, assert_error, cairn};
+    use super::{Category, assert_error};
 
+    use super::support;
+    /// `view` against a database that cannot exist, so only the URL logic runs.
+    /// The run happens in a scratch dir of its own, and the caller's variables
+    /// are applied after isolation, so they win.
     fn run(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
-        let mut c = cairn();
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = support::in_dir(dir.path());
         for (k, v) in env {
             c.env(k, v);
         }
-        // Not touching the database: point it somewhere that does not exist.
         c.args(["--db", "/nonexistent/dir/x.db", "view"]).args(args);
         c.output().unwrap()
     }
@@ -3877,30 +3654,17 @@ mod view {
 }
 
 mod output_format {
-    use super::{Category, assert_error, assert_exit, cairn};
+    use super::{Category, assert_error, assert_exit};
     use std::path::Path;
     use std::process::Output;
 
+    use super::support;
     fn run(db: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
-        let mut c = cairn();
-        for v in [
-            "CAIRN_ROLE",
-            "CAIRN_AUTHOR",
-            "CAIRN_SESSION",
-            "CLAUDE_CODE_SESSION_ID",
-            "CAIRN_PROJECT",
-        ] {
-            c.env_remove(v);
-        }
+        let mut c = support::with_db(db);
         for (k, v) in env {
             c.env(k, v);
         }
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the binary under test runs in a scratch dir outside any repo"
-        )]
-        c.current_dir(std::env::temp_dir());
-        c.arg("--db").arg(db).args(args).output().unwrap()
+        c.args(args).output().unwrap()
     }
 
     fn stdout(o: &Output) -> String {
@@ -4107,33 +3871,14 @@ mod output_format {
 }
 
 mod audio {
-    use super::{Category, assert_error, cairn};
+    use super::{Category, assert_error};
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
 
+    use super::support;
     fn run(db: &Path, args: &[&str]) -> std::process::Output {
-        let mut c = cairn();
-        for v in [
-            "CAIRN_ROLE",
-            "CAIRN_AUTHOR",
-            "CAIRN_SESSION",
-            "CLAUDE_CODE_SESSION_ID",
-            "CAIRN_DB",
-            "CAIRN_PROJECT",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(v);
-        }
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the binary under test runs in a scratch dir outside any repo"
-        )]
-        c.current_dir(std::env::temp_dir());
-        c.arg("--db").arg(db).args(args);
-        c.output().unwrap()
+        support::run(db, args)
     }
 
     fn ok(db: &Path, args: &[&str]) -> serde_json::Value {
@@ -4178,9 +3923,7 @@ mod audio {
     }
 
     fn stdin_bytes(db: &Path, args: &[&str], bytes: &[u8]) -> std::process::Output {
-        let mut child = cairn()
-            .arg("--db")
-            .arg(db)
+        let mut child = support::with_db(db)
             .arg("submit")
             .args(args)
             .stdin(Stdio::piped())
@@ -4325,7 +4068,11 @@ mod audio {
 
     #[test]
     fn get_help_names_audio() {
-        let out = cairn().args(["get", "--help"]).output().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = support::in_dir(dir.path())
+            .args(["get", "--help"])
+            .output()
+            .unwrap();
         assert_eq!(out.status.code(), Some(0));
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("audio"), "{text}");
@@ -4464,15 +4211,16 @@ mod audio {
 }
 
 mod env_vars {
-    use super::{Category, assert_error, cairn};
+    use super::{Category, assert_error};
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
 
+    use super::support;
     /// Start `serve` on a free UI port with `env` set, read its startup line,
     /// then kill it. Panics if `serve` does not reach the point of printing.
     fn serve_startup(env: &[(&str, &str)]) -> serde_json::Value {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = cairn();
+        let mut c = support::in_dir(dir.path());
         for (k, v) in env {
             c.env(k, v);
         }
@@ -4497,7 +4245,8 @@ mod env_vars {
     /// Run `view` against a database that cannot exist, so only the URL/port
     /// logic runs.
     fn view(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
-        let mut c = cairn();
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = support::in_dir(dir.path());
         for (k, v) in env {
             c.env(k, v);
         }
@@ -4508,7 +4257,7 @@ mod env_vars {
     /// Run `serve` to completion (it must fail fast before binding).
     fn serve_exit(env: &[(&str, &str)]) -> std::process::Output {
         let dir = tempfile::tempdir().unwrap();
-        let mut c = cairn();
+        let mut c = support::in_dir(dir.path());
         for (k, v) in env {
             c.env(k, v);
         }
@@ -4605,9 +4354,7 @@ mod env_vars {
     #[test]
     fn explicit_empty_reviewer_reaches_the_tool() {
         let dir = tempfile::tempdir().unwrap();
-        let mut child = cairn()
-            .arg("--db")
-            .arg(dir.path().join("s.db"))
+        let mut child = support::with_db(&dir.path().join("s.db"))
             .args(["serve", "--port", "0", "--reviewer-name", ""])
             .stdout(Stdio::piped())
             .spawn()
@@ -4624,32 +4371,20 @@ mod env_vars {
 }
 
 mod usage {
-    use super::{Category, assert_error, assert_exit, cairn};
+    use super::{Category, assert_error, assert_exit};
 
+    use super::support;
     /// A nameless call must not touch the database or detect a project, so point
-    /// it at an impossible db and clear the rest of the role/env state.
-    fn cairn_no_env() -> std::process::Command {
-        let mut c = cairn();
-        for v in [
-            "CAIRN_ROLE",
-            "CAIRN_AUTHOR",
-            "CAIRN_SESSION",
-            "CLAUDE_CODE_SESSION_ID",
-            "CAIRN_DB",
-            "CAIRN_PROJECT",
-            "HOME",
-            "XDG_DATA_HOME",
-        ] {
-            c.env_remove(v);
-        }
-        c.env("CAIRN_DB", "/nonexistent-dir-for-test/cairn.db");
-        c
-    }
-
+    /// it at an impossible db. Isolation clears the role, project and session
+    /// state and puts a scratch `CAIRN_DB` in the run's own directory; the
+    /// override set after it replaces that path, and a scratch dir is no repo.
     fn run(args: &[&str]) -> std::process::Output {
-        let mut c = cairn_no_env();
-        c.args(args);
-        c.output().unwrap()
+        let dir = tempfile::tempdir().unwrap();
+        support::in_dir(dir.path())
+            .env("CAIRN_DB", "/nonexistent-dir-for-test/cairn.db")
+            .args(args)
+            .output()
+            .unwrap()
     }
 
     fn assert_help_on_stdout(args: &[&str], first_line: &str, usage: &str, listed: &str) {
