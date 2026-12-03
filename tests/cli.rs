@@ -3872,3 +3872,122 @@ mod env_vars {
         assert_eq!(s["reviewer"], "");
     }
 }
+
+mod usage {
+    use super::cairn;
+
+    /// A nameless call must not touch the database or detect a project, so point
+    /// it at an impossible db and clear the rest of the role/env state.
+    fn cairn_no_env() -> std::process::Command {
+        let mut c = cairn();
+        for v in [
+            "CAIRN_ROLE",
+            "CAIRN_AUTHOR",
+            "CAIRN_SESSION",
+            "CLAUDE_CODE_SESSION_ID",
+            "CAIRN_DB",
+            "CAIRN_PROJECT",
+            "HOME",
+            "XDG_DATA_HOME",
+        ] {
+            c.env_remove(v);
+        }
+        c.env("CAIRN_DB", "/nonexistent-dir-for-test/cairn.db");
+        c
+    }
+
+    fn run(args: &[&str]) -> std::process::Output {
+        let mut c = cairn_no_env();
+        c.args(args);
+        c.output().unwrap()
+    }
+
+    fn assert_help_on_stdout(args: &[&str], first_line: &str, usage: &str, listed: &str) {
+        let out = run(args);
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(2), "args {args:?}: {stderr}");
+        assert!(
+            stdout.starts_with(first_line),
+            "args {args:?} stdout should start with the about line: {stdout}"
+        );
+        assert!(
+            stdout.contains(usage),
+            "args {args:?} stdout missing usage line `{usage}`: {stdout}"
+        );
+        // A populated Commands: block proves this is full help, not a one-line
+        // usage summary.
+        assert!(
+            stdout.contains("Commands:") && stdout.contains(listed),
+            "args {args:?} stdout missing the command list entry `{listed}`: {stdout}"
+        );
+        assert_eq!(stderr, "", "args {args:?} wrote to stderr");
+    }
+
+    #[test]
+    fn no_command_prints_help_on_stdout() {
+        for args in [vec![], vec!["--json"], vec!["--text"]] {
+            assert_help_on_stdout(
+                &args,
+                "Review Artifacts with agents",
+                "Usage: cairn [OPTIONS] [COMMAND]",
+                "submit",
+            );
+        }
+    }
+
+    #[test]
+    fn bare_group_prints_group_help_on_stdout() {
+        for args in [vec!["comment"], vec!["comment", "--json"]] {
+            assert_help_on_stdout(
+                &args,
+                "Comments and Threads",
+                "Usage: cairn comment [COMMAND]",
+                "resolve",
+            );
+        }
+    }
+
+    #[test]
+    fn help_never_lands_in_an_error_body() {
+        // The nameless calls above put nothing on stderr at all.
+        for args in [
+            vec![],
+            vec!["--json"],
+            vec!["--text"],
+            vec!["comment"],
+            vec!["comment", "--json"],
+        ] {
+            let out = run(&args);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                "",
+                "args {args:?} wrote to stderr"
+            );
+        }
+        // A real usage error stays compact: the one-line usage plus a tip is
+        // allowed, but the multi-line help (the Commands: block and the about
+        // line) must not appear in the JSON error body.
+        for args in [vec!["submitt"], vec!["comment", "ad"]] {
+            let out = run(&args);
+            assert_eq!(out.status.code(), Some(2), "args {args:?}");
+            let message = json(&out.stderr)["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                !message.contains("Commands:"),
+                "args {args:?} leaked the command list into an error: {message}"
+            );
+            assert!(
+                !message.contains("Review Artifacts with agents")
+                    && !message.contains("Comments and Threads"),
+                "args {args:?} leaked the about line into an error: {message}"
+            );
+        }
+    }
+
+    fn json(b: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(b).unwrap()
+    }
+}

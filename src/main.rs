@@ -11,6 +11,12 @@ fn main() -> ExitCode {
         Ok(parsed) => parsed,
         Err(status) => return status,
     };
+    // A call that named nothing to do is answered here, before the caller is
+    // resolved, so it touches no database, no role env and no cwd: belay writes
+    // the help to stdout and exits 2.
+    if let Some(cmd) = root.unnamed_help() {
+        return bc.help_as_usage(cmd);
+    }
     // cairn has two roles (agent and reviewer; see `TOOL.human_role`), so belay
     // always resolves a caller: an agent or a person, whichever is running it.
     let caller = bc

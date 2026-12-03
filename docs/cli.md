@@ -41,6 +41,8 @@ Every command's result is one typed value that is rendered as JSON or as text by
 
 Errors on stderr use the same decision with stderr's terminal-ness: JSON `{"error": {"code", "message"}}` with a stable `code` shared with the API, or on a terminal (and with `--text` / `CAIRN_FORMAT=text`) one line `error: <message>`. Exit codes do not depend on the format. A parse error that happens before the flags are known uses the environment and stderr only.
 
+A call that names no command (`cairn`, or a bare group like `cairn comment`) prints the full help to standard output and exits 2, whatever the format; the help is never part of an error body.
+
 JSON shapes are the same serialized core types the API returns. `get` prints raw content (markdown or diagram source) in every mode; only the file list of an image, html, diagram or audio `get --out` follows the format. `view` prints the URL and `skill` prints SKILL.md in every mode.
 
 Text forms:

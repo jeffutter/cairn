@@ -77,7 +77,26 @@ pub struct Cli {
     pub project: Option<String>,
 
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
+}
+
+impl Cli {
+    /// The help that stands in for a call that named nothing to do, or `None`
+    /// when it named a command.
+    pub fn unnamed_help(&self) -> Option<clap::Command> {
+        let cmd = match &self.command {
+            None => <Self as clap::CommandFactory>::command(),
+            Some(Command::Comment { action: None }) => {
+                let root = <Self as clap::CommandFactory>::command();
+                root.find_subcommand("comment")
+                    .expect("cairn has a comment group")
+                    .clone()
+                    .bin_name(format!("{} comment", TOOL.name))
+            }
+            Some(_) => return None,
+        };
+        Some(belay_cli::usage_in_typed_order(cmd))
+    }
 }
 
 belay_cli::text_name!(
@@ -245,9 +264,10 @@ pub enum Command {
         project_root: Option<String>,
     },
     /// Comments and Threads
+    #[belay(local, hidden_from_skill)]
     Comment {
         #[command(subcommand)]
-        action: CommentAction,
+        action: Option<CommentAction>,
     },
     /// Print SKILL.md for agents to stdout (--check <PATH>: exit 1 if an installed copy is stale)
     #[belay(local, hidden_from_skill)]
@@ -395,7 +415,13 @@ impl Cli {
             db_path,
             project,
         };
-        Ok((ctx, self.command))
+        // `main` answers a nameless call before resolving, so this is
+        // unreachable from the binary; a plain usage message rather than the
+        // help (which never belongs in an error body).
+        let Some(command) = self.command else {
+            return Err(crate::error::Error::Usage("no command given".into()));
+        };
+        Ok((ctx, command))
     }
 }
 
@@ -475,13 +501,13 @@ mod tests {
             Cli::try_parse_from(["cairn", "comment", "list", "--wait", "--timeout", "5"]).unwrap();
         assert!(matches!(
             c.command,
-            Command::Comment {
-                action: CommentAction::List {
+            Some(Command::Comment {
+                action: Some(CommentAction::List {
                     wait: true,
                     timeout: 5,
                     ..
-                }
-            }
+                }),
+            })
         ));
         assert!(Cli::try_parse_from(["cairn", "comment", "list", "--timeout", "5"]).is_err());
     }
@@ -495,7 +521,7 @@ mod tests {
         let c = Cli::try_parse_from(["cairn", "edit", "x", "-", "--addresses", "12,14"]).unwrap();
         assert!(matches!(
             c.command,
-            Command::Edit { addresses, .. } if addresses == vec![12, 14]
+            Some(Command::Edit { addresses, .. }) if addresses == vec![12, 14]
         ));
     }
 
@@ -504,6 +530,11 @@ mod tests {
             let mut path = prefix.to_vec();
             path.push(sub.get_name().to_string());
             if sub.has_subcommands() {
+                // A group whose subcommand is optional runs by itself (it prints
+                // the group help), so its own path is a spec record too.
+                if !sub.is_subcommand_required_set() {
+                    out.push(path.clone());
+                }
                 runnable(sub, &path, out);
             } else {
                 out.push(path);
@@ -517,13 +548,20 @@ mod tests {
         let mut want = Vec::new();
         runnable(&Cli::command(), &[], &mut want);
         want.sort();
-        let mut got: Vec<Vec<String>> = Command::specs()
+        let specs = Command::specs();
+        let mut got: Vec<Vec<String>> = specs
             .iter()
             .map(|s| s.path.iter().map(|n| n.to_string()).collect())
             .collect();
         got.sort();
         assert_eq!(got, want);
-        assert!(!got.contains(&vec!["comment".to_string()]));
+        // The bare `comment` group is now a record of its own: it runs by itself
+        // printing the group help, and stays out of SKILL.md.
+        let comment = specs
+            .iter()
+            .find(|s| s.path.join(" ") == "comment")
+            .expect("the comment group has a record");
+        assert!(comment.local && !comment.in_skill, "comment group");
     }
 
     #[test]

@@ -36,7 +36,10 @@ fn cwd(bc: &belay_cli::Cli) -> std::path::PathBuf {
 /// command that prints before it ends (once its ports are bound), so it gets
 /// `bc`.
 pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply, Error> {
-    if let Command::Comment { action } = command {
+    if let Command::Comment {
+        action: Some(action),
+    } = command
+    {
         return run_comment(action, ctx, bc);
     }
     if let Command::Serve {
