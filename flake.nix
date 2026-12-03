@@ -232,6 +232,14 @@
           count_is ${./.github/workflows/cd.yml} 1 ".github/workflows/rust-release.yml@$COMMIT"
           count_is ${./.github/workflows/audit.yml} 1 ".github/workflows/rust-audit.yml@$COMMIT"
 
+          # BELAY_FINDINGS.md: every Cargo.toml:<n> line ref must land on a belay- dep.
+          for n in $(grep 'Cargo\.toml:' ${./BELAY_FINDINGS.md} \
+              | grep -oP 'Cargo\.toml:\d+(?:-\d+)?|(?<=`:)\d+(?=`)' \
+              | grep -oP '\d+' | sort -un); do
+            head -n "$n" ${./Cargo.toml} | tail -1 | grep -q '^belay-' \
+              || fail "BELAY_FINDINGS.md refs Cargo.toml:$n, not a belay dep"
+          done
+
           touch $out
         '';
 

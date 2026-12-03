@@ -61,7 +61,7 @@ Findings 8 and 9 are review notes from CAI-29 and CAI-30 whose evidence is the c
 - **Suggested fix**: publish tagged releases of the belay crates. Done: annotated tags `v0.1.0` and
   `v0.1.1` are on GitHub (`gh api repos/jeffutter/belay/tags`).
 - **Shipped** (CAI-59): `Cargo.toml` names `tag = "v0.1.1"` for all seven belay deps
-  (`Cargo.toml:10-15` and `:44`), the flake input uses `github:jeffutter/belay/v0.1.1`
+  (`Cargo.toml:11-16` and `:45`), the flake input uses `github:jeffutter/belay/v0.1.1`
   (`flake.nix:19`), the three reusable-workflow refs name the commit `cf52bf17...` that
   the tag resolves to, and `belayPinCheck` in `flake.nix` fails `nix flake check` unless
   all four pin sites agree.
