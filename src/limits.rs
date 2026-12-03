@@ -7,10 +7,12 @@
 //! the stored size. The storage limits stay authoritative in `bundle::prepare`;
 //! a transport ceiling only stops a huge upload from being buffered further.
 
+use belay_cli::MIB;
+
 use crate::error::Error;
 
-pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
-pub const MAX_REVISION_BYTES: u64 = 25 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 10 * MIB;
+pub const MAX_REVISION_BYTES: u64 = 25 * MIB;
 pub const MAX_COMMENT_BYTES: u64 = 64 * 1024;
 pub const MAX_BUNDLE_FILES: usize = 200;
 
@@ -21,7 +23,7 @@ pub const MAX_BUNDLE_FILES: usize = 200;
 /// Ogg Opus file has to get through the door. Every other Kind is still
 /// bounded by `MAX_FILE_BYTES` once `bundle::prepare` sees its bytes.
 /// Chosen in CAI-4 (decision D-1) as about 9 minutes of 48 kHz stereo PCM.
-pub const MAX_AUDIO_INPUT_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_AUDIO_INPUT_BYTES: u64 = 100 * MIB;
 
 /// Maximum channel count for an input audio stream before rejection.
 pub const MAX_AUDIO_CHANNELS: usize = 8;
@@ -124,6 +126,14 @@ mod tests {
             "{msg}"
         );
     }
+    #[test]
+    fn constants_are_the_documented_byte_values() {
+        assert_eq!(MAX_FILE_BYTES, 10_485_760); // 10 MiB
+        assert_eq!(MAX_REVISION_BYTES, 26_214_400); // 25 MiB
+        assert_eq!(MAX_COMMENT_BYTES, 65_536); // 64 KiB
+        assert_eq!(MAX_AUDIO_INPUT_BYTES, 104_857_600); // 100 MiB
+    }
+
     #[test]
     fn names_the_revision_limit() {
         assert!(check_revision(MAX_REVISION_BYTES).is_ok());
