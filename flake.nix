@@ -7,16 +7,16 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "github:ipetkov/crane";
-    # The belay code cairn builds comes from the rev named in Cargo.toml. This input
-    # has to name that same rev, because it supplies `lib.mkTool`,
-    # `lib.mkServiceModule` and the reusable workflows. `belayPinCheck` compares all
-    # four pin sites (Cargo.toml, Cargo.lock, this url plus the revision Nix actually
-    # fetched, and .github/workflows) and fails `nix flake check` when they disagree.
-    # To bump belay: edit the rev in Cargo.toml, `cargo check` to refresh Cargo.lock,
-    # edit this url, `nix flake lock --update-input belay`, update the three workflow
-    # refs, then `nix flake check`. Once belay pushes its v0.1.0 tag, this rev becomes
-    # the tagged commit and the Cargo.toml query becomes `tag = "v0.1.0"`.
-    belay.url = "github:jeffutter/belay/579eeeb976b2a877030ff222f532b9b39069811a";
+    # The belay code cairn builds comes from the tag named in Cargo.toml. This input
+    # uses the same tag so that `lib.mkTool`, `lib.mkServiceModule` and the reusable
+    # workflows come from that commit. `belayPinCheck` compares all four pin sites
+    # (the tag in Cargo.toml, the commit in Cargo.lock, this url plus the revision Nix
+    # actually fetched, and .github/workflows) and fails `nix flake check` when they
+    # disagree.
+    # To bump belay: edit the tag in Cargo.toml, `cargo check` to refresh Cargo.lock,
+    # edit this url, `nix flake lock`, point the three workflow refs at the commit the
+    # tag names, then `nix flake check`.
+    belay.url = "github:jeffutter/belay/v0.1.1";
     home-manager = {
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -85,7 +85,7 @@
           pname = "cairn";
           clippyToml = ./clippy.toml;
           # The scoping tests shell out to git.
-          nativeCheckInputs = [ pkgs.git ];
+          nativeCheckInputs = [ pkgs.git pkgs.which ];
           commonArgs = {
             PELE_JS = peleJs;
             HTMX_JS = htmxJs;
@@ -175,21 +175,24 @@
             map (w: if pkgs.stdenv.hostPlatform.isLinux then ''"${w}"'' else lib.escapeShellArg w) ws
           );
 
-        # Every pin site must name one belay revision. The anchor is the rev in
-        # Cargo.toml, which is the code cairn compiles; everything else is compared to
-        # it. A Cargo.toml with no single such rev (a leftover branch pin, or two
-        # different revs) fails here rather than silently picking one.
-        belayRevMatches =
-          map
-            (
-              line:
-              builtins.match ''.*git = "https://github.com/jeffutter/belay", rev = "([0-9a-f]{40})".*''
-                line
+        # Every pin site must agree on one belay tag and the commit it resolves to.
+        # The tag is the anchor read from Cargo.toml; the commit comes from what Nix
+        # fetched for that input. A Cargo.toml with no single such tag (a leftover rev
+        # pin, or two different tags) fails here rather than silently picking one.
+        belayTagsOf = text:
+          lib.unique (
+            builtins.filter lib.isString (
+              map (
+                line:
+                let m = builtins.match ''.*git = "https://github.com/jeffutter/belay", tag = "(v[0-9]+\.[0-9]+\.[0-9]+)".*'' line;
+                in if m != null then builtins.head m else null
+              )
+              (lib.splitString "\n" text)
             )
-            (lib.splitString "\n" (builtins.readFile ./Cargo.toml));
-        belayRevs = lib.unique (builtins.filter lib.isList belayRevMatches);
-        belayRev =
-          if builtins.length belayRevs == 1 then builtins.head (builtins.head belayRevs) else null;
+          );
+        belayTagList = belayTagsOf (builtins.readFile ./Cargo.toml);
+        belayTag =
+          if builtins.length belayTagList == 1 then builtins.head belayTagList else null;
 
         belayPinCheck = pkgs.runCommand "cairn-belay-pin-check" { } ''
           set -eu
@@ -200,36 +203,38 @@
             [ "$got" = "$2" ] || fail "$1: wanted $2 line(s) matching '$3', found $got"
           }
 
-          REV=${builtins.toJSON belayRev}
-          [ "$REV" != null ] || fail "Cargo.toml does not name exactly one belay rev"
-          echo "checking belay pins against $REV"
+          TAG=${builtins.toJSON belayTag}
+          COMMIT=${builtins.toJSON belay.rev}
+          [ "$TAG" != null ] || fail "Cargo.toml does not name exactly one belay tag"
+          echo "$COMMIT" | grep -qE '^[0-9a-f]{40}$' \
+            || fail "the belay flake input did not resolve to a commit (got '$COMMIT')"
+          echo "checking belay pins against $TAG ($COMMIT)"
 
-          # Cargo.toml: every belay dependency names $REV, so none can still track a
+          # Cargo.toml: every belay dependency names $TAG, so none can still track a
           # branch or repeat an earlier rev.
           direct=$( { grep -c '^belay-' ${./Cargo.toml} || true; } )
           [ "$direct" -ge 1 ] || fail "Cargo.toml names no belay dependency"
-          count_is ${./Cargo.toml} "$direct" "git = \"https://github.com/jeffutter/belay\", rev = \"$REV\""
+          count_is ${./Cargo.toml} "$direct" "git = \"https://github.com/jeffutter/belay\", tag = \"$TAG\""
 
-          # Cargo.lock: one source id for all of them, at $REV. Belay's crates depend on
-          # each other by path, so a second rev anywhere would resolve twice.
+          # Cargo.lock: one source id for all of them, tying what cargo compiled to
+          # what Nix fetched. Belay's crates depend on each other by path, so a second
+          # commit anywhere would resolve twice.
           locked=$( { grep -F -- 'github.com/jeffutter/belay' ${./Cargo.lock} || true; } | wc -l )
           [ "$locked" -ge 1 ] || fail "Cargo.lock names no belay crate"
           count_is ${./Cargo.lock} "$locked" \
-            "source = \"git+https://github.com/jeffutter/belay?rev=$REV#$REV\""
+            "source = \"git+https://github.com/jeffutter/belay?tag=$TAG#$COMMIT\""
 
-          # flake.nix: this input's url, and the revision Nix really fetched (a stale
-          # flake.lock shows up only in the second).
-          count_is ${./flake.nix} 1 "belay.url = \"github:jeffutter/belay/$REV\""
-          [ "${belay.rev}" = "$REV" ] \
-            || fail "flake.lock resolved belay to ${belay.rev}, but Cargo.toml pins $REV"
+          # flake.nix: this input's url names the same tag.
+          count_is ${./flake.nix} 1 "belay.url = \"github:jeffutter/belay/$TAG\""
 
-          # Reusable workflows: three refs, all at $REV.
-          count_is ${./.github/workflows/ci.yml} 1 ".github/workflows/rust-ci.yml@$REV"
-          count_is ${./.github/workflows/cd.yml} 1 ".github/workflows/rust-release.yml@$REV"
-          count_is ${./.github/workflows/audit.yml} 1 ".github/workflows/rust-audit.yml@$REV"
+          # Reusable workflows: three refs, all at $COMMIT.
+          count_is ${./.github/workflows/ci.yml} 1 ".github/workflows/rust-ci.yml@$COMMIT"
+          count_is ${./.github/workflows/cd.yml} 1 ".github/workflows/rust-release.yml@$COMMIT"
+          count_is ${./.github/workflows/audit.yml} 1 ".github/workflows/rust-audit.yml@$COMMIT"
 
           touch $out
         '';
+
 
         homeModuleCheck = pkgs.runCommand "cairn-home-module-check" { } ''
           set -eu
@@ -277,6 +282,33 @@
 
           touch $out
         '';
+        # Self-test for the tag extractor: proves belayTagsOf parses correctly
+        # without needing to break a pin site by hand.
+        belayPinTest =
+          let failures = lib.runTests {
+            extracts-tag = {
+              expr = belayTagsOf ''
+belay-core = { git = "https://github.com/jeffutter/belay", tag = "v0.1.1" }
+'';
+              expected = ["v0.1.1"];
+            };
+            ignores-rev = {
+              expr = belayTagsOf ''
+belay-core = { git = "https://github.com/jeffutter/belay", rev = "cf52bf1761b591659da332a501ea8db78ce52ed0" }
+'';
+              expected = [];
+            };
+            finds-two-tags = {
+              expr = builtins.length (belayTagsOf ''
+belay-core = { git = "https://github.com/jeffutter/belay", tag = "v0.1.0" }
+belay-cli = { git = "https://github.com/jeffutter/belay", tag = "v0.2.0" }
+'');
+              expected = 2;
+            };
+          };
+          in pkgs.runCommand "cairn-belay-pin-test" { }
+            (if failures == [] then ''touch $out''
+             else throw "belayTagsOf self-test failed: ${toString (map (f: f.name) failures)}");
       in
       {
         packages = {
@@ -288,7 +320,7 @@
         };
 
         checks = tool.checks // {
-          inherit herdr-mod homeModuleCheck belayPinCheck;
+          inherit herdr-mod homeModuleCheck belayPinCheck belayPinTest;
         };
 
         devShells.default = pkgs.mkShell ({

@@ -165,8 +165,8 @@ dependencies = [
 
 [[package]]
 name = "belay-cli"
-version = "0.1.0"
-source = "git+https://github.com/jeffutter/belay?rev=579eeeb976b2a877030ff222f532b9b39069811a#579eeeb976b2a877030ff222f532b9b39069811a"
+version = "0.1.1"
+source = "git+https://github.com/jeffutter/belay?tag=v0.1.1#cf52bf1761b591659da332a501ea8db78ce52ed0"
 dependencies = [
  "belay-core",
  "clap",
@@ -181,8 +181,8 @@ dependencies = [
 
 [[package]]
 name = "belay-core"
-version = "0.1.0"
-source = "git+https://github.com/jeffutter/belay?rev=579eeeb976b2a877030ff222f532b9b39069811a#579eeeb976b2a877030ff222f532b9b39069811a"
+version = "0.1.1"
+source = "git+https://github.com/jeffutter/belay?tag=v0.1.1#cf52bf1761b591659da332a501ea8db78ce52ed0"
 dependencies = [
  "belay-macros",
  "serde",
@@ -192,8 +192,8 @@ dependencies = [
 
 [[package]]
 name = "belay-discovery"
-version = "0.1.0"
-source = "git+https://github.com/jeffutter/belay?rev=579eeeb976b2a877030ff222f532b9b39069811a#579eeeb976b2a877030ff222f532b9b39069811a"
+version = "0.1.1"
+source = "git+https://github.com/jeffutter/belay?tag=v0.1.1#cf52bf1761b591659da332a501ea8db78ce52ed0"
 dependencies = [
  "belay-core",
  "serde",
@@ -204,8 +204,8 @@ dependencies = [
 
 [[package]]
 name = "belay-git"
-version = "0.1.0"
-source = "git+https://github.com/jeffutter/belay?rev=579eeeb976b2a877030ff222f532b9b39069811a#579eeeb976b2a877030ff222f532b9b39069811a"
+version = "0.1.1"
+source = "git+https://github.com/jeffutter/belay?tag=v0.1.1#cf52bf1761b591659da332a501ea8db78ce52ed0"
 dependencies = [
  "belay-core",
  "thiserror",
@@ -213,8 +213,8 @@ dependencies = [
 
 [[package]]
 name = "belay-macros"
-version = "0.1.0"
-source = "git+https://github.com/jeffutter/belay?rev=579eeeb976b2a877030ff222f532b9b39069811a#579eeeb976b2a877030ff222f532b9b39069811a"
+version = "0.1.1"
+source = "git+https://github.com/jeffutter/belay?tag=v0.1.1#cf52bf1761b591659da332a501ea8db78ce52ed0"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -224,8 +224,8 @@ dependencies = [
 
 [[package]]
 name = "belay-skill"
-version = "0.1.0"
-source = "git+https://github.com/jeffutter/belay?rev=579eeeb976b2a877030ff222f532b9b39069811a#579eeeb976b2a877030ff222f532b9b39069811a"
+version = "0.1.1"
+source = "git+https://github.com/jeffutter/belay?tag=v0.1.1#cf52bf1761b591659da332a501ea8db78ce52ed0"
 dependencies = [
  "belay-core",
  "clap",
@@ -238,8 +238,8 @@ dependencies = [
 
 [[package]]
 name = "belay-sqlite"
-version = "0.1.0"
-source = "git+https://github.com/jeffutter/belay?rev=579eeeb976b2a877030ff222f532b9b39069811a#579eeeb976b2a877030ff222f532b9b39069811a"
+version = "0.1.1"
+source = "git+https://github.com/jeffutter/belay?tag=v0.1.1#cf52bf1761b591659da332a501ea8db78ce52ed0"
 dependencies = [
  "belay-core",
  "rusqlite",
@@ -249,8 +249,8 @@ dependencies = [
 
 [[package]]
 name = "belay-test"
-version = "0.1.0"
-source = "git+https://github.com/jeffutter/belay?rev=579eeeb976b2a877030ff222f532b9b39069811a#579eeeb976b2a877030ff222f532b9b39069811a"
+version = "0.1.1"
+source = "git+https://github.com/jeffutter/belay?tag=v0.1.1#cf52bf1761b591659da332a501ea8db78ce52ed0"
 dependencies = [
  "belay-core",
  "rustix",

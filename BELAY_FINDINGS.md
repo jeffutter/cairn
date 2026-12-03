@@ -58,14 +58,13 @@ Findings 8 and 9 are review notes from CAI-29 and CAI-30 whose evidence is the c
 - **Tried**: depend on belay crates from Git.
 - **Expected**: a tag or release to pin.
 - **Happened**: `Cargo.toml` uses `git = , branch = "main"` for all belay crates, so a belay push changes cairn's build when `Cargo.lock` is refreshed. The unused-dependency warnings also appeared between CAI-22 and the tickets that used each crate.
-- **Suggested fix**: publish tagged releases of the belay crates. Done: the annotated tag `v0.1.0` exists in the
-  local clone and is on GitHub (`git ls-remote --tags origin` -> `refs/tags/v0.1.0` = 3c9b058, peeling to ce81bd9;
-  `gh api repos/jeffutter/belay/tags` lists `v0.1.0`), tagged 2026-12-02.
-- **Workaround** (the interim until CAI-59 switches the pins): `Cargo.toml` names an exact rev
-  (`rev = "579eeeb9..."`, `Cargo.toml:10-15` and `:47`) for all seven belay deps, and `belayPinCheck` in `flake.nix`
-  fails `nix flake check` unless `Cargo.lock`, the flake input (`flake.nix:19`) and the reusable-workflow refs name
-  that same revision. CAI-59 moves those four pin sites to `tag = "v0.1.0"`; ce81bd9 (the tag) is four commits
-  past the pin, so that switch is a real code bump, not a rename.
+- **Suggested fix**: publish tagged releases of the belay crates. Done: annotated tags `v0.1.0` and
+  `v0.1.1` are on GitHub (`gh api repos/jeffutter/belay/tags`).
+- **Shipped** (CAI-59): `Cargo.toml` names `tag = "v0.1.1"` for all seven belay deps
+  (`Cargo.toml:10-15` and `:44`), the flake input uses `github:jeffutter/belay/v0.1.1`
+  (`flake.nix:19`), the three reusable-workflow refs name the commit `cf52bf17...` that
+  the tag resolves to, and `belayPinCheck` in `flake.nix` fails `nix flake check` unless
+  all four pin sites agree.
 
 ### Finding 6: error format follows the stdout format
 
