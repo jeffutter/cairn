@@ -4614,10 +4614,29 @@ mod usage {
             assert_help_on_stdout(
                 &args,
                 "Comments and Threads",
-                "Usage: cairn comment [COMMAND]",
+                "Usage: cairn comment [OPTIONS] [COMMAND]",
                 "resolve",
             );
         }
+    }
+
+    #[test]
+    fn bare_group_stdout_matches_help_flag() {
+        // Regression guard for CAI-58: bare `cairn comment` must print the same
+        // bytes as `cairn comment --help`, including all seven global flags.
+        let bare = run(&["comment"]);
+        let help = run(&["comment", "--help"]);
+        assert_exit(&bare, Category::Usage.exit());
+        assert_eq!(
+            String::from_utf8_lossy(&bare.stdout).as_ref(),
+            String::from_utf8_lossy(&help.stdout).as_ref(),
+            "bare `cairn comment` stdout differs from `cairn comment --help`"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&bare.stderr),
+            "",
+            "stderr not empty"
+        );
     }
 
     #[test]

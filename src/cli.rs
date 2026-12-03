@@ -87,7 +87,8 @@ impl Cli {
         let cmd = match &self.command {
             None => <Self as clap::CommandFactory>::command(),
             Some(Command::Comment { action: None }) => {
-                let root = <Self as clap::CommandFactory>::command();
+                let mut root = <Self as clap::CommandFactory>::command();
+                root.build();
                 root.find_subcommand("comment")
                     .expect("cairn has a comment group")
                     .clone()
