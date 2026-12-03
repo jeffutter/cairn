@@ -201,19 +201,32 @@ mod roundtrip {
         );
     }
 
+    /// Run a command with the given streams replaced by pseudo-terminals and
+    /// rebuild a [`std::process::Output`] from the result.
+    ///
+    /// # Panics
+    ///
+    /// When no pseudo-terminal can be opened. A pipe in its place would make
+    /// every terminal check meaningless. This adds no new demand on the
+    /// environment: `tests/contract.rs` already opens pty streams through
+    /// `belay_test::check_binary`, so the suite needs ptys today.
+    fn in_terminals(c: std::process::Command, t: Terminals) -> std::process::Output {
+        let captured = run_in_terminals(c, t, Duration::from_secs(10)).unwrap();
+        std::process::Output {
+            status: captured.status,
+            stdout: captured.stdout,
+            stderr: captured.stderr,
+        }
+    }
+
     /// CAI-53: `cairn submit -` refuses standard input attached to a terminal,
     /// before reading any of it. The refusal is `TextCause::Terminal`, which
     /// categorizes as Usage (exit 2); see crates/belay-cli/src/text.rs.
     ///
-    /// Two failure modes for whoever reads this next:
-    /// - Where no pseudo-terminal can be opened, `run_in_terminals` panics
-    ///   ("cannot open a pseudo-terminal") rather than falling back to a pipe,
-    ///   because a pipe would make the check meaningless. This adds no new demand
-    ///   on the environment: tests/contract.rs already opens pty streams through
-    ///   `belay_test::check_binary`, so the suite needs ptys today.
-    /// - If the refusal ever regressed, cairn would block reading the input
-    ///   terminal until the timeout, `run_in_terminals` would return
-    ///   `ErrorKind::TimedOut`, and the unwrap below fails loudly with the reason.
+    /// If the refusal ever regressed, cairn would block reading the input
+    /// terminal until the timeout, `run_in_terminals` would return
+    /// `ErrorKind::TimedOut`, and the unwrap in `in_terminals` fails loudly
+    /// with the reason.
     #[test]
     fn submit_stdin_on_a_terminal_is_refused_before_it_is_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -224,20 +237,13 @@ mod roundtrip {
         // error body is captured verbatim. --kind and --name are required so the
         // child reaches the terminal branch instead of CAI-52's missing-flag
         // refusal, which is also Usage and also exits 2.
-        let captured = run_in_terminals(
+        let out = in_terminals(
             c,
             Terminals {
                 stdin: true,
                 ..Terminals::default()
             },
-            Duration::from_secs(10),
-        )
-        .unwrap();
-        let out = std::process::Output {
-            status: captured.status,
-            stdout: captured.stdout,
-            stderr: captured.stderr,
-        };
+        );
         assert_error(&out, Category::Usage);
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("terminal"),
@@ -245,6 +251,181 @@ mod roundtrip {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(!db.exists(), "a refused submit must not touch the database");
+    }
+
+    /// CAI-54 criterion 1: when stdout is a terminal, cairn renders results in
+    /// text form (the same bytes as `--text`). `check_binary`'s `text-control`
+    /// already proves a tty gives non-JSON for `list`; this test asserts cairn's
+    /// own bytes match the explicit flag's output. See docs/cli.md:43 rule 4.
+    #[test]
+    fn stdout_on_a_terminal_gives_the_text_form_of_a_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+
+        // Submit a document through a pipe so we get JSON back and can parse the id.
+        let md = dir.path().join("a.md");
+        std::fs::write(&md, "# A\n\ntext\n").unwrap();
+        let out = base(&db).arg("submit").arg(&md).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let id = json(&out.stdout)["id"].as_str().unwrap().to_string();
+
+        // `list` on a stdout pty must produce the same bytes as `list --text`.
+        let mut cmd = base(&db);
+        cmd.arg("list");
+        let pty_out = in_terminals(
+            cmd,
+            Terminals {
+                stdout: true,
+                ..Terminals::default()
+            },
+        );
+        assert_eq!(pty_out.status.code(), Some(0));
+        // Must not be JSON.
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&pty_out.stdout).is_err(),
+            "pty stdout parsed as JSON: {}",
+            String::from_utf8_lossy(&pty_out.stdout)
+        );
+        // First line starts with the header "ID".
+        let first_line = String::from_utf8_lossy(&pty_out.stdout)
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(first_line.starts_with("ID"), "first line: {first_line}");
+        // Byte-equal to `list --text` on the same database.
+        let text_out = base(&db).args(["list", "--text"]).output().unwrap();
+        assert_eq!(text_out.status.code(), Some(0));
+        assert_eq!(
+            pty_out.stdout, text_out.stdout,
+            "pty bytes differ from --text bytes"
+        );
+
+        // Now submit a second file on a pty stdout and assert the bare-ref form.
+        let md2 = dir.path().join("b.md");
+        std::fs::write(&md2, "# B\n\ntext\n").unwrap();
+        let mut cmd = base(&db);
+        cmd.arg("submit").arg(&md2);
+        let submit_pty = in_terminals(
+            cmd,
+            Terminals {
+                stdout: true,
+                ..Terminals::default()
+            },
+        );
+        assert_eq!(submit_pty.status.code(), Some(0));
+        let stdout_str = String::from_utf8(submit_pty.stdout).unwrap();
+        // Must be exactly `{id}@1\n` (bare-ref form, src/output.rs:94-96).
+        // Parse the id from the output itself to confirm it matches.
+        let ref_line = stdout_str.trim_end();
+        let (parsed_id, rev) = ref_line.rsplit_once('@').unwrap();
+        assert_eq!(rev, "1");
+        // The parsed id should be a new artifact (different from the first).
+        assert_ne!(parsed_id, id.as_str(), "second submit reused first id");
+        // Assert exact form: `{id}@1\n` where id is what cairn generated.
+        assert_eq!(
+            stdout_str,
+            format!("{parsed_id}@1\n"),
+            "submit on pty stdout is not bare-ref form"
+        );
+    }
+
+    /// CAI-54 criterion 2: when both stdin and stdout are terminals, belay
+    /// resolves the caller to the human role (`reviewer` for cairn), and cairn
+    /// stores that role and author in every Revision and Comment row.
+    ///
+    /// Boundary: belay owns who counts as a caller
+    /// (`belay-core/tests/contract.rs:153` covers one tty only) and
+    /// `check_binary`'s `role_format` covers role against format precedence
+    /// (`belay-test/src/lib.rs:117-152`). This test only checks where the
+    /// resolved role lands in cairn's stored rows. No flag/env/marker-beats-
+    /// terminal case is added here (CAI-47 boundary).
+    #[test]
+    fn both_streams_on_terminals_are_stored_as_the_reviewer_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+
+        // Submit a file (path, not `-`) with both stdin and stdout as terminals.
+        let md = dir.path().join("a.md");
+        std::fs::write(&md, "# A\n\ntext\n").unwrap();
+        let mut cmd = base(&db);
+        cmd.arg("submit").arg(&md);
+        let out = in_terminals(
+            cmd,
+            Terminals {
+                stdin: true,
+                stdout: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Parse the id from the text ref form `{id}@1`.
+        let stdout_str = String::from_utf8(out.stdout).unwrap();
+        let (id, _) = stdout_str.trim_end().rsplit_once('@').unwrap();
+
+        // Add a comment with the same terminals.
+        let mut cmd = base(&db);
+        cmd.args(["comment", "add", id, "on a terminal"]);
+        let out = in_terminals(
+            cmd,
+            Terminals {
+                stdin: true,
+                stdout: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Control: submit another file through a pipe.
+        let md2 = dir.path().join("c.md");
+        std::fs::write(&md2, "# C\n\ntext\n").unwrap();
+        let out = base(&db).arg("submit").arg(&md2).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+
+        // Assert stored attribution.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT author, role FROM revisions ORDER BY rowid")
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("reviewer".into(), "reviewer".into()),
+                ("agent".into(), "agent".into()),
+            ],
+            "revisions table attribution"
+        );
+
+        let mut stmt = conn
+            .prepare("SELECT author, role FROM comments ORDER BY rowid")
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![("reviewer".into(), "reviewer".into())],
+            "comments table attribution"
+        );
     }
 
     #[test]
@@ -3737,6 +3918,9 @@ mod output_format {
         }
     }
 
+    // See also: `stdout_on_a_terminal_gives_the_text_form_of_a_result` and
+    // `both_streams_on_terminals_are_stored_as_the_reviewer_side` in `mod roundtrip`,
+    // which cover the terminal branch (CAI-54).
     #[test]
     fn json_is_the_default_when_stdout_is_captured() {
         let dir = tempfile::tempdir().unwrap();
