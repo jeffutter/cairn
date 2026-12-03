@@ -63,7 +63,7 @@ A write carrying an `Origin` header other than the request's own `Host` is a 403
 
 ## Errors
 
-RFC 9457 `application/problem+json` with a stable `code` shared with the CLI's JSON stderr (one error enum in core). The `detail` field carries the same message text the CLI prints on stderr, including the full cause chain joined with `": "`, built by belay's `ErrorBody::new`; the server is loopback-only, so this reveals nothing the CLI does not already print.
+RFC 9457 `application/problem+json` with a stable `code` shared with the CLI's JSON stderr (one error enum in core). The `detail` field carries the same message text the CLI prints on stderr, including the full cause chain joined with `": "`, built by belay's `ErrorBody::new`; `serve --bind` on a non-loopback address ([serve](cli.md#serve)) puts that text in front of every caller that can reach the port, with no authentication; use the default bind when the machine is shared.
 
 | CLI exit | HTTP |
 | --- | --- |

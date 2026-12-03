@@ -65,7 +65,8 @@ pub struct Problem {
     pub title: String,
     pub status: u16,
     /// The full cause-chain message the CLI prints on stderr for the same
-    /// failure, joined with `": "` by belay's `ErrorBody::new`.
+    /// failure, joined with `": "` by belay's `ErrorBody::new`. A non-loopback
+    /// `--bind` exposes this text to every caller that can reach the port.
     pub detail: String,
     /// Stable identifier shared with the CLI: `usage`, `not_found`,
     /// `invalid`, `refused`, `conflict`, `failure`,

@@ -3374,6 +3374,66 @@ mod serve {
             "chain must survive: {detail}"
         );
     }
+
+    #[test]
+    fn serves_an_exposed_server_the_same_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+
+        // Initialize the database by submitting then deleting (schema exists, no rows).
+        let md = dir.path().join("init.md");
+        std::fs::write(&md, "# init\n").unwrap();
+        let out = client(&db, &["submit", md.to_str().unwrap()]);
+        assert!(
+            out.status.success(),
+            "submit failed: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let id: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let del = client(&db, &["delete", id["id"].as_str().unwrap(), "--yes"]);
+        assert!(del.status.success());
+
+        // Drop blobs so artifact::list fails with a real cause chain.
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute_batch("DROP TABLE blobs").unwrap();
+        raw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").ok();
+        drop(raw);
+
+        // CLI path: cairn --db <db> list --json prints error on stderr.
+        let out = client(&db, &["list", "--json"]);
+        assert!(!out.status.success());
+        let stderr: serde_json::Value =
+            serde_json::from_slice(&out.stderr).expect("stderr is json");
+        let cli_msg = stderr["error"]["message"].as_str().unwrap().to_string();
+
+        // API path: start server on a non-loopback bind, GET /api/v1/artifacts over TCP.
+        let mut server = Server::start(&db, &["--bind", "0.0.0.0", "--port", "0"]);
+        let ui_url = server.startup["ui"].as_str().unwrap();
+        let ui_port: u16 = ui_url.rsplit(':').next().unwrap().parse().unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", ui_port)).unwrap();
+        write!(
+            s,
+            "GET /api/v1/artifacts HTTP/1.1\r\nHost: 127.0.0.1:{ui_port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let _ = server.stop("-TERM");
+
+        // Extract the JSON body after the blank line separating headers from body.
+        let body = resp.split("\r\n\r\n").nth(1).expect("has body");
+        let v: serde_json::Value = serde_json::from_str(body).expect("body is json");
+        let detail = v["detail"].as_str().unwrap().to_string();
+
+        assert_eq!(
+            detail, cli_msg,
+            "exposed API detail must equal CLI stderr message"
+        );
+        assert!(
+            detail.contains("no such table"),
+            "chain must survive in exposed mode: {detail}"
+        );
+    }
 }
 
 mod doctor {
