@@ -254,6 +254,8 @@ pub fn resolve(conn: &Connection, text: &str) -> Result<Vec<ResolvedEmbed>, Erro
 }
 
 /// What `embeds` prints on the CLI and `GET /api/v1/artifacts/{id}/embeds` returns.
+#[derive(belay_core::Report)]
+#[report(done)]
 #[derive(Debug, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct EmbedList {
     pub embeds: Vec<ResolvedEmbed>,

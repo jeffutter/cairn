@@ -32,7 +32,7 @@ Role is attribution only: both roles may run every command, including `delete`.
 
 ## Output contract
 
-Every command's result is one typed value that is rendered as JSON or as text by belay (`belay_cli::Cli::emit` / `finish`); the result types implement belay's `Report` and `Render` in `src/output.rs`. The format is decided once per stream by `belay_core::decide`; first match wins:
+Every command's result is one typed value that is rendered as JSON or as text by belay (`belay_cli::Cli::emit` / `finish`); the result types derive `Report` where they are defined and implement `Render` in `src/output.rs`. The format is decided once per stream by `belay_core::decide`; first match wins:
 
 1. `--json` or `--text` (global; giving both exits 2).
 2. `CAIRN_FORMAT=json|text` (any other non-empty value exits 2).

@@ -27,6 +27,8 @@ pub struct SubmitInput {
     pub scope: Option<Scope>,
 }
 
+#[derive(belay_core::Report)]
+#[report(done)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ref {
     pub id: String,

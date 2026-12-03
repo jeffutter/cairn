@@ -210,6 +210,8 @@ pub fn outline(src: &str) -> Outline {
 }
 
 /// What `outline` prints on the CLI and `GET /api/v1/artifacts/{id}/outline` returns.
+#[derive(belay_core::Report)]
+#[report(done)]
 #[derive(Debug, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct Outline {
     pub sections: Vec<OutlineEntry>,

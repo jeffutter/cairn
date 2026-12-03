@@ -60,6 +60,8 @@ pub struct Thread {
     pub replies: Vec<Reply>,
 }
 
+#[derive(belay_core::Report)]
+#[report(done)]
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct Added {
     pub id: i64,
@@ -73,6 +75,8 @@ pub struct Added {
     pub highest_comment_id: i64,
 }
 
+#[derive(belay_core::Report)]
+#[report(done)]
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ThreadResult {
     pub thread: Thread,

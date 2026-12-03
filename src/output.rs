@@ -13,34 +13,6 @@ use crate::comments::{Added, CommentList, ThreadResult};
 use crate::embeds::EmbedList;
 use crate::sections::Outline;
 
-/// Implements `Report` (always done, no warnings) for results that need
-/// nothing else.
-macro_rules! plain_report {
-    ($($ty:ty),+ $(,)?) => {$(
-        impl Report for $ty {
-            fn status(&self) -> Outcome {
-                Outcome::Done
-            }
-
-            fn warnings(&self) -> &[Warning] {
-                &[]
-            }
-        }
-    )+};
-}
-
-plain_report!(
-    Ref,
-    Deleted,
-    Listing,
-    Files,
-    ServeStarted,
-    Outline,
-    EmbedList,
-    Added,
-    ThreadResult,
-);
-
 /// `comment list`, and how it ended: a `--wait` that timed out with nothing new
 /// still prints the list, but exits 7. JSON and text are the list's own.
 pub struct CommentsResult {
@@ -73,12 +45,16 @@ impl Render for CommentsResult {
 }
 
 /// `delete` result.
+#[derive(belay_core::Report)]
+#[report(done)]
 #[derive(Serialize)]
 pub struct Deleted {
     pub deleted: Vec<String>,
 }
 
 /// `list` result.
+#[derive(belay_core::Report)]
+#[report(done)]
 #[derive(Serialize)]
 pub struct Listing {
     pub artifacts: Vec<ListRow>,
@@ -93,12 +69,16 @@ pub struct FileEntry {
 }
 
 /// `get --out` result.
+#[derive(belay_core::Report)]
+#[report(done)]
 #[derive(Serialize)]
 pub struct Files {
     pub files: Vec<FileEntry>,
 }
 
 /// What `serve` prints once both ports are bound.
+#[derive(belay_core::Report)]
+#[report(done)]
 #[derive(Serialize)]
 pub struct ServeStarted {
     pub ui: String,
