@@ -121,6 +121,32 @@ pub fn open(path: &Path) -> Result<Connection, Error> {
     Ok(DATABASE.open(path)?)
 }
 
+/// Open for reading. Never creates, never migrates. `Ok(None)` means the file
+/// is not there yet, which callers answer as an empty store.
+pub fn open_read(path: &Path) -> Result<Option<Connection>, Error> {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(Error::Storage(format!(
+                "cannot access {}: {e}",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+    let conn = DATABASE.open_read_only(path)?;
+    let found = Database::schema_version(&conn)?;
+    let supported = DATABASE.migrations.len() as u32;
+    if found < supported {
+        return Err(Error::Storage(format!(
+            "database at {} is schema version {found}; cairn supports {supported}: \
+             run a write command or cairn serve to upgrade it",
+            path.display()
+        )));
+    }
+    Ok(Some(conn))
+}
+
 /// Run `f` in a `BEGIN IMMEDIATE` transaction. Every write goes through here.
 pub fn write_tx<T>(
     conn: &mut Connection,
@@ -249,6 +275,96 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(bl, 0, "unreferenced blob survived delete");
+    }
+
+    #[test]
+    fn open_read_existing_v4_returns_rows_and_refuses_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.db");
+        // Create a v4 database with one row.
+        {
+            let conn = open(&p).unwrap();
+            conn.execute(
+                "INSERT INTO artifacts VALUES ('a1','markdown',NULL,'n',NULL,NULL,NULL,'t','t')",
+                [],
+            )
+            .unwrap();
+        }
+        let before_bytes = std::fs::read(&p).unwrap();
+        let before_mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+
+        let conn = open_read(&p).unwrap().expect("file exists");
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        // A write must fail on a read-only connection.
+        let err = conn
+            .execute(
+                "INSERT INTO artifacts VALUES ('x','markdown',NULL,'x',NULL,NULL,NULL,'t','t')",
+                [],
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("readonly") || format!("{err}").contains("attempt to write"),
+            "expected readonly error, got: {err}"
+        );
+        drop(conn);
+        // File bytes and mtime unchanged.
+        assert_eq!(std::fs::read(&p).unwrap(), before_bytes);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().modified().unwrap(),
+            before_mtime
+        );
+    }
+
+    #[test]
+    fn open_read_missing_path_is_none_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("nope.db");
+        let result = open_read(&p).unwrap();
+        assert!(result.is_none());
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn open_read_under_regular_file_is_storage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        let p = blocker.join("inner.db");
+        let err = open_read(&p).unwrap_err();
+        assert!(
+            matches!(&err, Error::Storage(msg) if msg.contains("cannot access")),
+            "expected Storage error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn open_read_behind_schema_errors_naming_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v3.db");
+        {
+            let conn = Connection::open(&p).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch(SCHEMA_V3).unwrap();
+            conn.execute_batch("PRAGMA user_version = 3;").unwrap();
+        }
+        let err = open_read(&p).unwrap_err();
+        match &err {
+            Error::Storage(msg) => {
+                assert!(msg.contains("version 3"), "missing found version: {msg}");
+                assert!(
+                    msg.contains("supports 4"),
+                    "missing supported version: {msg}"
+                );
+            }
+            other => panic!("expected Storage, got: {other:?}"),
+        }
+        // user_version still 3.
+        let raw = Connection::open(&p).unwrap();
+        assert_eq!(pragma(&raw, "user_version"), "3");
     }
 
     #[test]

@@ -416,7 +416,10 @@ enum Found {
 }
 
 fn lookup(db_path: &Path, id: &str, rev: i64, path: &str) -> Result<Option<Found>, Error> {
-    let conn = db::open(db_path)?;
+    let conn = match db::open_read(db_path)? {
+        Some(conn) => conn,
+        None => return Ok(None),
+    };
     let Some(kind) = artifact::kind_of(&conn, id)? else {
         return Ok(None);
     };
@@ -514,7 +517,10 @@ async fn try_range(
     let id_owned = id.to_string();
     let path_owned = path.to_string();
     let result = tokio::task::spawn_blocking(move || {
-        let conn = db::open(&db_path).ok()?;
+        let conn = match db::open_read(&db_path).ok()? {
+            Some(conn) => conn,
+            None => return None,
+        };
         let kind_opt = artifact::kind_of(&conn, &id_owned).ok()?;
         let kind = kind_opt?;
         match kind {
@@ -568,7 +574,10 @@ async fn try_range(
     let db_path2 = s.db_path.clone();
     let sha256_clone = sha256.clone();
     let bytes = tokio::task::spawn_blocking(move || {
-        let conn = db::open(&db_path2).ok()?;
+        let conn = match db::open_read(&db_path2).ok()? {
+            Some(conn) => conn,
+            None => return None,
+        };
         artifact::read_blob_slice(&conn, &sha256_clone, start, len).ok()
     })
     .await

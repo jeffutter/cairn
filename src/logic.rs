@@ -263,6 +263,11 @@ pub struct ListArgs {
     pub project_root: Option<String>,
 }
 
+/// The error for a named artifact id when the database is absent.
+fn absent_artifact(id: &str) -> Error {
+    Error::NotFound(format!("no artifact {id}"))
+}
+
 pub fn list(c: &Ctx, a: ListArgs) -> Result<Vec<artifact::ListRow>, Error> {
     let ctx = c.ctx;
     let older_than_secs = a
@@ -294,7 +299,10 @@ pub fn list(c: &Ctx, a: ListArgs) -> Result<Vec<artifact::ListRow>, Error> {
             &c.cwd,
         ),
     };
-    let conn = db::open(&ctx.db_path)?;
+    let conn = match db::open_read(&ctx.db_path)? {
+        Some(conn) => conn,
+        None => return Ok(Vec::new()),
+    };
     artifact::list(&conn, &filter)
 }
 
@@ -315,14 +323,20 @@ pub fn delete(c: &Ctx, ids: &[String], yes: bool) -> Result<Vec<String>, Error> 
 
 pub fn outline(c: &Ctx, target: &str) -> Result<sections::Outline, Error> {
     let (id, rev) = artifact::parse_target(target)?;
-    let conn = db::open(&c.ctx.db_path)?;
+    let conn = match db::open_read(&c.ctx.db_path)? {
+        Some(conn) => conn,
+        None => return Err(absent_artifact(&id)),
+    };
     let text = artifact::markdown_text(&conn, &id, rev)?;
     Ok(sections::outline(&text))
 }
 
 pub fn embeds(c: &Ctx, target: &str) -> Result<embeds::EmbedList, Error> {
     let (id, rev) = artifact::parse_target(target)?;
-    let conn = db::open(&c.ctx.db_path)?;
+    let conn = match db::open_read(&c.ctx.db_path)? {
+        Some(conn) => conn,
+        None => return Err(absent_artifact(&id)),
+    };
     let text = artifact::markdown_text(&conn, &id, rev)?;
     Ok(embeds::EmbedList {
         embeds: embeds::resolve(&conn, &text)?,
@@ -344,7 +358,10 @@ pub fn get(
     render: bool,
 ) -> Result<GetOutput, Error> {
     let (id, rev) = artifact::parse_target(target)?;
-    let conn = db::open(&c.ctx.db_path)?;
+    let conn = match db::open_read(&c.ctx.db_path)? {
+        Some(conn) => conn,
+        None => return Err(absent_artifact(&id)),
+    };
     if render {
         if artifact::kind_of(&conn, &id)? != Some(kind::Kind::Diagram) {
             return Err(Error::Usage("--render is for diagram Artifacts".into()));
@@ -489,7 +506,18 @@ pub fn comment_query(c: &Ctx, a: CommentListArgs) -> Result<comments::ListQuery,
 
 pub fn comment_list(c: &Ctx, a: CommentListArgs) -> Result<comments::CommentList, Error> {
     let q = comment_query(c, a)?;
-    let conn = db::open(&c.ctx.db_path)?;
+    let conn = match db::open_read(&c.ctx.db_path)? {
+        Some(conn) => conn,
+        None => {
+            if let Some(ref id) = q.artifact {
+                return Err(absent_artifact(id));
+            }
+            return Ok(comments::CommentList {
+                threads: vec![],
+                highest_comment_id: 0,
+            });
+        }
+    };
     comments::list(&conn, c.ctx, &q)
 }
 
@@ -511,13 +539,30 @@ pub async fn comment_wait(
     let deadline = Instant::now().checked_add(timeout);
     let poll = Duration::from_millis(comments::WAIT_POLL_MS);
     let baseline = {
-        let conn = db::open(&c.ctx.db_path)?;
-        comments::wait_baseline(&conn, &q)?
+        match db::open_read(&c.ctx.db_path)? {
+            Some(conn) => comments::wait_baseline(&conn, &q)?,
+            None => {
+                if let Some(ref id) = q.artifact {
+                    return Err(absent_artifact(id));
+                }
+                q.since.unwrap_or(0)
+            }
+        }
     };
     loop {
         let current = {
-            let conn = db::open(&c.ctx.db_path)?;
-            comments::poll_newer(&conn, c.ctx, &q, baseline, exclude_own)?
+            match db::open_read(&c.ctx.db_path)? {
+                Some(conn) => comments::poll_newer(&conn, c.ctx, &q, baseline, exclude_own)?,
+                None => {
+                    if let Some(ref id) = q.artifact {
+                        return Err(absent_artifact(id));
+                    }
+                    comments::CommentList {
+                        threads: vec![],
+                        highest_comment_id: 0,
+                    }
+                }
+            }
         };
         if !current.threads.is_empty() {
             return Ok(comments::WaitOutcome::Ready(current));

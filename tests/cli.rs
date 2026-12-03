@@ -3029,13 +3029,18 @@ mod serve {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
 
-        // Initialize the database by running a successful command.
-        let init = client(&db, &["list", "--json"]);
+        // Initialize the database by submitting then deleting (schema exists, no rows).
+        let md = dir.path().join("init.md");
+        std::fs::write(&md, "# init\n").unwrap();
+        let out = client(&db, &["submit", md.to_str().unwrap()]);
         assert!(
-            init.status.success(),
-            "init failed: {:?}",
-            String::from_utf8_lossy(&init.stderr)
+            out.status.success(),
+            "submit failed: {:?}",
+            String::from_utf8_lossy(&out.stderr)
         );
+        let id: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let del = client(&db, &["delete", id["id"].as_str().unwrap(), "--yes"]);
+        assert!(del.status.success());
 
         // Drop blobs so artifact::list fails with a real cause chain.
         let raw = rusqlite::Connection::open(&db).unwrap();
@@ -3221,6 +3226,170 @@ mod doctor {
         .unwrap();
         assert!(d.scope.is_none(), "empty cwd must omit the scope part");
         assert!(d.database.is_some());
+    }
+}
+
+mod read_only {
+    use super::cairn;
+    use std::path::Path;
+
+    fn base(db: &Path) -> std::process::Command {
+        let mut c = cairn();
+        c.arg("--db").arg(db);
+        c
+    }
+
+    fn json(b: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(b).unwrap()
+    }
+
+    #[test]
+    fn list_json_on_fresh_db_exits_zero_empty_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let out = base(&db).args(["list", "--json"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["artifacts"].as_array().unwrap().len(), 0);
+        assert!(!db.exists(), "list created the database file");
+    }
+
+    #[test]
+    fn get_on_missing_db_exits_three_not_found_file_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let out = base(&db).args(["get", "abc123"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let v = json(&out.stderr);
+        assert_eq!(v["error"]["code"], "not_found");
+        assert!(v["error"]["message"].as_str().unwrap().contains("abc123"));
+        assert!(!db.exists(), "get created the database file");
+    }
+
+    #[test]
+    fn outline_on_missing_db_exits_three_file_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let out = base(&db).args(["outline", "nosuch"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(!db.exists(), "outline created the database file");
+    }
+
+    #[test]
+    fn comment_list_on_missing_db_is_empty_file_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let out = base(&db)
+            .args(["comment", "list", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let v = json(&out.stdout);
+        assert_eq!(v["threads"].as_array().unwrap().len(), 0);
+        assert_eq!(v["highest_comment_id"], 0);
+        assert!(!db.exists(), "comment list created the database file");
+    }
+
+    #[test]
+    fn comment_list_wait_timeout_on_missing_db_exits_seven_file_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let out = base(&db)
+            .args(["comment", "list", "--wait", "--timeout", "1", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
+        assert!(!db.exists(), "comment wait created the database file");
+    }
+
+    #[test]
+    fn read_against_stale_v3_exits_eight_names_versions_user_version_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("v3.db");
+        // Create a v3 database.
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE artifacts (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL CHECK (kind IN ('markdown','html','image','diagram')),
+                    format TEXT CHECK (format IS NULL OR format IN ('mermaid','svg')),
+                    name TEXT NOT NULL,
+                    project_name TEXT,
+                    project_root TEXT,
+                    worktree TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE revisions (
+                    artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+                    number INTEGER NOT NULL,
+                    author TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK (role IN ('agent','reviewer')),
+                    session TEXT,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (artifact_id, number)
+                );
+                CREATE TABLE blobs (sha256 TEXT PRIMARY KEY, bytes BLOB NOT NULL);
+                CREATE TABLE revision_files (
+                    artifact_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL REFERENCES blobs(sha256),
+                    PRIMARY KEY (artifact_id, revision, path),
+                    FOREIGN KEY (artifact_id, revision) REFERENCES revisions(artifact_id, number) ON DELETE CASCADE
+                );
+                CREATE TABLE comments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    artifact_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    parent_id INTEGER REFERENCES comments(id) ON DELETE CASCADE,
+                    author TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK (role IN ('agent','reviewer')),
+                    session TEXT,
+                    body TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    line_start INTEGER,
+                    line_end INTEGER,
+                    quoted_text TEXT,
+                    section_path TEXT,
+                    status TEXT CHECK (status IS NULL OR status IN ('open','resolved')),
+                    FOREIGN KEY (artifact_id, revision) REFERENCES revisions(artifact_id, number) ON DELETE CASCADE
+                );
+                CREATE INDEX comments_artifact ON comments(artifact_id, id);
+                CREATE INDEX comments_parent ON comments(parent_id);
+                CREATE TABLE embeds (
+                    artifact_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    target_id TEXT NOT NULL,
+                    target_revision INTEGER NOT NULL,
+                    pinned INTEGER NOT NULL,
+                    PRIMARY KEY (artifact_id, revision, ordinal),
+                    FOREIGN KEY (artifact_id, revision) REFERENCES revisions(artifact_id, number) ON DELETE CASCADE
+                );
+                PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let out = base(&db).args(["list", "--json"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(8), "{out:?}");
+        let v = json(&out.stderr);
+        assert_eq!(v["error"]["code"], "storage");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("version 3"), "missing found version: {msg}");
+        assert!(
+            msg.contains("supports 4"),
+            "missing supported version: {msg}"
+        );
+        // user_version still 3.
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        let uv: i64 = raw
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, 3);
     }
 }
 

@@ -130,6 +130,30 @@ where
     }
 }
 
+/// Like [`blocking`] but opens read-only. The server write-opens the database
+/// at startup, so a missing file here means it vanished while serving.
+async fn blocking_read<T, F>(db_path: &Path, f: F) -> Result<T, Failure>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> Result<Option<T>, Error> + Send + 'static,
+{
+    let db_path = db_path.to_path_buf();
+    let r = tokio::task::spawn_blocking(move || {
+        let conn = db::open_read(&db_path)?
+            .ok_or_else(|| Error::Storage(format!("database at {} vanished", db_path.display())))?;
+        f(&conn)
+    })
+    .await;
+    match r {
+        Ok(Ok(Some(v))) => Ok(v),
+        Ok(Ok(None)) | Ok(Err(Error::NotFound(_))) => Err((StatusCode::NOT_FOUND, "not found")),
+        Ok(Err(Error::Usage(_) | Error::Rejected(_))) => {
+            Err((StatusCode::BAD_REQUEST, "bad request"))
+        }
+        _ => Err((StatusCode::INTERNAL_SERVER_ERROR, "server error")),
+    }
+}
+
 fn html_response(m: Markup) -> Response {
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], m).into_response()
 }
@@ -408,7 +432,7 @@ async fn list_page(
         Some(Err(_)) => return plain(StatusCode::BAD_REQUEST, "bad kind"),
     };
     let (proj, k) = (project.clone(), kind);
-    let view = match blocking(&s.db_path, move |c| {
+    let view = match blocking_read(&s.db_path, move |c| {
         list_view(c, proj.as_deref(), k).map(Some)
     })
     .await
@@ -758,7 +782,8 @@ async fn artifact_page(
     }
     let ctx = reviewer_ctx(&s.db_path, &s.reviewer);
     let origin = o.content;
-    let page = match blocking(&s.db_path, move |c| load_page(&ctx, c, &origin, &id, rev)).await {
+    let page = match blocking_read(&s.db_path, move |c| load_page(&ctx, c, &origin, &id, rev)).await
+    {
         Ok(p) => p,
         Err(r) => return r.into_response(),
     };
@@ -800,7 +825,7 @@ async fn live_fragment(
     };
     let ctx = reviewer_ctx(&s.db_path, &s.reviewer);
     let origin = o.content;
-    let r = blocking(&s.db_path, move |c| {
+    let r = blocking_read(&s.db_path, move |c| {
         let Some(viewing) = viewing_rev(c, &id, rev)? else {
             return Ok(None);
         };

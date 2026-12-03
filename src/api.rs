@@ -215,6 +215,24 @@ where
         .map_err(ApiError)
 }
 
+/// Like [`run`] but opens read-only. The server write-opens the database at
+/// startup, so `None` here means the file vanished while serving.
+async fn run_read<T, F>(s: &ApiState, f: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
+{
+    let db_path = s.db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = db::open_read(&db_path)?
+            .ok_or_else(|| Error::Storage(format!("database at {} vanished", db_path.display())))?;
+        f(&conn)
+    })
+    .await
+    .map_err(|e| Error::Failure(format!("request task failed: {e}")))?
+    .map_err(ApiError)
+}
+
 fn json<T: Serialize>(v: &T) -> Response {
     json_status(StatusCode::OK, v)
 }
@@ -361,7 +379,7 @@ async fn list_artifacts(
     Q(p): Q<ListParams>,
 ) -> Result<Response, ApiError> {
     let filter = p.filter()?;
-    let rows = run(&s, move |c| artifact::list(c, &filter)).await?;
+    let rows = run_read(&s, move |c| artifact::list(c, &filter)).await?;
     Ok(json(&artifact::ArtifactList { items: rows }))
 }
 
@@ -372,7 +390,9 @@ async fn list_artifacts(
 )]
 async fn get_artifact(State(s): State<ApiState>, P(id): P<String>) -> Result<Response, ApiError> {
     let id = bare_id(&id)?.to_string();
-    Ok(json(&run(&s, move |c| artifact::detail(c, &id)).await?))
+    Ok(json(
+        &run_read(&s, move |c| artifact::detail(c, &id)).await?,
+    ))
 }
 
 /// Every Revision of an Artifact, oldest first.
@@ -382,7 +402,9 @@ async fn get_artifact(State(s): State<ApiState>, P(id): P<String>) -> Result<Res
 )]
 async fn list_revisions(State(s): State<ApiState>, P(id): P<String>) -> Result<Response, ApiError> {
     let id = bare_id(&id)?.to_string();
-    Ok(json(&run(&s, move |c| artifact::revisions(c, &id)).await?))
+    Ok(json(
+        &run_read(&s, move |c| artifact::revisions(c, &id)).await?,
+    ))
 }
 
 /// One Revision as a file manifest.
@@ -398,7 +420,7 @@ async fn get_revision(
     let id = bare_id(&id)?.to_string();
     let n = revision_number(&n)?;
     Ok(json(
-        &run(&s, move |c| artifact::manifest(c, &id, n)).await?,
+        &run_read(&s, move |c| artifact::manifest(c, &id, n)).await?,
     ))
 }
 
@@ -451,7 +473,7 @@ async fn get_file(
 ) -> Result<Response, ApiError> {
     let id = bare_id(&id)?.to_string();
     let n = revision_number(&n)?;
-    let (file, section) = run(&s, move |c| {
+    let (file, section) = run_read(&s, move |c| {
         // Exact match on the stored path: a request path never reaches the
         // filesystem.
         let file = artifact::get_file(c, &id, n, &path)?
@@ -509,7 +531,7 @@ async fn get_outline(
     if let Some(n) = q.revision {
         revision_number(&n.to_string())?;
     }
-    let outline = run(&s, move |c| {
+    let outline = run_read(&s, move |c| {
         Ok(sections::outline(&artifact::markdown_text(
             c, &id, q.revision,
         )?))
@@ -533,7 +555,7 @@ async fn get_embeds(
     if let Some(n) = q.revision {
         revision_number(&n.to_string())?;
     }
-    let list = run(&s, move |c| {
+    let list = run_read(&s, move |c| {
         let text = artifact::markdown_text(c, &id, q.revision)?;
         Ok(crate::embeds::EmbedList {
             embeds: crate::embeds::resolve(c, &text)?,
@@ -605,7 +627,7 @@ async fn list_comments(
         scope: ScopeFilter::unscoped(),
     };
     let Some(secs) = wait else {
-        let list = run(&s, move |c| comments::list(c, &ctx, &query())).await?;
+        let list = run_read(&s, move |c| comments::list(c, &ctx, &query())).await?;
         return Ok(json(&list));
     };
     // The wait is an async loop of short blocking checks rather than one
@@ -615,10 +637,10 @@ async fn list_comments(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
     let ctx = std::sync::Arc::new(ctx);
     let (c1, q1) = (ctx.clone(), query.clone());
-    let baseline = run(&s, move |c| comments::wait_baseline(c, &q1())).await?;
+    let baseline = run_read(&s, move |c| comments::wait_baseline(c, &q1())).await?;
     loop {
         let (c2, q2) = (c1.clone(), query.clone());
-        let list = run(&s, move |c| {
+        let list = run_read(&s, move |c| {
             comments::poll_newer(c, &c2, &q2(), baseline, false)
         })
         .await?;

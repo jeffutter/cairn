@@ -2,6 +2,8 @@
 
 One binary, flat verbs for Artifacts plus a `comment` group. Every command except `serve` and `skill` opens sqlite directly through the core ([architecture.md](architecture.md)). Data rules (ids, Sections, limits, scoping) are in [data-model.md](data-model.md).
 
+**Read and write commands.** A write command (`submit`, `edit`, `delete`, `comment add`, `comment resolve`, `comment reopen`) or `cairn serve` creates the database directory and schema on first use. Read-only commands (`list`, `get`, `outline`, `embeds`, `comment list`, `status`, `doctor`, `view`) never create or migrate the database: a missing file reads as an empty store (exit 0 for collections, exit 3 for a named id), and a stale one is refused with exit 8 and a storage error naming both versions.
+
 ```
 cairn submit <path|dir|->      cairn comment add <id>[@rev] <body|->
 cairn get <id>[@rev]           cairn comment list [<id>]
@@ -138,7 +140,7 @@ Filters: `--kind`, `--session`, `--mine`, `--open` (only Artifacts with an open 
 
 ### doctor
 
-`doctor` reports how this call resolved its own setup, as belay's `Diagnostics`: the caller's role with why it was chosen, the output format with why, the database (path, schema version against the supported version, or a problem such as `missing`), the git scope of the cwd, and the server state. Two flattened tool fields carry the cairn version and the resolved database path. It never creates or migrates the database: a missing file shows `problem: missing` and stays absent. Unlike `status` it exits 0 when no server runs (it reports `not running` instead). The `scope` line is the git scope of the cwd, so `--project` changes what a command sees without changing that line.
+`doctor` reports how this call resolved its own setup, as belay's `Diagnostics`: the caller's role with why it was chosen, the output format with why, the database (path, schema version against the supported version, or a problem such as `missing`), the git scope of the cwd, and the server state. Two flattened tool fields carry the cairn version and the resolved database path. A missing file shows `problem: missing` and stays absent (this is the general read behavior described above). Unlike `status` it exits 0 when no server runs (it reports `not running` instead). The `scope` line is the git scope of the cwd, so `--project` changes what a command sees without changing that line.
 
 ### skill
 
