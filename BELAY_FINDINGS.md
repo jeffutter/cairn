@@ -137,6 +137,14 @@ and 9 are review notes from CAI-29 and CAI-30 whose evidence is the commit messa
 - **Suggested fix**: none in belay. Open baseline copies only, or use `immutable=1`.
 - **Workaround**: all runs used copies. The data file is byte identical.
 
+### Finding 17: ScopeReport cannot show a Project cairn resolved from --project
+
+- **Tried**: building `cairn doctor` on belay's `Diagnostics` (CAI-43).
+- **Expected**: the `scope` part to report the Project the call actually uses.
+- **Happened**: `belay_git::Scope::report` only carries what git detected in the cwd (`none`, `checkout` or `worktree`). It cannot hold a bare `--project <name>` selection, nor the root a `--project <path>` names, so cairn's doctor can only show the cwd's git scope; `--project` changes what a command sees without changing that line.
+- **Suggested fix**: let `ScopeReport` carry the selection the tool actually resolved, not only the git detection.
+- **Workaround**: `docs/cli.md` says which part is which, so a reader knows `scope` is the cwd's git scope.
+
 #### Behaviour changes, not findings
 
 - `CAIRN_AGENT` became `CAIRN_AUTHOR` (the leftover uses were fixed in CAI-36).

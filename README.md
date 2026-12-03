@@ -123,6 +123,7 @@ cairn comment list <id> --all        # include resolved threads
 cairn comment resolve <thread-id>
 cairn edit <id> plan.md --base 1 --addresses 12,14
 cairn delete <id> --yes
+cairn doctor                       # how cairn resolved role, format, database, scope, server
 ```
 
 Comments are posted with the `agent` role unless you pass `--role reviewer` or set `CAIRN_ROLE=reviewer`. Either role may run every command.

@@ -6,7 +6,7 @@ expression: text()
 name: cairn
 description: Submit documents, diagrams, images and html pages to cairn for human review, and read and answer the reviewer's Comments. Use when you want a human to review or comment on something you produced.
 cairn_version: 0.3.1
-hash: 10b53550b13d33ed780621204bf6b9c6dab1db9e58eee795e218e5ab858d1bb1
+hash: b92b2cb3572d7d0bb7c24543f3cb507a0f553bf6e91dd126d42ed2d416999b3a
 ---
 
 # cairn
@@ -154,6 +154,10 @@ Print the web UI URL of an Artifact (`abc123` or `abc123@2`), on the running ser
 ### `cairn status`
 
 Ask the running `cairn serve` for its URL and ports (exit 3 if none is running)
+
+### `cairn doctor`
+
+Report the setup this call resolved: role, format, database, scope, server
 
 ### `cairn outline <TARGET>`
 

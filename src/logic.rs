@@ -5,9 +5,11 @@
 //! already read, inside a `Source` or a resolved body) and hands the results
 //! to `output::emit`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use belay_cli::Source;
+use belay_core::{Caller, Diagnostics, Format, FormatReason, FormatReport, RoleReport};
 
 use crate::cli::Context;
 use crate::error::Error;
@@ -91,6 +93,54 @@ pub fn view(c: &Ctx, target: &str, url: Option<&str>, port: u16) -> Result<Strin
     Ok(match rev {
         Some(n) => format!("{base}/a/{id}@{n}"),
         None => format!("{base}/a/{id}"),
+    })
+}
+
+/// What this call resolved about its own setup, as belay's `Diagnostics`. Reads
+/// only: it neither creates nor migrates the database, and reports a missing one
+/// as `problem: missing`. `scope` is the git scope of the cwd, so `--project`
+/// changes what a call sees without changing that line (`BELAY_FINDINGS.md`
+/// Finding 17); an unreadable cwd leaves the part out entirely.
+pub fn doctor(
+    c: &Ctx,
+    caller: &Caller,
+    format: Format,
+    format_reason: FormatReason,
+) -> Result<Diagnostics, Error> {
+    // The adapter's `cwd` is empty when the cwd could not be read; skip git
+    // rather than run it on "", and let belay omit the part from both formats.
+    let scope = if c.cwd.as_os_str().is_empty() {
+        None
+    } else {
+        Some(belay_git::detect(&c.cwd)?.report())
+    };
+    // Tool fields beside the five parts; `database` is a reserved key, so the
+    // path is shown under `db` too. Values are JSON, so text shows them quoted.
+    let mut tool_fields = BTreeMap::new();
+    tool_fields.insert(
+        "version".to_owned(),
+        serde_json::json!(crate::cli::TOOL.version),
+    );
+    tool_fields.insert(
+        "db".to_owned(),
+        serde_json::json!(c.ctx.db_path.to_string_lossy()),
+    );
+    Ok(Diagnostics {
+        role: Some(RoleReport {
+            role: caller.role_label,
+            reason: caller.role_reason,
+        }),
+        format: Some(FormatReport {
+            format,
+            reason: format_reason,
+        }),
+        database: Some(db::DATABASE.report(&c.ctx.db_path)),
+        scope,
+        server: Some(belay_discovery::report::<control::Status>(
+            &c.ctx.db_path,
+            |s| s.ui.clone(),
+        )),
+        tool_fields,
     })
 }
 

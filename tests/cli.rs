@@ -2794,7 +2794,7 @@ mod serve {
             .port()
     }
 
-    fn serve_cmd(db: &std::path::Path) -> std::process::Command {
+    pub(super) fn serve_cmd(db: &std::path::Path) -> std::process::Command {
         let mut c = cairn();
         c.arg("--db").arg(db).arg("serve");
         c
@@ -2839,13 +2839,13 @@ mod serve {
     }
 
     /// A running `serve` and its startup line; killed if the test panics.
-    struct Server {
+    pub(super) struct Server {
         child: std::process::Child,
-        startup: serde_json::Value,
+        pub(super) startup: serde_json::Value,
     }
 
     impl Server {
-        fn start(db: &std::path::Path, args: &[&str]) -> Server {
+        pub(super) fn start(db: &std::path::Path, args: &[&str]) -> Server {
             let mut child = serve_cmd(db)
                 .args(args)
                 .stdout(Stdio::piped())
@@ -2859,7 +2859,7 @@ mod serve {
             Server { child, startup }
         }
 
-        fn stop(&mut self, signal: &str) -> std::process::ExitStatus {
+        pub(super) fn stop(&mut self, signal: &str) -> std::process::ExitStatus {
             let ok = std::process::Command::new("kill")
                 .args([signal, &self.child.id().to_string()])
                 .status()
@@ -2876,7 +2876,7 @@ mod serve {
         }
     }
 
-    fn client(db: &std::path::Path, args: &[&str]) -> std::process::Output {
+    pub(super) fn client(db: &std::path::Path, args: &[&str]) -> std::process::Output {
         let mut c = cairn();
         c.arg("--db").arg(db).args(args).output().unwrap()
     }
@@ -3077,6 +3077,153 @@ mod serve {
     }
 }
 
+mod doctor {
+    use super::cairn;
+    use super::serve::Server;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// cairn in a scratch dir outside any repo, with the identity, project and
+    /// git env cleared, so the parts do not depend on where `cargo test` runs.
+    fn base(db: &Path) -> Command {
+        let mut c = cairn();
+        for v in [
+            "CAIRN_ROLE",
+            "CAIRN_AUTHOR",
+            "CAIRN_SESSION",
+            "CLAUDE_CODE_SESSION_ID",
+            "CAIRN_DB",
+            "CAIRN_PROJECT",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+        ] {
+            c.env_remove(v);
+        }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the binary under test runs in a scratch dir outside any repo"
+        )]
+        c.current_dir(std::env::temp_dir());
+        c.arg("--db").arg(db);
+        c
+    }
+
+    fn doctor_json(db: &Path) -> serde_json::Value {
+        let out = base(db).arg("doctor").output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    // Criteria 1-3: the JSON form, outside any repo, against a database that was
+    // never created.
+    #[test]
+    fn json_form_outside_a_repo_with_no_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let v = doctor_json(&db);
+        assert!(v["role"]["reason"].is_object() || v["role"]["reason"].is_string());
+        assert!(!v["role"]["role"].is_null());
+        assert!(v["format"]["reason"].is_string());
+        assert_eq!(v["database"]["path"], *db.to_string_lossy());
+        assert!(v["database"]["schema_version"].is_null());
+        assert_eq!(v["database"]["problem"], "missing");
+        assert_eq!(v["scope"]["kind"], "none");
+        assert_eq!(v["server"]["state"], "not_running");
+        // Criterion 2: the flattened tool fields carry the version and the path.
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["db"], v["database"]["path"]);
+        // Doctor reads only: it must not create or migrate the database.
+        assert!(!db.exists(), "doctor created the database file");
+    }
+
+    #[test]
+    fn text_form_reports_every_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let out = base(&db).args(["doctor", "--text"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let t = String::from_utf8(out.stdout).unwrap();
+        for want in [
+            "role: ",
+            "format: ",
+            "database: ",
+            "scope: none",
+            "server: not running",
+            "version: \"",
+            "db: \"",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in:\n{t}");
+        }
+        assert!(!db.exists(), "doctor created the database file");
+    }
+
+    #[test]
+    fn an_existing_database_shows_its_schema_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let md = dir.path().join("a.md");
+        std::fs::write(&md, "# A\n").unwrap();
+        let o = base(&db)
+            .args(["submit", md.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        let v = doctor_json(&db);
+        assert_eq!(v["database"]["schema_version"], 4);
+        assert!(v["database"]["problem"].is_null());
+    }
+
+    #[test]
+    fn a_running_server_is_reported_with_its_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let mut server = Server::start(&db, &["--port", "0"]);
+        let v = doctor_json(&db);
+        assert_eq!(v["server"]["state"], "running");
+        assert_eq!(v["server"]["address"], server.startup["ui"]);
+        server.stop("-TERM");
+    }
+
+    // The empty-cwd branch cannot be reached through the CLI (belay falls back to
+    // the process cwd, which always resolves here), so exercise logic::doctor
+    // directly with an empty cwd and assert the scope part is omitted.
+    #[test]
+    fn an_unreadable_cwd_omits_the_scope_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let ctx = cairn::cli::Context {
+            role: cairn::cli::Role::Agent,
+            author: "agent".into(),
+            session: None,
+            session_explicit: None,
+            db_path: db.clone(),
+            project: None,
+        };
+        let c = cairn::logic::Ctx {
+            ctx: &ctx,
+            cwd: PathBuf::new(),
+        };
+        let caller = belay_core::Caller {
+            role: belay_core::Role::Agent,
+            role_label: "agent",
+            role_reason: belay_core::RoleReason::Default,
+            author: "agent".into(),
+            session: None,
+            session_explicit: false,
+        };
+        let d = cairn::logic::doctor(
+            &c,
+            &caller,
+            belay_core::Format::Json,
+            belay_core::FormatReason::Flag,
+        )
+        .unwrap();
+        assert!(d.scope.is_none(), "empty cwd must omit the scope part");
+        assert!(d.database.is_some());
+    }
+}
+
 mod view {
     use super::cairn;
 
@@ -3224,6 +3371,9 @@ mod output_format {
         );
         let t = both_ways(&db, &["list"]);
         assert!(t.starts_with("ID"), "{t}");
+
+        let t = both_ways(&db, &["doctor"]);
+        assert!(t.contains("role: ") && t.contains("database: "), "{t}");
 
         let t = both_ways(&db, &["comment", "add", &id, "hello"]);
         assert!(

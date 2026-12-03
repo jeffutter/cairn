@@ -84,6 +84,20 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
         })?;
         return Ok(Reply::new(status));
     }
+    if let Command::Doctor = command {
+        // Needs `bc` for the role reason and the format reason, both settled
+        // before dispatch; the pieces go to logic so it never reads the env.
+        let caller = bc
+            .caller()
+            .expect("TOOL.human_role is set, so belay resolves a caller");
+        let (format, format_reason) = bc.format();
+        return Ok(Reply::new(logic::doctor(
+            &logic::Ctx { ctx, cwd: cwd(bc) },
+            caller,
+            format,
+            format_reason,
+        )?));
+    }
     let c = logic::Ctx { ctx, cwd: cwd(bc) };
     let mut input = belay_cli::Input::stdin();
     Ok(match command {
@@ -162,7 +176,8 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
         Command::Comment { .. }
         | Command::Serve { .. }
         | Command::Skill { .. }
-        | Command::Status => {
+        | Command::Status
+        | Command::Doctor => {
             unreachable!("handled above")
         }
     })

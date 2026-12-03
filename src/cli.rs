@@ -223,6 +223,9 @@ pub enum Command {
     /// Ask the running `cairn serve` for its URL and ports (exit 3 if none is running)
     #[belay(reads)]
     Status,
+    /// Report the setup this call resolved: role, format, database, scope, server
+    #[belay(reads, needs_dir)]
+    Doctor,
     /// List a markdown Artifact's headings with their paths and sizes
     #[belay(reads)]
     Outline {
@@ -579,6 +582,7 @@ mod tests {
         }
         for p in [
             "status",
+            "doctor",
             "view",
             "list",
             "get",
@@ -605,6 +609,6 @@ mod tests {
             .map(|s| s.path.join(" "))
             .collect();
         dirs.sort();
-        assert_eq!(dirs, ["comment list", "list", "submit"]);
+        assert_eq!(dirs, ["comment list", "doctor", "list", "submit"]);
     }
 }

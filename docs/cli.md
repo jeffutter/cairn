@@ -11,6 +11,7 @@ cairn embeds <id>[@rev]        cairn serve
 cairn list                     cairn skill
 cairn delete <id>... --yes     cairn view <id>[@rev]
 cairn status
+cairn doctor
 ```
 
 ## Global flags
@@ -60,6 +61,7 @@ Text forms:
 | `comment list` | `highest_comment_id N`, then one line per Thread (`#id ref status author location [role]: first line`) with its replies indented below |
 | `serve` startup | `ui`, `content` and `reviewer` lines |
 | `status` | `ui` and `content` lines |
+| `doctor` | one line each for role, format, database, scope and server, then the version and db tool fields |
 
 ## Exit codes
 
@@ -133,6 +135,10 @@ Filters: `--kind`, `--session`, `--mine`, `--open` (only Artifacts with an open 
 ### status
 
 `status` asks the server running on this database where it is, over the control socket, and prints `{"ui": "http://127.0.0.1:51234", "content": "http://127.0.0.1:51235", "ui_port": 51234, "content_port": 51235, "version": "0.3.1", "pid": 4242}` (`version` and `pid` identify the server process; a server from before they existed omits them). The text form is the two `ui` and `content` lines. It does not open the database. With no server it exits 3; a server that cannot be asked or answers badly exits 8.
+
+### doctor
+
+`doctor` reports how this call resolved its own setup, as belay's `Diagnostics`: the caller's role with why it was chosen, the output format with why, the database (path, schema version against the supported version, or a problem such as `missing`), the git scope of the cwd, and the server state. Two flattened tool fields carry the cairn version and the resolved database path. It never creates or migrates the database: a missing file shows `problem: missing` and stays absent. Unlike `status` it exits 0 when no server runs (it reports `not running` instead). The `scope` line is the git scope of the cwd, so `--project` changes what a command sees without changing that line.
 
 ### skill
 
