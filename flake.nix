@@ -277,26 +277,75 @@ CITEEOF
               || fail "cite $key: expected '$pattern' at line $line of $path"
           done < "$TMPDIR/cites.txt"
 
-          # Cross-check: every crates/belay-* file:line reference extracted from the
-          # repo must appear in the table above (or be a range-start whose first line
-          # is covered). An edit to prose without the table, or vice versa, fails here.
-          extracted=$(grep -rohP 'crates/belay-[a-z]+/(src|tests)/[a-z_]+\.rs:\d+' \
-            ${./BELAY_FINDINGS.md} ${./src/cli.rs} ${./tests/cli.rs} 2>/dev/null \
-            | sort -u)
-          for ref in $extracted; do
-            if ! grep -qF "$ref" "$TMPDIR/cites.txt"; then
-              # Check if a same-file table entry has a higher line number (range coverage)
-              rpath="''${ref%:*}"; rline="''${ref##*:}"
-              found=false
-              while IFS=$'\t' read -r key _; do
-                kpath="''${key%:*}"; kline="''${key##*:}"
-                if [ "$kpath" = "$rpath" ] && [ "$kline" -ge "$rline" ]; then
-                  found=true; break
-                fi
-              done < "$TMPDIR/cites.txt"
-              $found || fail "repo cites $ref but no table entry covers it"
+          # Cross-check: every belay file:line reference extracted from the repo must
+          # appear in the table above (or be a range-start whose first line is covered).
+          # An edit to prose without the table, or vice versa, fails here. Cites are
+          # written two ways in this repo: with the crates/ prefix (BELAY_FINDINGS.md,
+          # the table keys) and without it (Rust source comments). The pattern makes the
+          # prefix optional and normalizes each hit to the table key form, so both bite.
+          # Sources are the whole src/ and tests/ trees (--include='*.rs') plus
+          # BELAY_FINDINGS.md, so a new .rs file that cites belay is covered with no
+          # flake edit. NOTE: this makes the check depend on the entire src/ and tests/
+          # trees. --include filters even explicitly named files, so the markdown cannot
+          # share the recursive grep; it is grepped separately without the filter.
+          belay_cross_check() {
+            local table="$1" findings="$2"; shift 2
+            local RE='(crates/)?belay-[a-z]+/(src|tests)/[a-z_]+\.rs:\d+'
+            local ref rpath rline key kpath kline found
+            for ref in $( { grep -hoP "$RE" "$findings" 2>/dev/null; \
+                            grep -rohP "$RE" --include='*.rs' "$@" 2>/dev/null; } \
+                          | sort -u ); do
+              case "$ref" in crates/*) ;; *) ref="crates/$ref" ;; esac
+              if ! grep -qF "$ref" "$table"; then
+                # A same-file table entry at a higher line covers a cite inside a range.
+                rpath="''${ref%:*}"; rline="''${ref##*:}"
+                found=false
+                while IFS=$'\t' read -r key _; do
+                  kpath="''${key%:*}"; kline="''${key##*:}"
+                  if [ "$kpath" = "$rpath" ] && [ "$kline" -ge "$rline" ]; then
+                    found=true; break
+                  fi
+                done < "$table"
+                $found || { echo "repo cites $ref but no table entry covers it" >&2; return 1; }
+              fi
+            done
+            return 0
+          }
+
+          # Regression self-test (CAI-68): run the same pipeline against mutated copies
+          # of the sources and require each mutation to bite. If a later edit weakens the
+          # cross-check so these no longer fail, nix flake check fails here. Copies keep
+          # the store paths intact; relative names match the live call.
+          mkdir -p "$TMPDIR/selftest/base"
+          cp ${./BELAY_FINDINGS.md} "$TMPDIR/selftest/base/BELAY_FINDINGS.md"
+          cp -r ${./src}   "$TMPDIR/selftest/base/src"
+          cp -r ${./tests} "$TMPDIR/selftest/base/tests"
+          # Store paths are read-only; make the copies writable so sed -i can rewrite
+          # them (it needs a writable parent dir for its temp file).
+          chmod -R u+w "$TMPDIR/selftest/base"
+          selftest_case() {
+            local name="$1" file="$2" expr="$3"
+            rm -rf "$TMPDIR/selftest/v"
+            cp -r "$TMPDIR/selftest/base" "$TMPDIR/selftest/v"
+            chmod -R u+w "$TMPDIR/selftest/v"
+            sed -i "$expr" "$TMPDIR/selftest/v/$file"
+            if belay_cross_check "$TMPDIR/cites.txt" \
+                 "$TMPDIR/selftest/v/BELAY_FINDINGS.md" \
+                 "$TMPDIR/selftest/v/src" "$TMPDIR/selftest/v/tests" 2>/dev/null; then
+              fail "belayPinCheck self-test: $name did not bite"
             fi
-          done
+          }
+          selftest_case "src/cli.rs identity.rs" src/cli.rs \
+            's#identity\.rs:132#identity.rs:999#'
+          selftest_case "tests/cli.rs lib.rs range" tests/cli.rs \
+            's#lib\.rs:153-159#lib.rs:900-906#'
+          selftest_case "BELAY_FINDINGS.md global.rs" BELAY_FINDINGS.md \
+            's#global\.rs:85#global.rs:999#'
+
+          # Live cross-check against the real store paths.
+          belay_cross_check "$TMPDIR/cites.txt" \
+            ${./BELAY_FINDINGS.md} ${./src} ${./tests} \
+            || fail "belay cite cross-check failed (see message above)"
 
           touch $out
         '';

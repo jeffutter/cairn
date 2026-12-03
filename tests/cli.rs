@@ -3833,7 +3833,7 @@ mod output_format {
     // exit-2 cases are belay's format resolution, not cairn's: both flags at
     // once is `ResolveError::BothFormats` (belay-core/src/format.rs:62), tested
     // by `both_format_flags_are_rejected` (belay-core/tests/contract.rs:367),
-    // and a bad variable is `ResolveError::BadValue` (format.rs:74), tested by
+    // and a bad variable is `ResolveError::BadValue` (belay-core/src/format.rs:74), tested by
     // `a_bad_format_variable_is_rejected` (contract.rs:378). The `CAIRN_FORMAT`
     // prefix itself is proved by `check_binary`'s format-variable runs
     // (belay-test/src/lib.rs:153-159), which build the name from `cairn::cli::TOOL`.
