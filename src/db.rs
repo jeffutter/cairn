@@ -367,18 +367,65 @@ mod tests {
         assert_eq!(pragma(&raw, "user_version"), "3");
     }
 
+    /// Collect all `.rs` files under `dir` recursively, sorted by path.
+    fn collect_rs_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                out.extend(collect_rs_files(&path));
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+        out.sort();
+        out
+    }
+
     #[test]
     fn only_this_module_opens_connections() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let needle = ["Connection", "::open"].concat();
-        for entry in std::fs::read_dir(src).unwrap() {
-            let path = entry.unwrap().path();
-            // src/ui/ holds only assets.
-            if path.is_dir() || path.file_name().unwrap() == "db.rs" {
+        let manifest_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let db_rs = manifest_src.join("db.rs");
+
+        // Needles that indicate a direct sqlite connection-opening call.
+        const NEEDLES: &[&str] = &[
+            "Connection::open",
+            "Database::open",
+            "DATABASE.open",
+            "open_in_memory",
+            "open_with_flags",
+            "open_read_only",
+        ];
+
+        let files = collect_rs_files(&manifest_src);
+        assert!(
+            files.len() >= 20,
+            "guard walk found only {} .rs files under src/",
+            files.len()
+        );
+
+        let mut violations: Vec<String> = Vec::new();
+        for path in &files {
+            if *path == db_rs {
                 continue;
             }
-            let text = std::fs::read_to_string(&path).unwrap();
-            assert!(!text.contains(&needle), "{} opens sqlite", path.display());
+            let text = std::fs::read_to_string(path).unwrap();
+            for (lineno, line) in text.lines().enumerate() {
+                if NEEDLES.iter().any(|n| line.contains(n)) {
+                    violations.push(format!(
+                        "{}:{}: {}",
+                        path.display(),
+                        lineno + 1,
+                        line.trim()
+                    ));
+                }
+            }
         }
+
+        assert!(
+            violations.is_empty(),
+            "modules outside db.rs open sqlite:\n{}",
+            violations.join("\n")
+        );
     }
 }
