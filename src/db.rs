@@ -382,20 +382,68 @@ mod tests {
         out
     }
 
+    /// Direct sqlite connection-opening calls the guard looks for. None of these
+    /// contain whitespace, so they survive the whitespace-stripping match in
+    /// [`violating_lines`] unchanged.
+    const NEEDLES: &[&str] = &[
+        "Connection::open",
+        "Database::open",
+        "DATABASE.open",
+        "open_in_memory",
+        "open_with_flags",
+        "open_read_only",
+    ];
+
+    /// Find every line of `text` that opens a sqlite connection, ignoring how
+    /// rustfmt wraps method chains across lines.
+    ///
+    /// A dotted needle such as `DATABASE.open` is split by rustfmt whenever the
+    /// chain exceeds `chain_width` (60 columns by default), e.g.
+    /// `crate::db::DATABASE\n    .open(..)`. Matching per source line misses that
+    /// spelling, so a formatted bypass would slip past the guard. Instead we strip
+    /// all whitespace from the file into one compact string, tracking which
+    /// original line each character came from, and search the needles there. For
+    /// each hit we report the first original line the match touches - the line
+    /// holding the opening expression - deduped and sorted ascending, paired with
+    /// that line's trimmed text so callers still print one `path:line` per
+    /// violation.
+    fn violating_lines(text: &str) -> Vec<(usize, String)> {
+        let lines: Vec<&str> = text.lines().collect();
+
+        // Compact form: every non-whitespace char, tagged with its 1-based line.
+        let mut compact: Vec<char> = Vec::new();
+        let mut compact_line: Vec<usize> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            for ch in line.chars() {
+                if !ch.is_whitespace() {
+                    compact.push(ch);
+                    compact_line.push(idx + 1);
+                }
+            }
+        }
+
+        let mut hits: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for needle in NEEDLES {
+            let nc: Vec<char> = needle.chars().collect();
+            if nc.len() > compact.len() {
+                continue;
+            }
+            for start in 0..=compact.len() - nc.len() {
+                if compact[start..start + nc.len()] == nc[..] {
+                    hits.insert(compact_line[start]);
+                }
+            }
+        }
+
+        hits.into_iter()
+            .map(|lineno| (lineno, lines[lineno - 1].trim().to_string()))
+            .collect()
+    }
+
     #[test]
     fn only_this_module_opens_connections() {
         let manifest_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let db_rs = manifest_src.join("db.rs");
-
-        // Needles that indicate a direct sqlite connection-opening call.
-        const NEEDLES: &[&str] = &[
-            "Connection::open",
-            "Database::open",
-            "DATABASE.open",
-            "open_in_memory",
-            "open_with_flags",
-            "open_read_only",
-        ];
 
         let files = collect_rs_files(&manifest_src);
         assert!(
@@ -410,15 +458,8 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(path).unwrap();
-            for (lineno, line) in text.lines().enumerate() {
-                if NEEDLES.iter().any(|n| line.contains(n)) {
-                    violations.push(format!(
-                        "{}:{}: {}",
-                        path.display(),
-                        lineno + 1,
-                        line.trim()
-                    ));
-                }
+            for (lineno, trimmed) in violating_lines(&text) {
+                violations.push(format!("{}:{}: {}", path.display(), lineno, trimmed));
             }
         }
 
@@ -426,6 +467,52 @@ mod tests {
             violations.is_empty(),
             "modules outside db.rs open sqlite:\n{}",
             violations.join("\n")
+        );
+    }
+
+    /// Regression test for CAI-62: rustfmt breaks a method chain longer than
+    /// `chain_width` at the dot, splitting every dotted needle from the guard.
+    /// Matching must ignore whitespace so those spellings are still reported.
+    #[test]
+    fn wrapped_open_calls_are_reported() {
+        // The real rustfmt output for a chain over 60 columns: `DATABASE` ends one
+        // line and `.open(` begins the next, so the needle spans a newline.
+        let database_dot_open_wrapped = "let n = crate::db::DATABASE\n    .open(&dir.join(\"probe.x.db\"))?\n    .query_row(\"SELECT 1\", [], |r| r.get::<_, i64>(0))?;\n";
+        let hits = violating_lines(database_dot_open_wrapped);
+        assert_eq!(
+            hits,
+            vec![(1, "let n = crate::db::DATABASE".to_string())],
+            "a DATABASE.open chain rustfmt wrapped across lines must be reported once, \
+             naming the opening expression's line"
+        );
+
+        // The same needle unwrapped on one line is still caught (CAI-48 behaviour).
+        let database_dot_open_inline = "let _c = crate::db::DATABASE.open(&p)?;\n";
+        assert_eq!(
+            violating_lines(database_dot_open_inline),
+            vec![(1, "let _c = crate::db::DATABASE.open(&p)?;".to_string())]
+        );
+
+        // `Database::open` split across the path separator.
+        let database_ty_open_wrapped = "let conn = belay_sqlite::Database::\n    open(path)?;\n";
+        assert_eq!(
+            violating_lines(database_ty_open_wrapped),
+            vec![(1, "let conn = belay_sqlite::Database::".to_string())],
+            "a Database::open call broken across lines must be reported once"
+        );
+
+        // `Connection::open` split across the path separator.
+        let connection_open_wrapped = "let conn = rusqlite::Connection::\n    open(path)?;\n";
+        assert_eq!(
+            violating_lines(connection_open_wrapped),
+            vec![(1, "let conn = rusqlite::Connection::".to_string())]
+        );
+
+        // Text that merely mentions `db::open` (not a needle) reports nothing.
+        let benign = "// see db::open for the helper\nlet x = db::open(path);\n";
+        assert!(
+            violating_lines(benign).is_empty(),
+            "merely mentioning db::open must not trip the guard"
         );
     }
 }
