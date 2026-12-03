@@ -9,7 +9,7 @@
 //! The helpers keep the names the test modules used before (`base`, `run`,
 //! `cmd`); only their bodies changed.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// What cairn asks belay to remove beyond the list belay keeps.
@@ -97,4 +97,40 @@ pub fn git(dir: &Path, args: &[&str]) {
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// The absolute path of `name`, found by scanning `PATH`.
+///
+/// A test that names a program inside a script it writes - the `git` shim of
+/// `scoping::detection_runs_once_per_call` - needs the path rather than the name,
+/// since the script runs with a `PATH` of its own. Spawning `which` to ask would
+/// add a second program to the test's dependencies; the Nix sandbox that builds
+/// `checks.*.nextest` does not necessarily provide one. Panics when `name` is
+/// nowhere on `PATH`, so a missing tool reads as the cause of the failure.
+pub fn program(name: &str) -> PathBuf {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test resolving a tool needs the machine's PATH; the ban keeps src/ from reading ambient env"
+    )]
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if is_executable(&candidate) {
+            return candidate.canonicalize().unwrap_or(candidate);
+        }
+    }
+    panic!("cannot find {name} on PATH: {}", path.to_string_lossy());
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }

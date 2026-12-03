@@ -2331,19 +2331,18 @@ mod scoping {
         let logbin = t.join("logbin");
         std::fs::create_dir(&logbin).unwrap();
         let log_path = t.join("git.log");
-        let real_git = Command::new("which").arg("git").output().unwrap().stdout;
-        let real_git = String::from_utf8(real_git).unwrap();
-        let real_git = real_git.trim();
+        let real_git = support::program("git");
         let shim = logbin.join("git");
         let mut f = std::fs::File::create(&shim).unwrap();
         writeln!(
             f,
             "#!/bin/sh\necho \"$@\" >> {}\nexec {} \"$@\"",
             log_path.display(),
-            real_git
+            real_git.display()
         )
         .unwrap();
         drop(f);
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

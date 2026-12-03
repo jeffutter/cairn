@@ -85,7 +85,7 @@
           pname = "cairn";
           clippyToml = ./clippy.toml;
           # The scoping tests shell out to git.
-          nativeCheckInputs = [ pkgs.git pkgs.which ];
+          nativeCheckInputs = [ pkgs.git ];
           commonArgs = {
             PELE_JS = peleJs;
             HTMX_JS = htmxJs;
