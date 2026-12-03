@@ -2201,6 +2201,107 @@ mod scoping {
             "{row}"
         );
     }
+
+    #[test]
+    fn detection_runs_once_per_call() {
+        use std::io::Write;
+
+        let (_g, t) = tmp();
+        let db = t.join("c.db");
+        let root = repo(&t, "proj");
+        let wt = t.join("wt1");
+        worktree(&root, &wt);
+
+        // Create a shim git that logs its arguments then execs the real git.
+        let logbin = t.join("logbin");
+        std::fs::create_dir(&logbin).unwrap();
+        let log_path = t.join("git.log");
+        let real_git = Command::new("which").arg("git").output().unwrap().stdout;
+        let real_git = String::from_utf8(real_git).unwrap();
+        let real_git = real_git.trim();
+        let shim = logbin.join("git");
+        let mut f = std::fs::File::create(&shim).unwrap();
+        writeln!(
+            f,
+            "#!/bin/sh\necho \"$@\" >> {}\nexec {} \"$@\"",
+            log_path.display(),
+            real_git
+        )
+        .unwrap();
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Helper: run cairn with PATH pointing at the shim, clear the log
+        // beforehand, and return the count of `--is-bare-repository` lines.
+        let count_detections = |cwd: &Path, args: &[&str]| -> usize {
+            // Clear the log.
+            std::fs::write(&log_path, "").unwrap();
+            let o = cmd(&db, cwd)
+                .env("PATH", &logbin)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                o.status.code(),
+                Some(0),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&o.stderr)
+            );
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            log.lines()
+                .filter(|line| line.contains("--is-bare-repository"))
+                .count()
+        };
+
+        // These forms should trigger exactly 1 detection.
+        assert_eq!(count_detections(&root, &["list"]), 1, "list");
+        assert_eq!(
+            count_detections(&root, &["list", "--project", root.to_str().unwrap()]),
+            1,
+            "list --project <abs>"
+        );
+        assert_eq!(
+            count_detections(&root, &["list", "--project", "./x"]),
+            1,
+            "list --project ./x"
+        );
+        let file = t.join("det.md");
+        std::fs::write(&file, "# T\n\nbody\n").unwrap();
+        assert_eq!(
+            count_detections(
+                &root,
+                &[
+                    "submit",
+                    file.to_str().unwrap(),
+                    "--project",
+                    root.to_str().unwrap()
+                ]
+            ),
+            1,
+            "submit --project <abs>"
+        );
+        // From inside a linked worktree: still exactly 1 detection (which may
+        // spawn more than one git command, but only one starts with
+        // --is-bare-repository).
+        assert_eq!(count_detections(&wt, &["list"]), 1, "list from worktree");
+
+        // These forms must not start git at all.
+        assert_eq!(
+            count_detections(&root, &["list", "--project", "none"]),
+            0,
+            "list --project none"
+        );
+        assert_eq!(
+            count_detections(&root, &["list", "--project", "plainname"]),
+            0,
+            "list --project plainname"
+        );
+    }
 }
 
 mod bundles {

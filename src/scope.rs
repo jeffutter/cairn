@@ -78,6 +78,12 @@ fn normalize_root(p: &str, cwd: &Path) -> String {
     out.to_string_lossy().into_owned()
 }
 
+/// True when `p` should be treated as a path rather than a bare name:
+/// absolute, containing `/`, or starting with `.`.
+fn is_path_like(p: &str) -> bool {
+    Path::new(p).is_absolute() || p.contains('/') || p.starts_with('.')
+}
+
 /// Resolve `--project` against the cwd.
 /// - unset: detect from the cwd;
 /// - `none`: no scope, without running git;
@@ -85,23 +91,30 @@ fn normalize_root(p: &str, cwd: &Path) -> String {
 ///   relative paths taken from the cwd (the Worktree is kept only if the cwd is
 ///   in a Worktree of that same root);
 /// - anything else: a name.
+///
+/// Git detection runs at most once per call. `none` and a bare name never
+/// start git.
 pub fn select(project: Option<&str>, cwd: &Path) -> Result<Selection, belay_git::Error> {
-    Ok(match project {
-        None => detect(cwd)?.map_or(Selection::None, Selection::Scope),
-        Some("none") => Selection::None,
-        Some(p) if Path::new(p).is_absolute() || p.contains('/') || p.starts_with('.') => {
+    // Forms that need no git detection return early.
+    match project {
+        Some("none") => return Ok(Selection::None),
+        Some(name) if !is_path_like(name) => return Ok(Selection::Name(name.to_string())),
+        _ => {}
+    }
+    // Both remaining forms (flag unset, explicit path) share one detection call.
+    let detected = detect(cwd)?;
+    match project {
+        None => Ok(detected.map_or(Selection::None, Selection::Scope)),
+        Some(p) => {
             let root = normalize_root(p, cwd);
-            let worktree = detect(cwd)?
-                .filter(|d| d.root == root)
-                .and_then(|d| d.worktree);
-            Selection::Scope(Scope {
+            let worktree = detected.filter(|d| d.root == root).and_then(|d| d.worktree);
+            Ok(Selection::Scope(Scope {
                 name: last_segment(&root),
                 root,
                 worktree,
-            })
+            }))
         }
-        Some(name) => Selection::Name(name.to_string()),
-    })
+    }
 }
 
 /// The Scope to store on a new Artifact. A bare name cannot say where, so it
