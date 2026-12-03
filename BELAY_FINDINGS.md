@@ -5,8 +5,9 @@
 Each entry is one problem on the belay side (or a port-side gap belay could close). Evidence is in the
 sections below: "Text arguments (CAI-28)", "Parity log (CAI-26)", "Parity (CAI-36)" and the CAI-22 ticket
 comments. The findings were recorded against belay de39ed5 and 471d7ce (`crates/belay-cli/src/text.rs`);
-belay itself was not changed by the port. Cairn's pin is belay 579eeeb9 (Cargo.toml in ffcff7d, the flake input
-in 9a7ecec), which brings bcfb889 (`env_flag!` and `stated`) and 579eeeb (`belay_test::run_in_terminals`).
+belay itself was not changed by the port. Cairn's pin is belay tag v0.1.1 (commit cf52bf17), set by CAI-59
+(cc9b49a), which brings bcfb889 (`env_flag!` and `stated`), 83b81b7 (`ByteSource::is_stdin()` and `path()`)
+and 579eeeb (`belay_test::run_in_terminals`). Line numbers citing belay files are read at cf52bf17.
 Since the original write-up belay has closed Findings 7 and 11 and answered the tool-flag half of Finding 2.
 Findings 8 and 9 are review notes from CAI-29 and CAI-30 whose evidence is the commit messages and
 `src/scope.rs` (`src/config.rs` was removed by the port).
@@ -17,8 +18,7 @@ Findings 8 and 9 are review notes from CAI-29 and CAI-30 whose evidence is the c
 - **Expected**: `belay_cli::global_args!` lets a tool append its own global args.
 - **Happened**: the macro generates a fixed `GlobalArgs` and cannot be extended, so `project` is declared on `Cli`
   beside `GlobalArgs` (`src/cli.rs:36-38` for the comment, `src/cli.rs:64-81` for `Cli`). Still open at the pin:
-  the only arm of `global_args!` matches a prefix plus an optional `human =` (`crates/belay-cli/src/global.rs:85-86`
-  at 579eeeb9), so there is no way to add fields.
+  the only arm of `global_args!` matches a prefix plus an optional `human =` (`crates/belay-cli/src/global.rs:85-86`), so there is no way to add fields.
 - **Suggested fix**: let `global_args!` accept extra fields, or provide a derive that flattens tool-specific globals.
 - **Workaround**: `project` sits beside `GlobalArgs` in `Cli`. Works, but it is not documented as a "global" flag.
 
@@ -29,7 +29,7 @@ Findings 8 and 9 are review notes from CAI-29 and CAI-30 whose evidence is the c
 - **Happened**: no such function exists in belay code (absent at 579eeeb9 and at belay HEAD). `Env` already treats
   an empty value as unset for the variables it reads.
 - **Answered for a tool's own flags**: after the write-up, bcfb889 added `env_flag!` and `stated`
-  (`crates/belay-cli/src/flag.rs:37`, `:100` at 579eeeb9): a flag whose value may also come from the tool's own
+  (`crates/belay-cli/src/flag.rs:37`, `:100`): a flag whose value may also come from the tool's own
   environment variable, empty counting as unset. That is what CAI-38 used (f2af287): `src/cli.rs:42-48` declares
   seven such flags and `stated` resolves them (`src/lib.rs:54-59`, `:106-107`, `src/cli.rs:408`).
 - **Suggested fix**: correct the design notes; the helper is still missing if a tool needs to clear *other*
@@ -80,8 +80,8 @@ Findings 8 and 9 are review notes from CAI-29 and CAI-30 whose evidence is the c
 - **Expected**: a query for whether the source is stdin before `resolve`.
 - **Happened**: `ByteSource` had no such query and `resolve` read stdin eagerly (up to 100 MiB), so a producer on
   the pipe was drained before the check ran in `logic::submit`. Same exit 2.
-- **Closed**: bcfb889 added `ByteSource::is_stdin()` and `path()` (`crates/belay-cli/src/text.rs:625`, `:631` at
-  579eeeb9). Cairn asks before resolving: `src/lib.rs:125` calls `logic::check_stdin_args(path.is_stdin(), ...)`
+- **Closed**: bcfb889 added `ByteSource::is_stdin()` and `path()` (`crates/belay-cli/src/text.rs:674`, `:680`).
+  Cairn asks before resolving: `src/lib.rs:125` calls `logic::check_stdin_args(path.is_stdin(), ...)`
   (`src/logic.rs:151-162`) before `resolve`, from CAI-52 (0614e2a).
 - **Suggested fix**: done - `ByteSource::is_stdin()`.
 
@@ -91,7 +91,7 @@ Findings 8 and 9 are review notes from CAI-29 and CAI-30 whose evidence is the c
 - **Expected**: belay's field-specific wording for an empty input.
 - **Happened**: exit 2 from clap's PathBuf parser: "a value is required for '<PATH>'". Reproduced at 0deef9e.
 - **Suggested fix**: give `ByteSource::arg` a custom parser that names the field. Still open: `arg` builds the
-  plain `.value_parser(value_parser!(PathBuf))` (`crates/belay-cli/src/text.rs:648-653` at 579eeeb9).
+  plain `.value_parser(value_parser!(PathBuf))` (`crates/belay-cli/src/text.rs:697-702`).
 - **Workaround**: none needed. The test was removed in the cleanup because belay owns the behavior.
 
 ### Finding 9: TooLong has no byte counts
@@ -100,7 +100,7 @@ Findings 8 and 9 are review notes from CAI-29 and CAI-30 whose evidence is the c
 - **Expected**: a message with the limit and the size, as `limits::check_comment` and the old CLI gave.
 - **Happened**: `TextCause::TooLong` prints "body: the input is over the size limit" (or "path: ..."), exit 4, with no counts.
 - **Suggested fix**: carry the limit and observed size in `TooLong`. Still open: `TooLong` is a dataless variant
-  (`crates/belay-cli/src/text.rs:140`, raised at `:164-167` at 579eeeb9).
+  (`crates/belay-cli/src/text.rs:140`, raised at `:164-167`).
 - **Workaround**: `comments::add` still runs `check_comment` for API and UI callers. The test `over_cap_stdin_submit_exits_four_naming_the_cap` asserts the new text.
 
 ### Finding 10: PositionalText help shows the required body as [BODY]
@@ -109,8 +109,8 @@ Findings 8 and 9 are review notes from CAI-29 and CAI-30 whose evidence is the c
 - **Expected**: `<BODY>` for a required argument.
 - **Happened**: the usage line is `cairn comment add [OPTIONS] <TARGET> <BODY|--body-file <PATH>>`; the help's
   Arguments list still renders `[BODY]` (optional brackets), because the file flag can stand in for the body, so
-  clap leaves the positional itself not-required (`Shape::SOLE_ARG` is false, `crates/belay-cli/src/text.rs:292`
-  at 579eeeb9) while the ArgGroup carries the requirement. Clap still refuses a missing body with exit 2.
+  clap leaves the positional itself not-required (`Shape::SOLE_ARG` is false, `crates/belay-cli/src/text.rs:292`)
+  while the ArgGroup carries the requirement. Clap still refuses a missing body with exit 2.
 - **Suggested fix**: render a required-by-either-source argument distinctly in the Arguments list too, such as
   `<BODY | --body-file FILE>`.
 - **Workaround**: cairn's generated skill reference prints the choice form instead (`<BODY|--body-file <PATH>>`,
@@ -173,7 +173,7 @@ Findings 8 and 9 are review notes from CAI-29 and CAI-30 whose evidence is the c
 
 - **Tried**: building `cairn doctor` on belay's `Diagnostics` (CAI-43).
 - **Expected**: the `scope` part to report the Project the call actually uses.
-- **Happened**: `belay_git::Scope::report` only carries what git detected in the cwd (`none`, `checkout` or `worktree`). It cannot hold a bare `--project <name>` selection, nor the root a `--project <path>` names, so cairn's doctor can only show the cwd's git scope; `--project` changes what a command sees without changing that line. Still open at the pin: `ScopeReport { kind, root, worktree }` is unchanged (`crates/belay-core/src/diagnostics.rs:55-60` at 579eeeb9) and `report` maps only the git detection (`crates/belay-git/src/lib.rs:38-50`).
+- **Happened**: `belay_git::Scope::report` only carries what git detected in the cwd (`none`, `checkout` or `worktree`). It cannot hold a bare `--project <name>` selection, nor the root a `--project <path>` names, so cairn's doctor can only show the cwd's git scope; `--project` changes what a command sees without changing that line. Still open at the pin: `ScopeReport { kind, root, worktree }` is unchanged (`crates/belay-core/src/diagnostics.rs:55-60`) and `report` maps only the git detection (`crates/belay-git/src/lib.rs:38-50`).
 - **Suggested fix**: let `ScopeReport` carry the selection the tool actually resolved, not only the git detection.
 - **Workaround**: `docs/cli.md` says which part is which, so a reader knows `scope` is the cwd's git scope.
 
@@ -385,7 +385,7 @@ agent marker, terminal) and the same four markers, so detection is unchanged.
 `edit` take `ByteSource` (limit `limits::MAX_AUDIO_INPUT_BYTES` at `resolve`). The adapter (`src/lib.rs`)
 resolves them with one `belay_cli::Input::stdin()` and hands `logic.rs` a `Source` or a `String`, so
 `logic.rs` still never reads stdin. The belay lines below were read at checkout de39ed5,
-`crates/belay-cli/src/text.rs`; cairn's pin is now 579eeeb9.
+`crates/belay-cli/src/text.rs`; cairn's pin is v0.1.1 (cf52bf17), where these lines were re-read.
 
 Behaviour changes:
 

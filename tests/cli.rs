@@ -293,7 +293,7 @@ mod roundtrip {
     /// Boundary: belay owns who counts as a caller
     /// (`belay-core/tests/contract.rs:153` covers one tty only) and
     /// `check_binary`'s `role_format` covers role against format precedence
-    /// (`belay-test/src/lib.rs:117-152`). This test only checks where the
+    /// (`belay-test/src/lib.rs:133-169`). This test only checks where the
     /// resolved role lands in cairn's stored rows. No flag/env/marker-beats-
     /// terminal case is added here (CAI-47 boundary).
     #[test]
@@ -3836,7 +3836,7 @@ mod output_format {
     // and a bad variable is `ResolveError::BadValue` (format.rs:74), tested by
     // `a_bad_format_variable_is_rejected` (contract.rs:378). The `CAIRN_FORMAT`
     // prefix itself is proved by `check_binary`'s format-variable runs
-    // (belay-test/src/lib.rs:137-143), which build the name from `cairn::cli::TOOL`.
+    // (belay-test/src/lib.rs:153-159), which build the name from `cairn::cli::TOOL`.
     #[test]
     fn format_flag_decides_before_the_variable_is_read() {
         let dir = tempfile::tempdir().unwrap();

@@ -240,6 +240,64 @@
               || fail "BELAY_FINDINGS.md refs Cargo.toml:$n, not a belay dep"
           done
 
+          # Belay citation table: every line-number cite pointing into belay source
+          # must appear here with a pattern proving it lands on the right code at the
+          # pinned commit. A bump that shifts lines without updating this table fails.
+          BELAY=${belay.outPath}
+          cat > "$TMPDIR/cites.txt" <<'CITEEOF'
+crates/belay-cli/src/global.rs:85	macro_rules! global_args
+crates/belay-cli/src/flag.rs:37	macro_rules! env_flag
+crates/belay-cli/src/flag.rs:100	pub fn stated
+crates/belay-cli/src/text.rs:674	pub fn is_stdin
+crates/belay-cli/src/text.rs:680	pub fn path
+crates/belay-cli/src/text.rs:701	value_parser!(PathBuf)
+crates/belay-cli/src/text.rs:140	TooLong
+crates/belay-cli/src/text.rs:164	check_length
+crates/belay-cli/src/text.rs:292	SOLE_ARG
+crates/belay-test/src/pty.rs:110	pub fn run_in_terminals
+crates/belay-core/src/diagnostics.rs:55	ScopeReport
+crates/belay-git/src/lib.rs:38	pub fn report
+crates/belay-cli/src/text.rs:183	bytes.is_empty
+crates/belay-core/src/identity.rs:132	pub fn resolve
+crates/belay-core/tests/contract.rs:258	author_and_session_prefer_the_flag_then_the_variable
+crates/belay-core/tests/contract.rs:282	the_claude_session_is_used_only_with_the_fallback
+crates/belay-core/tests/contract.rs:153	a_terminal_on_only_one_of_input_and_output_gives_agent
+crates/belay-core/tests/contract.rs:367	both_format_flags_are_rejected
+crates/belay-core/tests/contract.rs:378	a_bad_format_variable_is_rejected
+crates/belay-core/src/format.rs:62	BothFormats
+crates/belay-core/src/format.rs:74	BadValue
+crates/belay-test/src/lib.rs:133	fn formats
+crates/belay-test/src/lib.rs:153	_FORMAT
+crates/belay-test/src/lib.rs:163	fn role_format
+CITEEOF
+
+          while IFS=$'\t' read -r key pattern; do
+            path="''${key%:*}"; line="''${key##*:}"
+            sed -n "''${line}p" "$BELAY/$path" | grep -qF "$pattern" \
+              || fail "cite $key: expected '$pattern' at line $line of $path"
+          done < "$TMPDIR/cites.txt"
+
+          # Cross-check: every crates/belay-* file:line reference extracted from the
+          # repo must appear in the table above (or be a range-start whose first line
+          # is covered). An edit to prose without the table, or vice versa, fails here.
+          extracted=$(grep -rohP 'crates/belay-[a-z]+/(src|tests)/[a-z_]+\.rs:\d+' \
+            ${./BELAY_FINDINGS.md} ${./src/cli.rs} ${./tests/cli.rs} 2>/dev/null \
+            | sort -u)
+          for ref in $extracted; do
+            if ! grep -qF "$ref" "$TMPDIR/cites.txt"; then
+              # Check if a same-file table entry has a higher line number (range coverage)
+              rpath="''${ref%:*}"; rline="''${ref##*:}"
+              found=false
+              while IFS=$'\t' read -r key _; do
+                kpath="''${key%:*}"; kline="''${key##*:}"
+                if [ "$kpath" = "$rpath" ] && [ "$kline" -ge "$rline" ]; then
+                  found=true; break
+                fi
+              done < "$TMPDIR/cites.txt"
+              $found || fail "repo cites $ref but no table entry covers it"
+            fi
+          done
+
           touch $out
         '';
 

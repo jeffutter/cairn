@@ -436,7 +436,7 @@ mod tests {
     /// Map a hand-built `Caller` through cairn's own `Context` construction.
     ///
     /// The caller is given, not resolved: belay owns identity resolution
-    /// (`belay-core/src/identity.rs:126`), so these tests only check what cairn
+    /// (`belay-core/src/identity.rs:132`), so these tests only check what cairn
     /// does with the answer.
     #[allow(
         clippy::disallowed_methods,
