@@ -80,7 +80,7 @@ Findings 8 and 9 are review notes from CAI-29 and CAI-30 whose evidence is the c
 - **Expected**: a query for whether the source is stdin before `resolve`.
 - **Happened**: `ByteSource` had no such query and `resolve` read stdin eagerly (up to 100 MiB), so a producer on
   the pipe was drained before the check ran in `logic::submit`. Same exit 2.
-- **Closed**: bcfb889 added `ByteSource::is_stdin()` and `path()` (`crates/belay-cli/src/text.rs:674`, `:680`).
+- **Closed**: 83b81b7 added `ByteSource::is_stdin()` and `path()` (`crates/belay-cli/src/text.rs:674`, `:680`).
   Cairn asks before resolving: `src/lib.rs:125` calls `logic::check_stdin_args(path.is_stdin(), ...)`
   (`src/logic.rs:151-162`) before `resolve`, from CAI-52 (0614e2a).
 - **Suggested fix**: done - `ByteSource::is_stdin()`.
