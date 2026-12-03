@@ -30,6 +30,15 @@ pub enum Error {
     /// Database, schema or file system error.
     #[error("{0}")]
     Storage(String),
+    /// A blob seek or read failed. The io error is the source, so belay
+    /// renders its message once, at the end of the chain.
+    #[error("cannot {operation} blob {sha256}")]
+    BlobIo {
+        operation: &'static str,
+        sha256: String,
+        #[source]
+        source: std::io::Error,
+    },
     /// The database stayed locked past the busy timeout.
     #[error("{0}")]
     Busy(String),
@@ -75,6 +84,7 @@ impl Categorize for Error {
             Error::Conflict(_) => Category::Conflict,
             Error::Failure(_) => Category::Failure,
             Error::Storage(_) => Category::Storage,
+            Error::BlobIo { .. } => Category::Storage,
             Error::Busy(_) => Category::Busy,
             Error::Input(e) => e.category(),
             Error::Database(e) => e.category(),
@@ -119,6 +129,16 @@ mod tests {
             (Error::Refused("x".into()), "refused", 4, 422),
             (Error::Conflict("x".into()), "conflict", 5, 409),
             (Error::Storage("x".into()), "storage", 8, 500),
+            (
+                Error::BlobIo {
+                    operation: "seek",
+                    sha256: "x".into(),
+                    source: std::io::Error::other("x"),
+                },
+                "storage",
+                8,
+                500,
+            ),
             (Error::Busy("x".into()), "busy", 8, 503),
             (
                 belay_discovery::Error::AlreadyServing {

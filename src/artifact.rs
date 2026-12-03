@@ -609,10 +609,17 @@ pub fn read_blob_slice(
     let mut blob = conn.blob_open("main", "blobs", "bytes", rowid, true)?;
     use std::io::{Read, Seek, SeekFrom};
     blob.seek(SeekFrom::Start(offset))
-        .map_err(|e| Error::Storage(format!("blob seek: {e}")))?;
+        .map_err(|e| Error::BlobIo {
+            operation: "seek",
+            sha256: sha256.to_string(),
+            source: e,
+        })?;
     let mut buf = vec![0u8; len];
-    blob.read_exact(&mut buf)
-        .map_err(|e| Error::Storage(format!("blob read: {e}")))?;
+    blob.read_exact(&mut buf).map_err(|e| Error::BlobIo {
+        operation: "read",
+        sha256: sha256.to_string(),
+        source: e,
+    })?;
     Ok(buf)
 }
 
@@ -1088,5 +1095,45 @@ mod tests {
         assert_eq!(parse_target("abc@x").unwrap_err().exit_code(), 2);
         assert_eq!(parse_target("abc@0").unwrap_err().exit_code(), 2);
         assert_eq!(parse_target("@1").unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn blob_io_failures_keep_their_cause_as_a_source() {
+        use belay_core::ErrorBody;
+        use std::error::Error as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("db")).unwrap();
+
+        let sha = "a".repeat(64);
+        let size: u64 = 16;
+        conn.execute(
+            "INSERT INTO blobs (sha256, bytes) VALUES (?1, ?2)",
+            params![&sha, vec![0u8; size as usize]],
+        )
+        .unwrap();
+
+        // A seek past the end fails at the seek; the io error stays a source.
+        let e = read_blob_slice(&conn, &sha, size + 1, 4).expect_err("seek past end");
+        assert!(
+            e.source().is_some(),
+            "cause kept as a source, not interpolated"
+        );
+        let body = ErrorBody::new(&e);
+        assert_eq!(body.code, "storage");
+        assert_eq!(
+            body.message,
+            format!("cannot seek blob {sha}: invalid seek to position past end of blob")
+        );
+
+        // A read that runs off the end fails in read_exact with UnexpectedEof.
+        let e = read_blob_slice(&conn, &sha, size - 2, 8).expect_err("short read");
+        assert!(e.source().is_some());
+        let body = ErrorBody::new(&e);
+        assert_eq!(body.code, "storage");
+        assert_eq!(
+            body.message,
+            format!("cannot read blob {sha}: failed to fill whole buffer")
+        );
     }
 }

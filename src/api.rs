@@ -1847,6 +1847,14 @@ mod tests {
             (Error::Refused(String::new()), 422),
             (Error::Failure(String::new()), 500),
             (Error::Storage(String::new()), 500),
+            (
+                Error::BlobIo {
+                    operation: "seek",
+                    sha256: String::new(),
+                    source: std::io::Error::other("x"),
+                },
+                500,
+            ),
             (Error::Busy(String::new()), 503),
         ] {
             assert_eq!(ApiError(e).into_response().status().as_u16(), status);
