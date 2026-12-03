@@ -246,17 +246,22 @@
           BELAY=${belay.outPath}
           cat > "$TMPDIR/cites.txt" <<'CITEEOF'
 crates/belay-cli/src/global.rs:85	macro_rules! global_args
+crates/belay-cli/src/global.rs:86	$prefix:literal
 crates/belay-cli/src/flag.rs:37	macro_rules! env_flag
 crates/belay-cli/src/flag.rs:100	pub fn stated
 crates/belay-cli/src/text.rs:674	pub fn is_stdin
 crates/belay-cli/src/text.rs:680	pub fn path
+crates/belay-cli/src/text.rs:697	fn arg() -> Arg
 crates/belay-cli/src/text.rs:701	value_parser!(PathBuf)
+crates/belay-cli/src/text.rs:702	    }
 crates/belay-cli/src/text.rs:140	TooLong
 crates/belay-cli/src/text.rs:164	check_length
 crates/belay-cli/src/text.rs:292	SOLE_ARG
 crates/belay-test/src/pty.rs:110	pub fn run_in_terminals
 crates/belay-core/src/diagnostics.rs:55	ScopeReport
+crates/belay-core/src/diagnostics.rs:60	}
 crates/belay-git/src/lib.rs:38	pub fn report
+crates/belay-git/src/lib.rs:50	    }
 crates/belay-cli/src/text.rs:183	bytes.is_empty
 crates/belay-core/src/identity.rs:132	pub fn resolve
 crates/belay-core/tests/contract.rs:258	author_and_session_prefer_the_flag_then_the_variable
@@ -268,6 +273,8 @@ crates/belay-core/src/format.rs:62	BothFormats
 crates/belay-core/src/format.rs:74	BadValue
 crates/belay-test/src/lib.rs:133	fn formats
 crates/belay-test/src/lib.rs:153	_FORMAT
+crates/belay-test/src/lib.rs:159	.require_json()
+crates/belay-test/src/lib.rs:169	    }
 crates/belay-test/src/lib.rs:163	fn role_format
 CITEEOF
 
@@ -278,7 +285,12 @@ CITEEOF
           done < "$TMPDIR/cites.txt"
 
           # Cross-check: every belay file:line reference extracted from the repo must
-          # appear in the table above (or be a range-start whose first line is covered).
+          # have an EXACT row in the table above, and the table loop has already shown
+          # each row's pattern sits on that line of the pinned source. A cite that moves
+          # up or down, or is a prefix of a longer line number, therefore fails; there is
+          # no substring or "at or above" fallback. A range cite file.rs:<a>-<b> needs a
+          # row for each endpoint (a range row verifies its endpoints only, not the
+          # lines between; rows for a closing brace use the brace as their pattern).
           # An edit to prose without the table, or vice versa, fails here. Cites are
           # written two ways in this repo: with the crates/ prefix (BELAY_FINDINGS.md,
           # the table keys) and without it (Rust source comments). The pattern makes the
@@ -290,24 +302,17 @@ CITEEOF
           # share the recursive grep; it is grepped separately without the filter.
           belay_cross_check() {
             local table="$1" findings="$2"; shift 2
-            local RE='(crates/)?belay-[a-z]+/(src|tests)/[a-z_]+\.rs:\d+'
-            local ref rpath rline key kpath kline found
+            local RE='(crates/)?belay-[a-z]+/(src|tests)/[a-z_]+\.rs:\d+(-\d+)?'
+            local ref rpath spec n
             for ref in $( { grep -hoP "$RE" "$findings" 2>/dev/null; \
                             grep -rohP "$RE" --include='*.rs' "$@" 2>/dev/null; } \
                           | sort -u ); do
               case "$ref" in crates/*) ;; *) ref="crates/$ref" ;; esac
-              if ! grep -qF "$ref" "$table"; then
-                # A same-file table entry at a higher line covers a cite inside a range.
-                rpath="''${ref%:*}"; rline="''${ref##*:}"
-                found=false
-                while IFS=$'\t' read -r key _; do
-                  kpath="''${key%:*}"; kline="''${key##*:}"
-                  if [ "$kpath" = "$rpath" ] && [ "$kline" -ge "$rline" ]; then
-                    found=true; break
-                  fi
-                done < "$table"
-                $found || { echo "repo cites $ref but no table entry covers it" >&2; return 1; }
-              fi
+              rpath="''${ref%:*}"; spec="''${ref##*:}"
+              for n in "''${spec%%-*}" "''${spec##*-}"; do
+                awk -F'\t' -v k="$rpath:$n" '$1 == k { f = 1 } END { exit !f }' "$table" \
+                  || { echo "repo cites $ref but the table has no row $rpath:$n" >&2; return 1; }
+              done
             done
             return 0
           }
@@ -341,6 +346,17 @@ CITEEOF
             's#lib\.rs:153-159#lib.rs:900-906#'
           selftest_case "BELAY_FINDINGS.md global.rs" BELAY_FINDINGS.md \
             's#global\.rs:85#global.rs:999#'
+          # CAI-69: lowering a number, or landing on a prefix of a table row, must bite.
+          selftest_case "lowering text.rs:292 to :291" BELAY_FINDINGS.md \
+            's#text\.rs:292#text.rs:291#'
+          selftest_case "lowering text.rs:292 to :10" BELAY_FINDINGS.md \
+            's#text\.rs:292#text.rs:10#'
+          selftest_case "lowering text.rs:140 to :14 (prefix of a row)" BELAY_FINDINGS.md \
+            's#text\.rs:140#text.rs:14#'
+          selftest_case "raising text.rs:674 to :999" BELAY_FINDINGS.md \
+            's#text\.rs:674#text.rs:999#'
+          selftest_case "moving a range endpoint, text.rs:697-702" BELAY_FINDINGS.md \
+            's#text\.rs:697-702#text.rs:697-703#'
 
           # Live cross-check against the real store paths.
           belay_cross_check "$TMPDIR/cites.txt" \
