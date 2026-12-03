@@ -46,8 +46,8 @@ and 9 are review notes from CAI-29 and CAI-30 whose evidence is the commit messa
 - **Tried**: depend on belay crates from Git.
 - **Expected**: a tag or release to pin.
 - **Happened**: `Cargo.toml` uses `git = , branch = "main"` for all belay crates, so a belay push changes cairn's build when `Cargo.lock` is refreshed. The unused-dependency warnings also appeared between CAI-22 and the tickets that used each crate.
-- **Suggested fix**: publish tagged releases of the belay crates.
-- **Workaround**: `Cargo.lock` pins the revision. The checkout at de39ed5 is the reference.
+- **Suggested fix**: publish tagged releases of the belay crates. A `v0.1.0` tag exists in the local clone but has not been pushed to GitHub, so nothing can depend on it yet.
+- **Workaround**: `Cargo.toml` names an exact rev (`rev = "579eeeb9..."`) for all seven belay deps, and `belayPinCheck` in `flake.nix` fails `nix flake check` unless `Cargo.lock`, the flake input and the reusable-workflow refs name that same revision.
 
 ### Finding 6: error format follows the stdout format
 

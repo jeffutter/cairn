@@ -16,4 +16,4 @@ permissions:
 
 jobs:
   audit:
-    uses: jeffutter/belay/.github/workflows/rust-audit.yml@471d7ce5dbeeace5c14df3684a5aaef2d994a7af
+    uses: jeffutter/belay/.github/workflows/rust-audit.yml@579eeeb976b2a877030ff222f532b9b39069811a

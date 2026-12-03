@@ -7,9 +7,15 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "github:ipetkov/crane";
-    # Pinned to the revision Cargo.lock names for every belay-* crate. Move both
-    # together: edit this rev, run `nix flake lock`, and `cargo update -p belay-cli`
-    # (and the other belay-* crates) to the same rev.
+    # The belay code cairn builds comes from the rev named in Cargo.toml. This input
+    # has to name that same rev, because it supplies `lib.mkTool`,
+    # `lib.mkServiceModule` and the reusable workflows. `belayPinCheck` compares all
+    # four pin sites (Cargo.toml, Cargo.lock, this url plus the revision Nix actually
+    # fetched, and .github/workflows) and fails `nix flake check` when they disagree.
+    # To bump belay: edit the rev in Cargo.toml, `cargo check` to refresh Cargo.lock,
+    # edit this url, `nix flake lock --update-input belay`, update the three workflow
+    # refs, then `nix flake check`. Once belay pushes its v0.1.0 tag, this rev becomes
+    # the tagged commit and the Cargo.toml query becomes `tag = "v0.1.0"`.
     belay.url = "github:jeffutter/belay/579eeeb976b2a877030ff222f532b9b39069811a";
     home-manager = {
       url = "github:nix-community/home-manager";
@@ -169,6 +175,62 @@
             map (w: if pkgs.stdenv.hostPlatform.isLinux then ''"${w}"'' else lib.escapeShellArg w) ws
           );
 
+        # Every pin site must name one belay revision. The anchor is the rev in
+        # Cargo.toml, which is the code cairn compiles; everything else is compared to
+        # it. A Cargo.toml with no single such rev (a leftover branch pin, or two
+        # different revs) fails here rather than silently picking one.
+        belayRevMatches =
+          map
+            (
+              line:
+              builtins.match ''.*git = "https://github.com/jeffutter/belay", rev = "([0-9a-f]{40})".*''
+                line
+            )
+            (lib.splitString "\n" (builtins.readFile ./Cargo.toml));
+        belayRevs = lib.unique (builtins.filter lib.isList belayRevMatches);
+        belayRev =
+          if builtins.length belayRevs == 1 then builtins.head (builtins.head belayRevs) else null;
+
+        belayPinCheck = pkgs.runCommand "cairn-belay-pin-check" { } ''
+          set -eu
+          fail() { echo "FAIL: $1" >&2; exit 1; }
+          # Assert exactly $2 lines of file $1 contain the literal string $3.
+          count_is() {
+            got=$( { grep -F -- "$3" "$1" || true; } | wc -l )
+            [ "$got" = "$2" ] || fail "$1: wanted $2 line(s) matching '$3', found $got"
+          }
+
+          REV=${builtins.toJSON belayRev}
+          [ "$REV" != null ] || fail "Cargo.toml does not name exactly one belay rev"
+          echo "checking belay pins against $REV"
+
+          # Cargo.toml: every belay dependency names $REV, so none can still track a
+          # branch or repeat an earlier rev.
+          direct=$( { grep -c '^belay-' ${./Cargo.toml} || true; } )
+          [ "$direct" -ge 1 ] || fail "Cargo.toml names no belay dependency"
+          count_is ${./Cargo.toml} "$direct" "git = \"https://github.com/jeffutter/belay\", rev = \"$REV\""
+
+          # Cargo.lock: one source id for all of them, at $REV. Belay's crates depend on
+          # each other by path, so a second rev anywhere would resolve twice.
+          locked=$( { grep -F -- 'github.com/jeffutter/belay' ${./Cargo.lock} || true; } | wc -l )
+          [ "$locked" -ge 1 ] || fail "Cargo.lock names no belay crate"
+          count_is ${./Cargo.lock} "$locked" \
+            "source = \"git+https://github.com/jeffutter/belay?rev=$REV#$REV\""
+
+          # flake.nix: this input's url, and the revision Nix really fetched (a stale
+          # flake.lock shows up only in the second).
+          count_is ${./flake.nix} 1 "belay.url = \"github:jeffutter/belay/$REV\""
+          [ "${belay.rev}" = "$REV" ] \
+            || fail "flake.lock resolved belay to ${belay.rev}, but Cargo.toml pins $REV"
+
+          # Reusable workflows: three refs, all at $REV.
+          count_is ${./.github/workflows/ci.yml} 1 ".github/workflows/rust-ci.yml@$REV"
+          count_is ${./.github/workflows/cd.yml} 1 ".github/workflows/rust-release.yml@$REV"
+          count_is ${./.github/workflows/audit.yml} 1 ".github/workflows/rust-audit.yml@$REV"
+
+          touch $out
+        '';
+
         homeModuleCheck = pkgs.runCommand "cairn-home-module-check" { } ''
           set -eu
           fail() { echo "FAIL: $1" >&2; exit 1; }
@@ -226,7 +288,7 @@
         };
 
         checks = tool.checks // {
-          inherit herdr-mod homeModuleCheck;
+          inherit herdr-mod homeModuleCheck belayPinCheck;
         };
 
         devShells.default = pkgs.mkShell ({

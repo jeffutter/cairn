@@ -4,12 +4,15 @@ version = "0.3.1"
 edition = "2024"
 
 [dependencies]
-belay-cli = { git = "https://github.com/jeffutter/belay", branch = "main" }
-belay-core = { git = "https://github.com/jeffutter/belay", branch = "main" }
-belay-discovery = { git = "https://github.com/jeffutter/belay", branch = "main" }
-belay-git = { git = "https://github.com/jeffutter/belay", branch = "main" }
-belay-skill = { git = "https://github.com/jeffutter/belay", branch = "main" }
-belay-sqlite = { git = "https://github.com/jeffutter/belay", branch = "main" }
+# This rev is the single source of truth for the belay code cairn builds. The flake
+# input, flake.lock and the reusable-workflow refs in .github/workflows must name the
+# same revision; `belayPinCheck` in flake.nix fails `nix flake check` when they differ.
+belay-cli = { git = "https://github.com/jeffutter/belay", rev = "579eeeb976b2a877030ff222f532b9b39069811a" }
+belay-core = { git = "https://github.com/jeffutter/belay", rev = "579eeeb976b2a877030ff222f532b9b39069811a" }
+belay-discovery = { git = "https://github.com/jeffutter/belay", rev = "579eeeb976b2a877030ff222f532b9b39069811a" }
+belay-git = { git = "https://github.com/jeffutter/belay", rev = "579eeeb976b2a877030ff222f532b9b39069811a" }
+belay-skill = { git = "https://github.com/jeffutter/belay", rev = "579eeeb976b2a877030ff222f532b9b39069811a" }
+belay-sqlite = { git = "https://github.com/jeffutter/belay", rev = "579eeeb976b2a877030ff222f532b9b39069811a" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "form", "json", "multipart"] }
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4.3"
@@ -38,4 +41,4 @@ insta = "1"
 http-body-util = "0.1"
 tempfile = "3.27.0"
 tower = { version = "0.5", features = ["util"] }
-belay-test = { git = "https://github.com/jeffutter/belay", branch = "main" }
+belay-test = { git = "https://github.com/jeffutter/belay", rev = "579eeeb976b2a877030ff222f532b9b39069811a" }
