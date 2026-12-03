@@ -3,8 +3,8 @@
 //! Handlers call core in-process. SQLite connections are not `Sync`, so each
 //! request opens its own inside `spawn_blocking`. Everything an Agent supplied
 //! (names, authors, Section titles, markdown) is untrusted: text goes through
-//! maud's escaping, and markdown is rendered by [`render_blocks`], which
-//! drops raw HTML and unsafe link schemes. The page CSP ([`csp`]) is the
+//! maud's escaping, and markdown is rendered by `render_blocks`, which
+//! drops raw HTML and unsafe link schemes. The page CSP (`csp`) is the
 //! second line of defence; it forbids inline script and style.
 
 use std::collections::HashMap;

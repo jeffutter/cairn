@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   # The reusable workflow runs `nix flake check` (the crane checks in flake.nix:
-  # build, clippy, fmt and nextest) and `nix build`. Building through Nix is
+  # build, clippy, fmt, doc and nextest) and `nix build`. Building through Nix is
   # required, not just convenient: Pele and htmx are embedded from Nix-fetched
   # files (PELE_JS, HTMX_JS), so a plain cargo run would test a stubbed build.
   check:

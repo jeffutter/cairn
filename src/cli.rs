@@ -186,7 +186,7 @@ pub enum Command {
         /// Replace only this markdown Section ("A > B"); the file must start with its heading
         #[arg(long)]
         section: Option<String>,
-        /// Reply "addressed in <ref>" in these Threads (root comment ids, comma-separated); they stay open
+        /// Reply "addressed in `<ref>`" in these Threads (root comment ids, comma-separated); they stay open
         #[arg(long, value_delimiter = ',', value_name = "COMMENT_IDS")]
         addresses: Vec<i64>,
     },
@@ -272,7 +272,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<CommentAction>,
     },
-    /// Print SKILL.md for agents to stdout (--check <PATH>: exit 1 if an installed copy is stale)
+    /// Print SKILL.md for agents to stdout (--check `<PATH>`: exit 1 if an installed copy is stale)
     #[belay(local, hidden_from_skill)]
     Skill {
         /// Compare this installed copy with the current output; exit 0 if current, 1 if stale

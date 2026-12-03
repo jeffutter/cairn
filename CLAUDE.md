@@ -15,7 +15,7 @@ Build and test inside `nix develop` (or via direnv). It sets `PELE_JS` (Mermaid 
 - Build / run: `cargo build`, `cargo run -- <subcommand>`; dev server loop: `cargo watch -x 'run -- serve'`
 - Tests: `cargo nextest run` (or `cargo test`); single test: `cargo nextest run <name>` / `cargo test <name>`. Integration tests are `tests/cli.rs` and `tests/embeds.rs`; scoping tests shell out to `git`.
 - Lint: `cargo clippy --all-targets -- -D warnings`, `cargo fmt`
-- Full CI equivalent: `nix flake check` (build, clippy, fmt, nextest), then `nix build`
+- Full CI equivalent: `nix flake check` (build, clippy, fmt, doc, nextest), then `nix build`
 - Release: `cargo release patch|minor|major --execute` (dry run without `--execute`); tags trigger `cd.yml`
 
 ### Generated artifacts that tests guard

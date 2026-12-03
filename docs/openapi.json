@@ -1723,7 +1723,7 @@
           },
           "detail": {
             "type": "string",
-            "description": "The full cause-chain message the CLI prints on stderr for the same\nfailure, joined with `\": \"` by belay's `ErrorBody::new`."
+            "description": "The full cause-chain message the CLI prints on stderr for the same\nfailure, joined with `\": \"` by belay's `ErrorBody::new`. A non-loopback\n`--bind` exposes this text to every caller that can reach the port."
           },
           "status": {
             "type": "integer",

@@ -6,7 +6,7 @@ expression: text()
 name: cairn
 description: Submit documents, diagrams, images and html pages to cairn for human review, and read and answer the reviewer's Comments. Use when you want a human to review or comment on something you produced.
 cairn_version: 0.3.1
-hash: b92b2cb3572d7d0bb7c24543f3cb507a0f553bf6e91dd126d42ed2d416999b3a
+hash: f06fe79b73cc3ce8ac50c19a99ecdb2d014d5070addc1d6c01c71a1727854065
 ---
 
 # cairn
@@ -133,7 +133,7 @@ Replace an Artifact's content with a new Revision and print its ref
 - `<PATH>`: File, directory (html Bundle) or `-` for stdin (required)
 - `--base <BASE>`: Refuse unless this is still the latest Revision (exit 5)
 - `--section <SECTION>`: Replace only this markdown Section ("A > B"); the file must start with its heading
-- `--addresses <COMMENT_IDS>`: Reply "addressed in <ref>" in these Threads (root comment ids, comma-separated); they stay open
+- `--addresses <COMMENT_IDS>`: Reply "addressed in `<ref>`" in these Threads (root comment ids, comma-separated); they stay open
 
 ### `cairn get <TARGET> [OPTIONS]`
 
