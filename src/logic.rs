@@ -144,6 +144,23 @@ pub fn doctor(
     })
 }
 
+/// Stdin carries neither a name nor an extension, so a stdin `submit` needs
+/// both flags. The adapter checks this before resolving the source (CAI-52),
+/// so a live producer on the pipe is never drained; `submit` checks it again
+/// because a `Source::Stdin` can also arrive through a direct call.
+pub(crate) fn check_stdin_args(
+    is_stdin: bool,
+    kind: &Option<kind::Kind>,
+    name: &Option<String>,
+) -> Result<(), Error> {
+    if is_stdin && (kind.is_none() || name.is_none()) {
+        return Err(Error::Usage(
+            "submitting from stdin requires --kind and --name".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn submit(
     c: &Ctx,
     source: Source,
@@ -152,18 +169,13 @@ pub fn submit(
     format: Option<diagram::Format>,
 ) -> Result<artifact::Ref, Error> {
     let ctx = c.ctx;
-    let from_stdin = matches!(source, Source::Stdin(_));
     // Lossy only for the extension and messages; the real path is read below.
     let path_lossy = match &source {
         Source::Stdin(_) => "-".to_string(),
         Source::Path(p) => p.to_string_lossy().into_owned(),
     };
     let path = path_lossy.as_str();
-    if from_stdin && (kind.is_none() || name.is_none()) {
-        return Err(Error::Usage(
-            "submitting from stdin requires --kind and --name".into(),
-        ));
-    }
+    check_stdin_args(matches!(source, Source::Stdin(_)), &kind, &name)?;
     let is_dir = matches!(&source, Source::Path(p) if p.is_dir());
     // A directory can only be an html Bundle.
     let kind = match (kind, format, is_dir) {

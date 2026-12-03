@@ -128,9 +128,10 @@ mod roundtrip {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        // Invalid args make the child exit before it reads stdin, so the write can
-        // race with the exit and fail with a broken pipe. The exit code is what
-        // callers assert on, so the write result is intentionally ignored.
+        // CAI-52: invalid args now cause the child to exit before it reads
+        // stdin, so the write can race with the exit and fail with a broken
+        // pipe. The exit code is what callers assert on, so the write result is
+        // intentionally ignored.
         let _ = child.stdin.take().unwrap().write_all(b"# hi\n");
         child.wait_with_output().unwrap()
     }
@@ -151,6 +152,50 @@ mod roundtrip {
             Some(0),
             "{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// CAI-52: a misused stdin submit refuses before reading, so a producer on
+    /// the pipe is left alone. The child's stdin shares its file offset with this
+    /// process, which makes "did it read anything" observable rather than timed.
+    #[test]
+    fn stdin_submit_without_flags_leaves_stdin_unread() {
+        use std::io::Seek;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let payload = dir.path().join("payload");
+        // Far more than a 64 KiB pipe buffer, so any real read moves the offset.
+        std::fs::write(&payload, vec![b'a'; 8 * 1024 * 1024]).unwrap();
+
+        let mut f = std::fs::File::open(&payload).unwrap();
+        let out = base(&db)
+            .arg("submit")
+            .arg("-")
+            .stdin(Stdio::from(f.try_clone().unwrap()))
+            .output()
+            .unwrap();
+        assert_error(&out, Category::Usage);
+        assert_eq!(f.stream_position().unwrap(), 0, "refused submit read stdin");
+        assert!(!db.exists(), "a refused submit must not touch the database");
+
+        // Control: the same setup does show a read, so the assertion above has
+        // teeth. Valid flags, so the whole stream is consumed.
+        let mut g = std::fs::File::open(&payload).unwrap();
+        let out = base(&db)
+            .args(["submit", "-"])
+            .args(["--kind", "markdown", "--name", "n.md"])
+            .stdin(Stdio::from(g.try_clone().unwrap()))
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            g.stream_position().unwrap() > 0,
+            "control run did not read stdin"
         );
     }
 

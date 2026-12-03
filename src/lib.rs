@@ -120,6 +120,9 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
             name,
             format,
         } => {
+            // A `-` with a producer on the pipe costs up to 100 MiB to read, so
+            // settle the flags first (CAI-52).
+            logic::check_stdin_args(path.is_stdin(), &kind, &name)?;
             let source = path.resolve(&mut input, limits::MAX_AUDIO_INPUT_BYTES)?;
             Reply::new(logic::submit(&c, source, kind, name, format)?)
         }
