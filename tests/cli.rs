@@ -3585,7 +3585,7 @@ mod doctor {
 
 mod read_only {
     use super::{Category, Status, assert_error, assert_status, cairn};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     fn base(db: &Path) -> std::process::Command {
         let mut c = cairn();
@@ -3595,6 +3595,79 @@ mod read_only {
 
     fn json(b: &[u8]) -> serde_json::Value {
         serde_json::from_slice(b).unwrap()
+    }
+
+    /// A database holding the v3 schema, one version behind what this binary
+    /// supports. Returns its path; nothing in it is readable as current.
+    fn v3_database(dir: &Path) -> PathBuf {
+        let db = dir.join("v3.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE artifacts (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL CHECK (kind IN ('markdown','html','image','diagram')),
+                format TEXT CHECK (format IS NULL OR format IN ('mermaid','svg')),
+                name TEXT NOT NULL,
+                project_name TEXT,
+                project_root TEXT,
+                worktree TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE revisions (
+                artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+                number INTEGER NOT NULL,
+                author TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('agent','reviewer')),
+                session TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (artifact_id, number)
+            );
+            CREATE TABLE blobs (sha256 TEXT PRIMARY KEY, bytes BLOB NOT NULL);
+            CREATE TABLE revision_files (
+                artifact_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                sha256 TEXT NOT NULL REFERENCES blobs(sha256),
+                PRIMARY KEY (artifact_id, revision, path),
+                FOREIGN KEY (artifact_id, revision) REFERENCES revisions(artifact_id, number) ON DELETE CASCADE
+            );
+            CREATE TABLE comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                artifact_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                parent_id INTEGER REFERENCES comments(id) ON DELETE CASCADE,
+                author TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('agent','reviewer')),
+                session TEXT,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                line_start INTEGER,
+                line_end INTEGER,
+                quoted_text TEXT,
+                section_path TEXT,
+                status TEXT CHECK (status IS NULL OR status IN ('open','resolved')),
+                FOREIGN KEY (artifact_id, revision) REFERENCES revisions(artifact_id, number) ON DELETE CASCADE
+            );
+            CREATE INDEX comments_artifact ON comments(artifact_id, id);
+            CREATE INDEX comments_parent ON comments(parent_id);
+            CREATE TABLE embeds (
+                artifact_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                ordinal INTEGER NOT NULL,
+                target_id TEXT NOT NULL,
+                target_revision INTEGER NOT NULL,
+                pinned INTEGER NOT NULL,
+                PRIMARY KEY (artifact_id, revision, ordinal),
+                FOREIGN KEY (artifact_id, revision) REFERENCES revisions(artifact_id, number) ON DELETE CASCADE
+            );
+            PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        drop(conn);
+        db
     }
 
     #[test]
@@ -3658,75 +3731,7 @@ mod read_only {
     #[test]
     fn read_against_stale_v3_exits_eight_names_versions_user_version_unchanged() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("v3.db");
-        // Create a v3 database.
-        {
-            let conn = rusqlite::Connection::open(&db).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE artifacts (
-                    id TEXT PRIMARY KEY,
-                    kind TEXT NOT NULL CHECK (kind IN ('markdown','html','image','diagram')),
-                    format TEXT CHECK (format IS NULL OR format IN ('mermaid','svg')),
-                    name TEXT NOT NULL,
-                    project_name TEXT,
-                    project_root TEXT,
-                    worktree TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE revisions (
-                    artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
-                    number INTEGER NOT NULL,
-                    author TEXT NOT NULL,
-                    role TEXT NOT NULL CHECK (role IN ('agent','reviewer')),
-                    session TEXT,
-                    created_at TEXT NOT NULL,
-                    PRIMARY KEY (artifact_id, number)
-                );
-                CREATE TABLE blobs (sha256 TEXT PRIMARY KEY, bytes BLOB NOT NULL);
-                CREATE TABLE revision_files (
-                    artifact_id TEXT NOT NULL,
-                    revision INTEGER NOT NULL,
-                    path TEXT NOT NULL,
-                    media_type TEXT NOT NULL,
-                    size INTEGER NOT NULL,
-                    sha256 TEXT NOT NULL REFERENCES blobs(sha256),
-                    PRIMARY KEY (artifact_id, revision, path),
-                    FOREIGN KEY (artifact_id, revision) REFERENCES revisions(artifact_id, number) ON DELETE CASCADE
-                );
-                CREATE TABLE comments (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    artifact_id TEXT NOT NULL,
-                    revision INTEGER NOT NULL,
-                    parent_id INTEGER REFERENCES comments(id) ON DELETE CASCADE,
-                    author TEXT NOT NULL,
-                    role TEXT NOT NULL CHECK (role IN ('agent','reviewer')),
-                    session TEXT,
-                    body TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    line_start INTEGER,
-                    line_end INTEGER,
-                    quoted_text TEXT,
-                    section_path TEXT,
-                    status TEXT CHECK (status IS NULL OR status IN ('open','resolved')),
-                    FOREIGN KEY (artifact_id, revision) REFERENCES revisions(artifact_id, number) ON DELETE CASCADE
-                );
-                CREATE INDEX comments_artifact ON comments(artifact_id, id);
-                CREATE INDEX comments_parent ON comments(parent_id);
-                CREATE TABLE embeds (
-                    artifact_id TEXT NOT NULL,
-                    revision INTEGER NOT NULL,
-                    ordinal INTEGER NOT NULL,
-                    target_id TEXT NOT NULL,
-                    target_revision INTEGER NOT NULL,
-                    pinned INTEGER NOT NULL,
-                    PRIMARY KEY (artifact_id, revision, ordinal),
-                    FOREIGN KEY (artifact_id, revision) REFERENCES revisions(artifact_id, number) ON DELETE CASCADE
-                );
-                PRAGMA user_version = 3;",
-            )
-            .unwrap();
-        }
+        let db = v3_database(dir.path());
         let out = base(&db).args(["list", "--json"]).output().unwrap();
         assert_error(&out, Category::Storage);
         let v = json(&out.stderr);
@@ -3742,6 +3747,79 @@ mod read_only {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(uv, 3);
+    }
+
+    /// The paragraph in docs/cli.md under "Read and write commands", against one
+    /// stale database: the reads that open it refuse it, `doctor` reports it and
+    /// exits 0, and `status` and `view` never look at the schema at all.
+    #[test]
+    fn read_commands_answer_a_stale_database_per_the_documented_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = v3_database(dir.path());
+
+        // Every command that reaches db::open_read refuses the stale file.
+        for args in [
+            ["list", "--json"].as_slice(),
+            ["get", "abc"].as_slice(),
+            ["outline", "abc"].as_slice(),
+            ["embeds", "abc"].as_slice(),
+            ["comment", "list", "--json"].as_slice(),
+        ] {
+            let out = base(&db).args(args).output().unwrap();
+            assert_error(&out, Category::Storage);
+            let msg = json(&out.stderr)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                msg.contains("version 3") && msg.contains("supports 4"),
+                "{} did not name both versions: {msg}",
+                args.join(" ")
+            );
+        }
+
+        // `doctor` reports the same state instead of refusing: it is the command
+        // that shows the resolved path and both versions.
+        let out = base(&db).args(["doctor", "--json"]).output().unwrap();
+        assert_status(&out, Status::Done);
+        let v = json(&out.stdout);
+        assert_eq!(v["database"]["problem"], "behind");
+        assert_eq!(v["database"]["schema_version"], 3);
+        assert_eq!(v["database"]["supported"], 4);
+
+        // `view` and `status` answer from discovery alone, so a stale database
+        // changes neither result.
+        let out = base(&db).args(["view", "abc"]).output().unwrap();
+        assert_status(&out, Status::Done);
+        let shown = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            shown.starts_with("http://127.0.0.1:") && shown.contains("/a/abc"),
+            "unexpected url: {shown}"
+        );
+        let out = base(&db).args(["status"]).output().unwrap();
+        assert_error(&out, Category::NotFound);
+
+        // None of them migrated the file.
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        let uv: i64 = raw
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, 3);
+    }
+
+    /// The other half of the same paragraph: an absent database. `doctor` reports
+    /// it as `problem: missing` and exits 0, and creates nothing; it does not
+    /// read it as an empty store, since it never opens it.
+    #[test]
+    fn doctor_reports_a_missing_database_without_creating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let out = base(&db).args(["doctor", "--json"]).output().unwrap();
+        assert_status(&out, Status::Done);
+        let v = json(&out.stdout);
+        assert_eq!(v["database"]["problem"], "missing");
+        assert!(v["database"]["schema_version"].is_null());
+        assert!(!db.exists(), "doctor created the database file");
     }
 }
 
