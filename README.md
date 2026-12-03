@@ -35,14 +35,14 @@ Install it into your profile:
 nix profile install github:jeffutter/cairn
 ```
 
-Or add it to a flake. Add `cairn.url = "github:jeffutter/cairn";` to your inputs, then use `inputs.cairn.packages.${system}.default` in `environment.systemPackages` or `home.packages`. To pin a release, use `github:jeffutter/cairn/v0.3.1`.
+Or add it to a flake. Add `cairn.url = "github:jeffutter/cairn";` to your inputs, then use `inputs.cairn.packages.${system}.default` in `environment.systemPackages` or `home.packages`. To pin a release, use `github:jeffutter/cairn/v0.4.0`.
 
 ### From a GitHub release
 
 Each [release](https://github.com/jeffutter/cairn/releases) has a tarball and a `.sha256` file per platform. Download both, verify, and put `cairn` on your `PATH`:
 
 ```sh
-VERSION=v0.3.1
+VERSION=v0.4.0
 PLATFORM=macos-aarch64    # or linux-x86_64
 gh release download "$VERSION" -R jeffutter/cairn -p "cairn-$VERSION-$PLATFORM.*"
 shasum -a 256 -c "cairn-$VERSION-$PLATFORM.sha256"
