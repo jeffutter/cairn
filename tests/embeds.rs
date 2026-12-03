@@ -1,6 +1,9 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+use belay_core::Category;
+use belay_test::assert_error;
+
 fn run(db: &Path, args: &[&str]) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_cairn"));
     for v in [
@@ -148,13 +151,13 @@ fn bad_targets_exit_four_and_leave_nothing_behind() {
     ] {
         let before = fx.count("SELECT COUNT(*) FROM artifacts");
         let o = fx.md(&text);
-        assert_eq!(o.status.code(), Some(4), "{text}: {}", msg(&o));
+        assert_error(&o, Category::Invalid);
         assert!(msg(&o).contains(want), "{text}: {}", msg(&o));
         assert_eq!(fx.count("SELECT COUNT(*) FROM artifacts"), before);
     }
     let good = fx.submit("g.md", b"# g\n");
     let o = fx.edit(&good, "![a](cairn:nope)");
-    assert_eq!(o.status.code(), Some(4));
+    assert_error(&o, Category::Invalid);
     assert_eq!(
         fx.count(&format!(
             "SELECT COUNT(*) FROM revisions WHERE artifact_id = '{good}'"
@@ -169,7 +172,7 @@ fn section_edit_with_bad_ref_exits_four() {
     let md = fx.submit("g.md", b"# A\n\nbody\n");
     let f = file(fx.dir.path(), "s.md", b"# A\n\n![x](cairn:nope)\n");
     let o = run(&fx.db, &["edit", &md, "--section", "A", &f]);
-    assert_eq!(o.status.code(), Some(4), "{}", msg(&o));
+    assert_error(&o, Category::Invalid);
 }
 
 #[test]
@@ -212,10 +215,10 @@ fn dangling_embed_does_not_block_later_edits() {
 
     // A newly added or changed reference to the deleted Artifact is rejected.
     let o = fx.edit(&md, &format!("![a](cairn:{img}@1)\n![b](cairn:{img})\n"));
-    assert_eq!(o.status.code(), Some(4));
+    assert_error(&o, Category::Invalid);
     assert!(msg(&o).contains("no such artifact"), "{}", msg(&o));
     let o = fx.edit(&md, &format!("![a](cairn:{img}@2)\n"));
-    assert_eq!(o.status.code(), Some(4));
+    assert_error(&o, Category::Invalid);
 }
 
 fn embeds_json(fx: &Fx, target: &str) -> serde_json::Value {
@@ -301,8 +304,10 @@ fn embeds_verb_text_form_and_non_markdown_rejected() {
         id_of(&serde_json::from_slice(&fx.md(&format!("x\n![a](cairn:{img})\n")).stdout).unwrap());
     let t = String::from_utf8(run(&fx.db, &["--text", "embeds", &md]).stdout).unwrap();
     assert_eq!(t, format!("L2 cairn:{img} image -> @1\n"));
-    assert_eq!(run(&fx.db, &["embeds", &img]).status.code(), Some(4));
-    assert_eq!(run(&fx.db, &["embeds", "nosuch"]).status.code(), Some(3));
+    let o = run(&fx.db, &["embeds", &img]);
+    assert_error(&o, Category::Invalid);
+    let o = run(&fx.db, &["embeds", "nosuch"]);
+    assert_error(&o, Category::NotFound);
     let plain = fx.submit("t.md", b"# none\n");
     assert_eq!(
         ok(&fx.db, &["embeds", &plain])["embeds"]

@@ -1,5 +1,24 @@
 use std::process::Command;
 
+use belay_core::{Category, Status};
+use belay_test::{assert_error, assert_status};
+
+/// Asserts an exact exit status without naming a number.
+///
+/// `belay_test::assert_error` cannot be used where the point of the test is the
+/// shape of the output rather than the category of the failure - help written to
+/// stdout, or a plain-text error - since it requires an empty stdout and a JSON
+/// body. Callers pass `Category::X.exit()`.
+fn assert_exit(out: &std::process::Output, want: u8) {
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(want)),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
 /// The binary with the output-format environment cleared, so results do not
 /// depend on where `cargo test` runs (a Claude Code session sets all of these).
 fn cairn() -> Command {
@@ -23,7 +42,7 @@ fn cairn() -> Command {
 }
 
 mod roundtrip {
-    use super::cairn;
+    use super::{Category, assert_error, cairn};
     use std::io::Write;
     use std::process::Stdio;
 
@@ -89,22 +108,14 @@ mod roundtrip {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
         let out = base(&db).args(["get", "nope"]).output().unwrap();
-        assert_eq!(out.status.code(), Some(3));
-        assert_eq!(json(&out.stderr)["error"]["code"], "not_found");
+        assert_error(&out, Category::NotFound);
 
         let md = dir.path().join("a.md");
         std::fs::write(&md, "x").unwrap();
         let v = json(&base(&db).arg("submit").arg(&md).output().unwrap().stdout);
         let target = format!("{}@9", v["id"].as_str().unwrap());
-        assert_eq!(
-            base(&db)
-                .args(["get", &target])
-                .output()
-                .unwrap()
-                .status
-                .code(),
-            Some(3)
-        );
+        let out = base(&db).args(["get", &target]).output().unwrap();
+        assert_error(&out, Category::NotFound);
     }
 
     fn stdin_submit(db: &std::path::Path, args: &[&str]) -> std::process::Output {
@@ -128,15 +139,12 @@ mod roundtrip {
     fn stdin_requires_kind_and_name() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
-        assert_eq!(stdin_submit(&db, &[]).status.code(), Some(2));
-        assert_eq!(
-            stdin_submit(&db, &["--kind", "markdown"]).status.code(),
-            Some(2)
-        );
-        assert_eq!(
-            stdin_submit(&db, &["--name", "n.md"]).status.code(),
-            Some(2)
-        );
+        let out = stdin_submit(&db, &[]);
+        assert_error(&out, Category::Usage);
+        let out = stdin_submit(&db, &["--kind", "markdown"]);
+        assert_error(&out, Category::Usage);
+        let out = stdin_submit(&db, &["--name", "n.md"]);
+        assert_error(&out, Category::Usage);
         let out = stdin_submit(&db, &["--kind", "markdown", "--name", "n.md"]);
         assert_eq!(
             out.status.code(),
@@ -191,7 +199,7 @@ mod roundtrip {
         let md = dir.path().join("big.md");
         std::fs::write(&md, vec![b'a'; 10 * 1024 * 1024 + 1]).unwrap();
         let out = base(&db).arg("submit").arg(&md).output().unwrap();
-        assert_eq!(out.status.code(), Some(4));
+        assert_error(&out, Category::Invalid);
         assert!(String::from_utf8_lossy(&out.stderr).contains("10 MiB"));
 
         let mut child = base(&db)
@@ -207,7 +215,7 @@ mod roundtrip {
         });
         let out = child.wait_with_output().unwrap();
         w.join().unwrap();
-        assert_eq!(out.status.code(), Some(4));
+        assert_error(&out, Category::Invalid);
     }
 
     #[test]
@@ -244,16 +252,8 @@ mod roundtrip {
         let db = dir.path().join("c.db");
         let t = dir.path().join("a.txt");
         std::fs::write(&t, "x").unwrap();
-        assert_eq!(
-            base(&db)
-                .arg("submit")
-                .arg(&t)
-                .output()
-                .unwrap()
-                .status
-                .code(),
-            Some(4)
-        );
+        let out = base(&db).arg("submit").arg(&t).output().unwrap();
+        assert_error(&out, Category::Invalid);
     }
 
     fn submit_md(db: &std::path::Path, dir: &std::path::Path, text: &str) -> String {
@@ -297,7 +297,8 @@ mod roundtrip {
         assert_eq!(get(&format!("{id}@1")).stdout, b"one");
         assert_eq!(get(&format!("{id}@2")).stdout, b"two");
         assert_eq!(get(&id).stdout, b"two");
-        assert_eq!(get(&format!("{id}@3")).status.code(), Some(3));
+        let out = get(&format!("{id}@3"));
+        assert_error(&out, Category::NotFound);
     }
 
     #[test]
@@ -316,9 +317,8 @@ mod roundtrip {
                 .output()
                 .unwrap()
         };
-        assert_eq!(o.status.code(), Some(5));
+        assert_error(&o, Category::Conflict);
         let v = json(&o.stderr);
-        assert_eq!(v["error"]["code"], "conflict");
         let m = v["error"]["message"].as_str().unwrap();
         assert!(
             m.contains("latest_revision is 2") && m.contains("alice"),
@@ -393,19 +393,15 @@ mod roundtrip {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
         let id = submit_md(&db, dir.path(), "one");
-        assert_eq!(
-            edit_with(&db, dir.path(), "nope", "x", &[]).status.code(),
-            Some(3)
-        );
+        let out = edit_with(&db, dir.path(), "nope", "x", &[]);
+        assert_error(&out, Category::NotFound);
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
         conn.execute("DELETE FROM artifacts WHERE id = ?1", [&id])
             .unwrap();
         drop(conn);
-        assert_eq!(
-            edit_with(&db, dir.path(), &id, "x", &[]).status.code(),
-            Some(3)
-        );
+        let out = edit_with(&db, dir.path(), &id, "x", &[]);
+        assert_error(&out, Category::NotFound);
     }
 
     #[test]
@@ -413,15 +409,11 @@ mod roundtrip {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
         let id = submit_md(&db, dir.path(), "one");
-        assert_eq!(
-            edit_with(&db, dir.path(), &format!("{id}@1"), "x", &[])
-                .status
-                .code(),
-            Some(2)
-        );
+        let out = edit_with(&db, dir.path(), &format!("{id}@1"), "x", &[]);
+        assert_error(&out, Category::Usage);
         let big = "a".repeat(10 * 1024 * 1024 + 1);
         let o = edit_with(&db, dir.path(), &id, &big, &[]);
-        assert_eq!(o.status.code(), Some(4));
+        assert_error(&o, Category::Invalid);
         assert!(String::from_utf8_lossy(&o.stderr).contains("10 MiB"));
     }
 
@@ -432,7 +424,7 @@ mod roundtrip {
             .args(["submit", "-", "--kind", "markdown"])
             .output()
             .unwrap();
-        assert_eq!(o.status.code(), Some(2));
+        assert_error(&o, Category::Usage);
         assert!(String::from_utf8_lossy(&o.stderr).contains("--name"));
     }
 
@@ -468,7 +460,7 @@ mod roundtrip {
                 .args(&args)
                 .output()
                 .unwrap();
-            assert_eq!(o.status.code(), Some(4), "{args:?}");
+            assert_error(&o, Category::Invalid);
             assert!(String::from_utf8_lossy(&o.stderr).contains("--format applies only"));
         }
         let o = base(&db)
@@ -535,7 +527,7 @@ mod roundtrip {
 }
 
 mod list_delete {
-    use super::cairn;
+    use super::{Category, assert_error, cairn};
 
     fn base(db: &std::path::Path) -> std::process::Command {
         let mut c = cairn();
@@ -606,13 +598,7 @@ mod list_delete {
             .args(["list", "--json"])
             .output()
             .unwrap();
-        assert_eq!(
-            o.status.code(),
-            Some(8),
-            "{}",
-            String::from_utf8_lossy(&o.stderr)
-        );
-        assert_eq!(json(&o.stderr)["error"]["code"], "storage");
+        assert_error(&o, Category::Storage);
     }
 
     fn list(db: &std::path::Path, args: &[&str]) -> Vec<serde_json::Value> {
@@ -655,15 +641,8 @@ mod list_delete {
         assert!(r["project"].is_null());
         assert!(r["worktree"].is_null());
         assert_eq!(list(&db, &["--limit", "1"]).len(), 1);
-        assert_eq!(
-            base(&db)
-                .args(["list", "--limit", "0"])
-                .output()
-                .unwrap()
-                .status
-                .code(),
-            Some(2)
-        );
+        let o = base(&db).args(["list", "--limit", "0"]).output().unwrap();
+        assert_error(&o, Category::Usage);
     }
 
     #[test]
@@ -783,7 +762,7 @@ mod list_delete {
                 .args(["list", "--older-than", bad])
                 .output()
                 .unwrap();
-            assert_eq!(o.status.code(), Some(2), "{bad}");
+            assert_error(&o, Category::Usage);
         }
     }
 
@@ -806,28 +785,14 @@ mod list_delete {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
         let a = submit(&db, dir.path(), "a.md", b"a", &[]);
-        assert_eq!(
-            base(&db)
-                .args(["delete", &a])
-                .output()
-                .unwrap()
-                .status
-                .code(),
-            Some(2)
-        );
+        let out = base(&db).args(["delete", &a]).output().unwrap();
+        assert_error(&out, Category::Usage);
         assert_eq!(
             base(&db).args(["get", &a]).output().unwrap().status.code(),
             Some(0)
         );
-        assert_eq!(
-            base(&db)
-                .args(["delete", "--yes"])
-                .output()
-                .unwrap()
-                .status
-                .code(),
-            Some(2)
-        );
+        let out = base(&db).args(["delete", "--yes"]).output().unwrap();
+        assert_error(&out, Category::Usage);
     }
 
     #[test]
@@ -840,7 +805,7 @@ mod list_delete {
             .args(["delete", &a, &b, "missing", "--yes"])
             .output()
             .unwrap();
-        assert_eq!(o.status.code(), Some(3));
+        assert_error(&o, Category::NotFound);
         assert_eq!(list(&db, &[]).len(), 2);
         let o = base(&db)
             .args(["delete", &a, &b, &a, "--yes"])
@@ -849,10 +814,8 @@ mod list_delete {
         assert_eq!(o.status.code(), Some(0));
         assert_eq!(json(&o.stdout)["deleted"], serde_json::json!([a, b]));
         assert_eq!(list(&db, &[]).len(), 0);
-        assert_eq!(
-            base(&db).args(["get", &a]).output().unwrap().status.code(),
-            Some(3)
-        );
+        let out = base(&db).args(["get", &a]).output().unwrap();
+        assert_error(&out, Category::NotFound);
     }
 
     #[test]
@@ -869,7 +832,8 @@ mod list_delete {
                 .code(),
             Some(0)
         );
-        assert_eq!(edit(&db, dir.path(), &a, "x").status.code(), Some(3));
+        let out = edit(&db, dir.path(), &a, "x");
+        assert_error(&out, Category::NotFound);
     }
 
     fn blob_count(db: &std::path::Path) -> i64 {
@@ -916,7 +880,7 @@ mod list_delete {
 }
 
 mod sections {
-    use super::cairn;
+    use super::{Category, assert_error, cairn};
     use std::io::Write;
     use std::process::Stdio;
 
@@ -969,12 +933,7 @@ mod sections {
     }
 
     fn rejected(out: &std::process::Output) -> String {
-        assert_eq!(
-            out.status.code(),
-            Some(4),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert_error(out, Category::Invalid);
         json(&out.stderr)["error"]["message"]
             .as_str()
             .unwrap_or_default()
@@ -1082,7 +1041,7 @@ mod sections {
         ));
         // Stale base still conflicts.
         let out = edit_section(&db, &[&a, "--section", "Top v2", "--base", "1"], "# X\n");
-        assert_eq!(out.status.code(), Some(5));
+        assert_error(&out, Category::Conflict);
         let out = edit_section(&db, &[&a, "--section", "Top v2", "--base", "2"], "# X\n");
         assert_eq!(out.status.code(), Some(0));
     }
@@ -1115,7 +1074,7 @@ mod sections {
 }
 
 mod comments {
-    use super::cairn;
+    use super::{Category, Status, assert_error, assert_status, cairn};
 
     const DOC: &str = "# A\n\nalpha\n\n## B\n\nbeta\ngamma\n\n# C\n\ndelta\n";
 
@@ -1159,10 +1118,6 @@ mod comments {
         serde_json::from_slice(&o.stdout).unwrap()
     }
 
-    fn code(db: &std::path::Path, args: &[&str]) -> Option<i32> {
-        run(db, args).status.code()
-    }
-
     fn submit(db: &std::path::Path, dir: &std::path::Path, text: &str) -> String {
         let f = dir.join(format!("d{}.md", text.len()));
         std::fs::write(&f, text).unwrap();
@@ -1197,35 +1152,30 @@ mod comments {
         assert_eq!(v["stale"], false);
         // bad ranges
         for r in ["0-2", "3-99", "5-2", "x"] {
-            assert_eq!(
-                code(&db, &["comment", "add", &id, "x", "--lines", r]),
-                Some(2),
-                "{r}"
-            );
+            let out = run(&db, &["comment", "add", &id, "x", "--lines", r]);
+            assert_error(&out, Category::Usage);
         }
-        assert_eq!(
-            code(&db, &["comment", "add", &id, "x", "--section", "Nope"]),
-            Some(4)
-        );
+        let out = run(&db, &["comment", "add", &id, "x", "--section", "Nope"]);
+        assert_error(&out, Category::Invalid);
         // mixed locators are rejected
-        assert_eq!(
-            code(
-                &db,
-                &[
-                    "comment",
-                    "add",
-                    &id,
-                    "x",
-                    "--section",
-                    "A > B",
-                    "--lines",
-                    "7-8"
-                ]
-            ),
-            Some(2)
+        let out = run(
+            &db,
+            &[
+                "comment",
+                "add",
+                &id,
+                "x",
+                "--section",
+                "A > B",
+                "--lines",
+                "7-8",
+            ],
         );
-        assert_eq!(code(&db, &["comment", "add", "nope", "x"]), Some(3));
-        assert_eq!(code(&db, &["comment", "add", &id, ""]), Some(2));
+        assert_error(&out, Category::Usage);
+        let out = run(&db, &["comment", "add", "nope", "x"]);
+        assert_error(&out, Category::NotFound);
+        let out = run(&db, &["comment", "add", &id, ""]);
+        assert_error(&out, Category::Usage);
     }
 
     #[test]
@@ -1239,10 +1189,8 @@ mod comments {
         );
         assert_eq!(v["locator"]["section_path"], "A > B");
         assert_eq!(v["stale"], true);
-        assert_eq!(
-            code(&db, &["comment", "add", &id, "new", "--section", "A > B"]),
-            Some(4)
-        );
+        let out = run(&db, &["comment", "add", &id, "new", "--section", "A > B"]);
+        assert_error(&out, Category::Invalid);
     }
 
     #[test]
@@ -1252,10 +1200,8 @@ mod comments {
             .unwrap()
             .execute("UPDATE artifacts SET kind = 'html' WHERE id = ?1", [&id])
             .unwrap();
-        assert_eq!(
-            code(&db, &["comment", "add", &id, "x", "--lines", "1"]),
-            Some(4)
-        );
+        let out = run(&db, &["comment", "add", &id, "x", "--lines", "1"]);
+        assert_error(&out, Category::Invalid);
         // a whole-Revision comment is fine
         ok(&db, &["comment", "add", &id, "whole"]);
     }
@@ -1277,37 +1223,29 @@ mod comments {
         assert_eq!(r["latest_revision"], 3);
         assert_eq!(r["thread_id"], root["id"]);
         let rep = r["id"].as_i64().unwrap().to_string();
-        assert_eq!(
-            code(
-                &db,
-                &["comment", "add", &id, "x", "--reply", &rid, "--lines", "1"]
-            ),
-            Some(2)
+        let out = run(
+            &db,
+            &["comment", "add", &id, "x", "--reply", &rid, "--lines", "1"],
         );
-        assert_eq!(
-            code(
-                &db,
-                &[
-                    "comment",
-                    "add",
-                    &id,
-                    "x",
-                    "--reply",
-                    &rid,
-                    "--section",
-                    "A"
-                ]
-            ),
-            Some(2)
+        assert_error(&out, Category::Usage);
+        let out = run(
+            &db,
+            &[
+                "comment",
+                "add",
+                &id,
+                "x",
+                "--reply",
+                &rid,
+                "--section",
+                "A",
+            ],
         );
-        assert_eq!(
-            code(&db, &["comment", "add", &id, "x", "--reply", &rep]),
-            Some(2)
-        );
-        assert_eq!(
-            code(&db, &["comment", "add", &id, "x", "--reply", "9999"]),
-            Some(3)
-        );
+        assert_error(&out, Category::Usage);
+        let out = run(&db, &["comment", "add", &id, "x", "--reply", &rep]);
+        assert_error(&out, Category::Usage);
+        let out = run(&db, &["comment", "add", &id, "x", "--reply", "9999"]);
+        assert_error(&out, Category::NotFound);
         let t = ok(&db, &["comment", "list", &id]);
         assert_eq!(t["threads"][0]["replies"].as_array().unwrap().len(), 1);
         assert_eq!(t["threads"][0]["replies"][0]["role"], "reviewer");
@@ -1334,8 +1272,10 @@ mod comments {
         ok(&db, &["--role", "agent", "comment", "resolve", &rid]);
         ok(&db, &["comment", "resolve", &rid]);
         let rep_id = rep["id"].as_i64().unwrap().to_string();
-        assert_eq!(code(&db, &["comment", "resolve", &rep_id]), Some(2));
-        assert_eq!(code(&db, &["comment", "reopen", "999"]), Some(3));
+        let out = run(&db, &["comment", "resolve", &rep_id]);
+        assert_error(&out, Category::Usage);
+        let out = run(&db, &["comment", "reopen", "999"]);
+        assert_error(&out, Category::NotFound);
     }
 
     #[test]
@@ -1412,8 +1352,10 @@ mod comments {
                 .len(),
             1
         );
-        assert_eq!(code(&db, &["comment", "list", "nope"]), Some(3));
-        assert_eq!(code(&db, &["comment", "list", &format!("{id}@1")]), Some(2));
+        let out = run(&db, &["comment", "list", "nope"]);
+        assert_error(&out, Category::NotFound);
+        let out = run(&db, &["comment", "list", &format!("{id}@1")]);
+        assert_error(&out, Category::Usage);
         // session scoping: latest Revision's session
         assert_eq!(
             ok(&db, &["--session", "s9", "comment", "list"])["threads"]
@@ -1649,7 +1591,7 @@ mod comments {
         ok(&db, &["comment", "add", &id, "old"]);
         let before = highest(&db);
         let o = run(&db, &["comment", "list", "--wait", "--timeout", "1"]);
-        assert_eq!(o.status.code(), Some(7));
+        assert_status(&o, Status::TimedOut);
         assert!(o.stderr.is_empty());
         let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
         assert_eq!(v["threads"].as_array().unwrap().len(), 0);
@@ -1667,14 +1609,13 @@ mod comments {
         let o = run(&db, &["comment", "list", "--wait", "--since", "0"]);
         assert_eq!(o.status.code(), Some(0));
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
-        assert_eq!(
-            code(
-                &db,
-                &["comment", "list", "nope", "--wait", "--timeout", "1"]
-            ),
-            Some(3)
+        let out = run(
+            &db,
+            &["comment", "list", "nope", "--wait", "--timeout", "1"],
         );
-        assert_eq!(code(&db, &["comment", "list", "--timeout", "1"]), Some(2));
+        assert_error(&out, Category::NotFound);
+        let out = run(&db, &["comment", "list", "--timeout", "1"]);
+        assert_error(&out, Category::Usage);
     }
 
     #[test]
@@ -1715,7 +1656,8 @@ mod comments {
                 ],
             )
         };
-        assert_eq!(wait("bot").status.code(), Some(7));
+        let out = wait("bot");
+        assert_status(&out, Status::TimedOut);
         // Someone else sees the reply as new.
         assert_eq!(wait("other").status.code(), Some(0));
         // A different author's later comment wakes the editor.
@@ -1811,10 +1753,10 @@ mod comments {
         let foreign_here = ok(&db, &["comment", "add", &other, "f"])["id"]
             .as_i64()
             .unwrap();
-        for (ids, want) in [
-            (format!("{root},9999"), 3),
-            (reply.to_string(), 2),
-            (foreign_here.to_string(), 2),
+        for (ids, category) in [
+            (format!("{root},9999"), Category::NotFound),
+            (reply.to_string(), Category::Usage),
+            (foreign_here.to_string(), Category::Usage),
         ] {
             let o = base(&db)
                 .args(["edit", &id])
@@ -1822,16 +1764,12 @@ mod comments {
                 .args(["--addresses", &ids])
                 .output()
                 .unwrap();
-            assert_eq!(o.status.code(), Some(want), "{ids}");
+            assert_error(&o, category);
             let out = base(&db)
                 .args(["get", &format!("{id}@2")])
                 .output()
                 .unwrap();
-            assert_eq!(
-                out.status.code(),
-                Some(3),
-                "{ids}: revision 2 must not exist"
-            );
+            assert_error(&out, Category::NotFound);
             assert!(
                 thread_replies(&db, &id)[0]["replies"]
                     .as_array()
@@ -1844,7 +1782,7 @@ mod comments {
 }
 
 mod scoping {
-    use super::cairn;
+    use super::{Category, assert_error, cairn};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -2019,7 +1957,7 @@ mod scoping {
             &root,
             &["list", "--all-projects", "--project-root", "/x"],
         );
-        assert_eq!(o.status.code(), Some(2));
+        assert_error(&o, Category::Usage);
     }
 
     #[test]
@@ -2041,7 +1979,7 @@ mod scoping {
             vec!["--session", "s", "comment", "list", "--project-root", "x"],
         ] {
             let o = run(&db, &root, &args);
-            assert_eq!(o.status.code(), Some(2), "{args:?}");
+            assert_error(&o, Category::Usage);
         }
     }
 
@@ -2085,7 +2023,7 @@ mod scoping {
             &root,
             &["--project", "proj", "submit", f.to_str().unwrap()],
         );
-        assert_eq!(o.status.code(), Some(2));
+        assert_error(&o, Category::Usage);
 
         let target = t.join("elsewhere");
         std::fs::create_dir(&target).unwrap();
@@ -2135,7 +2073,7 @@ mod scoping {
             &root,
             &["--project", "", "submit", f.to_str().unwrap()],
         );
-        assert_eq!(o.status.code(), Some(2));
+        assert_error(&o, Category::Usage);
         let v = ok(&db, &t, &["list", "--all-worktrees"]);
         let nulls = v["artifacts"]
             .as_array()
@@ -2170,18 +2108,13 @@ mod scoping {
             .output()
             .unwrap();
         // The scope is unknown, which is a storage error, not a silent no-scope.
-        assert_eq!(
-            o.status.code(),
-            Some(8),
-            "{}",
-            String::from_utf8_lossy(&o.stderr)
-        );
+        assert_error(&o, Category::Storage);
         let o = cmd(&db, &root)
             .env("PATH", &empty)
             .arg("list")
             .output()
             .unwrap();
-        assert_eq!(o.status.code(), Some(8));
+        assert_error(&o, Category::Storage);
         // `--project none` never runs git.
         let o = cmd(&db, &root)
             .env("PATH", &empty)
@@ -2271,7 +2204,7 @@ mod scoping {
 }
 
 mod bundles {
-    use super::cairn;
+    use super::{Category, assert_error, cairn};
     use std::path::{Path, PathBuf};
 
     fn run(db: &Path, args: &[&str]) -> std::process::Output {
@@ -2296,10 +2229,6 @@ mod bundles {
         c.current_dir(std::env::temp_dir());
         c.arg("--db").arg(db).args(args);
         c.output().unwrap()
-    }
-
-    fn code(db: &Path, args: &[&str]) -> Option<i32> {
-        run(db, args).status.code()
     }
 
     fn ok(db: &Path, args: &[&str]) -> serde_json::Value {
@@ -2340,7 +2269,8 @@ mod bundles {
         let dir = d.path().join("nosite");
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("page.html"), "x").unwrap();
-        assert_eq!(code(&db, &["submit", s(&dir)]), Some(4));
+        let out = run(&db, &["submit", s(&dir)]);
+        assert_error(&out, Category::Invalid);
     }
 
     #[test]
@@ -2354,7 +2284,7 @@ mod bundles {
             std::fs::write(dir.join(format!("f{i}.txt")), "x").unwrap();
         }
         let o = run(&db, &["submit", s(&dir)]);
-        assert_eq!(o.status.code(), Some(4));
+        assert_error(&o, Category::Invalid);
         assert!(String::from_utf8_lossy(&o.stderr).contains("200 files"));
 
         let big = d.path().join("big");
@@ -2364,7 +2294,7 @@ mod bundles {
             std::fs::write(big.join(format!("b{i}.txt")), vec![b'a'; 9 * 1024 * 1024]).unwrap();
         }
         let o = run(&db, &["submit", s(&big)]);
-        assert_eq!(o.status.code(), Some(4));
+        assert_error(&o, Category::Invalid);
         assert!(String::from_utf8_lossy(&o.stderr).contains("25 MiB"));
     }
 
@@ -2374,13 +2304,16 @@ mod bundles {
         let db = d.path().join("c.db");
         let svg = d.path().join("x.svg");
         std::fs::write(&svg, "<svg/>").unwrap();
-        assert_eq!(code(&db, &["submit", s(&svg)]), Some(4));
-        assert_eq!(code(&db, &["submit", "--kind", "image", s(&svg)]), Some(4));
+        let out = run(&db, &["submit", s(&svg)]);
+        assert_error(&out, Category::Invalid);
+        let out = run(&db, &["submit", "--kind", "image", s(&svg)]);
+        assert_error(&out, Category::Invalid);
         let dir = site(d.path());
         std::fs::write(dir.join("x.exe"), "MZ").unwrap();
-        assert_eq!(code(&db, &["submit", s(&dir)]), Some(4));
+        let out = run(&db, &["submit", s(&dir)]);
+        assert_error(&out, Category::Invalid);
         std::fs::remove_file(dir.join("x.exe")).unwrap();
-        assert_eq!(code(&db, &["submit", s(&dir)]), Some(0));
+        assert_eq!(run(&db, &["submit", s(&dir)]).status.code(), Some(0));
     }
 
     #[test]
@@ -2390,7 +2323,8 @@ mod bundles {
         let db = d.path().join("c.db");
         let dir = site(d.path());
         std::os::unix::fs::symlink("/etc/hostname", dir.join("link.txt")).unwrap();
-        assert_eq!(code(&db, &["submit", s(&dir)]), Some(4));
+        let out = run(&db, &["submit", s(&dir)]);
+        assert_error(&out, Category::Invalid);
     }
 
     #[test]
@@ -2400,7 +2334,8 @@ mod bundles {
         let dir = site(d.path());
         let r = ok(&db, &["submit", s(&dir)]);
         let id = r["id"].as_str().unwrap();
-        assert_eq!(code(&db, &["get", id]), Some(2));
+        let out = run(&db, &["get", id]);
+        assert_error(&out, Category::Usage);
         let out = d.path().join("out");
         let l = ok(&db, &["get", id, "--out", s(&out)]);
         let paths: Vec<&str> = l["files"]
@@ -2440,7 +2375,8 @@ mod bundles {
         let out = d.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
         std::os::unix::fs::symlink(&target, out.join("index.html")).unwrap();
-        assert_eq!(code(&db, &["get", &id, "--out", s(&out)]), Some(4));
+        let got = run(&db, &["get", &id, "--out", s(&out)]);
+        assert_error(&got, Category::Refused);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious");
         assert!(!out.join("logo.png").exists());
     }
@@ -2466,7 +2402,8 @@ mod bundles {
             .as_str()
             .unwrap()
             .to_string();
-        assert_eq!(code(&db, &["get", &id]), Some(2));
+        let out = run(&db, &["get", &id]);
+        assert_error(&out, Category::Usage);
         let out = d.path().join("o2");
         let l = ok(&db, &["get", &id, "--out", s(&out)]);
         assert_eq!(l["files"][0]["media_type"], "image/png");
@@ -2478,7 +2415,8 @@ mod bundles {
             .as_str()
             .unwrap()
             .to_string();
-        assert_eq!(code(&db, &["get", &mid, "--out", s(&out)]), Some(2));
+        let out = run(&db, &["get", &mid, "--out", s(&out)]);
+        assert_error(&out, Category::Usage);
     }
 
     #[test]
@@ -2511,12 +2449,13 @@ mod bundles {
             .as_str()
             .unwrap()
             .to_string();
-        assert_eq!(code(&db, &["edit", &mid, s(&dir)]), Some(4));
+        let out = run(&db, &["edit", &mid, s(&dir)]);
+        assert_error(&out, Category::Invalid);
     }
 }
 
 mod diagrams {
-    use super::cairn;
+    use super::{Category, assert_error, cairn};
     use std::path::Path;
 
     #[cfg(not(cairn_pele_stub))]
@@ -2586,9 +2525,8 @@ mod diagrams {
         let db = dir.path().join("c.db");
         let f = file(dir.path(), "bad.mmd", "flowchart LR\n A -->\n");
         let o = run(&db, &["submit", &f]);
-        assert_eq!(o.status.code(), Some(4));
+        assert_error(&o, Category::Invalid);
         let v: serde_json::Value = serde_json::from_slice(&o.stderr).unwrap();
-        assert_eq!(v["error"]["code"], "invalid");
         assert!(
             v["error"]["message"]
                 .as_str()
@@ -2607,11 +2545,10 @@ mod diagrams {
         let db = dir.path().join("c.db");
         let id = id_of(&run(&db, &["submit", &file(dir.path(), "a.mmd", FLOW)]));
         let bad = file(dir.path(), "bad.mmd", "flowchart LR\n A -->\n");
-        assert_eq!(run(&db, &["edit", &id, &bad]).status.code(), Some(4));
-        assert_eq!(
-            run(&db, &["get", &format!("{id}@2")]).status.code(),
-            Some(3)
-        );
+        let o = run(&db, &["edit", &id, &bad]);
+        assert_error(&o, Category::Invalid);
+        let o = run(&db, &["get", &format!("{id}@2")]);
+        assert_error(&o, Category::NotFound);
         let good = file(dir.path(), "b.mmd", "flowchart TD\n X --> Y\n");
         assert_eq!(run(&db, &["edit", &id, &good]).status.code(), Some(0));
     }
@@ -2624,11 +2561,10 @@ mod diagrams {
         let id = id_of(&run(&db, &["submit", &f, "--format", "svg"]));
         assert_eq!(run(&db, &["get", &id]).stdout, SVG.as_bytes());
         let bad = file(dir.path(), "bad.svg", "<svg><g></svg>");
-        assert_eq!(
-            run(&db, &["submit", &bad, "--format", "svg"]).status.code(),
-            Some(4)
-        );
-        assert_eq!(run(&db, &["edit", &id, &bad]).status.code(), Some(4));
+        let o = run(&db, &["submit", &bad, "--format", "svg"]);
+        assert_error(&o, Category::Invalid);
+        let o = run(&db, &["edit", &id, &bad]);
+        assert_error(&o, Category::Invalid);
     }
 
     #[test]
@@ -2636,25 +2572,18 @@ mod diagrams {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
         let f = file(dir.path(), "d.svg", SVG);
-        assert_eq!(run(&db, &["submit", &f]).status.code(), Some(4));
-        assert_eq!(
-            run(&db, &["submit", &f, "--kind", "diagram"]).status.code(),
-            Some(4)
-        );
+        let o = run(&db, &["submit", &f]);
+        assert_error(&o, Category::Invalid);
+        let o = run(&db, &["submit", &f, "--kind", "diagram"]);
+        assert_error(&o, Category::Invalid);
         let md = file(dir.path(), "a.md", "# x\n");
-        assert_eq!(
-            run(&db, &["submit", &md, "--format", "svg"]).status.code(),
-            Some(4)
+        let o = run(&db, &["submit", &md, "--format", "svg"]);
+        assert_error(&o, Category::Invalid);
+        let o = run(
+            &db,
+            &["submit", &md, "--kind", "markdown", "--format", "svg"],
         );
-        assert_eq!(
-            run(
-                &db,
-                &["submit", &md, "--kind", "markdown", "--format", "svg"]
-            )
-            .status
-            .code(),
-            Some(4)
-        );
+        assert_error(&o, Category::Invalid);
     }
 
     #[test]
@@ -2663,17 +2592,14 @@ mod diagrams {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
         let id = id_of(&run(&db, &["submit", &file(dir.path(), "a.mmd", FLOW)]));
-        assert_eq!(run(&db, &["outline", &id]).status.code(), Some(4));
+        let o = run(&db, &["outline", &id]);
+        assert_error(&o, Category::Invalid);
         let out = dir.path().join("o");
-        assert_eq!(
-            run(
-                &db,
-                &["get", &id, "--out", out.to_str().unwrap(), "--section", "A"]
-            )
-            .status
-            .code(),
-            Some(2)
+        let got = run(
+            &db,
+            &["get", &id, "--out", out.to_str().unwrap(), "--section", "A"],
         );
+        assert_error(&got, Category::Usage);
         assert!(!out.exists());
     }
 
@@ -2722,7 +2648,7 @@ mod diagrams {
         let id = id_of(&run(&db, &["submit", &file(dir.path(), "a.md", "# x\n")]));
         let out = dir.path().join("o");
         let o = run(&db, &["get", &id, "--out", out.to_str().unwrap()]);
-        assert_eq!(o.status.code(), Some(2));
+        assert_error(&o, Category::Usage);
         assert!(String::from_utf8_lossy(&o.stderr).contains("--out is for"));
         assert!(!out.exists());
     }
@@ -2757,31 +2683,23 @@ mod diagrams {
         let md = file(dir.path(), "a.md", "# x\n");
         let id = id_of(&run(&db, &["submit", &md]));
         let o = run(&db, &["get", &id, "--render"]);
-        assert_eq!(o.status.code(), Some(2));
+        assert_error(&o, Category::Usage);
         assert!(String::from_utf8_lossy(&o.stderr).contains("--render"));
         let svg = file(dir.path(), "d.svg", SVG);
         let did = id_of(&run(&db, &["submit", &svg, "--format", "svg"]));
         let out = dir.path().join("o");
-        assert_eq!(
-            run(
-                &db,
-                &["get", &did, "--render", "--out", out.to_str().unwrap()]
-            )
-            .status
-            .code(),
-            Some(2)
+        let got = run(
+            &db,
+            &["get", &did, "--render", "--out", out.to_str().unwrap()],
         );
-        assert_eq!(
-            run(&db, &["get", &did, "--render", "--section", "A"])
-                .status
-                .code(),
-            Some(2)
-        );
+        assert_error(&got, Category::Usage);
+        let got = run(&db, &["get", &did, "--render", "--section", "A"]);
+        assert_error(&got, Category::Usage);
     }
 }
 
 mod serve {
-    use super::cairn;
+    use super::{Category, assert_error, cairn};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::process::Stdio;
@@ -2815,7 +2733,7 @@ mod serve {
             ])
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(1));
+        assert_error(&out, Category::Failure);
         assert!(String::from_utf8_lossy(&out.stderr).contains(&port.to_string()));
     }
 
@@ -2834,7 +2752,7 @@ mod serve {
             ])
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(1));
+        assert_error(&out, Category::Failure);
         assert!(String::from_utf8_lossy(&out.stderr).contains(&port.to_string()));
     }
 
@@ -2887,7 +2805,7 @@ mod serve {
         let db = dir.path().join("c.db");
         let socket = dir.path().join("c.db.sock");
         let none = client(&db, &["status"]);
-        assert_eq!(none.status.code(), Some(3), "{none:?}");
+        assert_error(&none, Category::NotFound);
 
         let mut server = Server::start(&db, &["--port", "0"]);
         let out = client(&db, &["status"]);
@@ -2935,7 +2853,7 @@ mod serve {
         );
 
         let second = serve_cmd(&db).args(["--port", "0"]).output().unwrap();
-        assert_eq!(second.status.code(), Some(1));
+        assert_error(&second, Category::Failure);
         let refusal = String::from_utf8_lossy(&second.stderr);
         assert!(refusal.contains(&ui), "{refusal}");
         assert!(
@@ -2946,7 +2864,8 @@ mod serve {
 
         assert!(server.stop("-TERM").success());
         assert!(!socket.exists());
-        assert_eq!(client(&db, &["status"]).status.code(), Some(3));
+        let after = client(&db, &["status"]);
+        assert_error(&after, Category::NotFound);
     }
 
     #[test]
@@ -3230,7 +3149,7 @@ mod doctor {
 }
 
 mod read_only {
-    use super::cairn;
+    use super::{Category, Status, assert_error, assert_status, cairn};
     use std::path::Path;
 
     fn base(db: &Path) -> std::process::Command {
@@ -3259,9 +3178,8 @@ mod read_only {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
         let out = base(&db).args(["get", "abc123"]).output().unwrap();
-        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert_error(&out, Category::NotFound);
         let v = json(&out.stderr);
-        assert_eq!(v["error"]["code"], "not_found");
         assert!(v["error"]["message"].as_str().unwrap().contains("abc123"));
         assert!(!db.exists(), "get created the database file");
     }
@@ -3271,7 +3189,7 @@ mod read_only {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
         let out = base(&db).args(["outline", "nosuch"]).output().unwrap();
-        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert_error(&out, Category::NotFound);
         assert!(!db.exists(), "outline created the database file");
     }
 
@@ -3298,7 +3216,7 @@ mod read_only {
             .args(["comment", "list", "--wait", "--timeout", "1", "--json"])
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(7), "{out:?}");
+        assert_status(&out, Status::TimedOut);
         assert!(!db.exists(), "comment wait created the database file");
     }
 
@@ -3375,9 +3293,8 @@ mod read_only {
             .unwrap();
         }
         let out = base(&db).args(["list", "--json"]).output().unwrap();
-        assert_eq!(out.status.code(), Some(8), "{out:?}");
+        assert_error(&out, Category::Storage);
         let v = json(&out.stderr);
-        assert_eq!(v["error"]["code"], "storage");
         let msg = v["error"]["message"].as_str().unwrap();
         assert!(msg.contains("version 3"), "missing found version: {msg}");
         assert!(
@@ -3394,59 +3311,60 @@ mod read_only {
 }
 
 mod view {
-    use super::cairn;
+    use super::{Category, assert_error, cairn};
 
-    fn run(args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+    fn run(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
         let mut c = cairn();
         for (k, v) in env {
             c.env(k, v);
         }
         // Not touching the database: point it somewhere that does not exist.
         c.args(["--db", "/nonexistent/dir/x.db", "view"]).args(args);
-        let out = c.output().unwrap();
-        (
-            out.status.code().unwrap(),
-            String::from_utf8(out.stdout).unwrap(),
-        )
+        c.output().unwrap()
+    }
+
+    /// The URL a successful `view` printed.
+    fn shown(args: &[&str], env: &[(&str, &str)]) -> String {
+        let out = run(args, env);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
     }
 
     #[test]
     fn default_base_and_port_env() {
+        assert_eq!(shown(&["abc23"], &[]), "http://127.0.0.1:7878/a/abc23\n");
         assert_eq!(
-            run(&["abc23"], &[]),
-            (0, "http://127.0.0.1:7878/a/abc23\n".into())
-        );
-        assert_eq!(
-            run(&["abc23@2"], &[("CAIRN_PORT", "9000")]),
-            (0, "http://127.0.0.1:9000/a/abc23@2\n".into())
+            shown(&["abc23@2"], &[("CAIRN_PORT", "9000")]),
+            "http://127.0.0.1:9000/a/abc23@2\n"
         );
     }
 
     #[test]
     fn url_flag_beats_env_and_trailing_slash_is_trimmed() {
         assert_eq!(
-            run(&["abc23"], &[("CAIRN_URL", "https://cairn.example/")]),
-            (0, "https://cairn.example/a/abc23\n".into())
+            shown(&["abc23"], &[("CAIRN_URL", "https://cairn.example/")]),
+            "https://cairn.example/a/abc23\n"
         );
         assert_eq!(
-            run(
+            shown(
                 &["--url", "http://h:1//", "abc23@3"],
                 &[("CAIRN_URL", "https://cairn.example")]
             ),
-            (0, "http://h:1/a/abc23@3\n".into())
+            "http://h:1/a/abc23@3\n"
         );
     }
 
     #[test]
     fn bad_target_is_a_usage_error() {
         for t in ["abc@0", "abc@x", "", "a/b"] {
-            assert_eq!(run(&[t], &[]).0, 2, "{t:?}");
+            let out = run(&[t], &[]);
+            assert_error(&out, Category::Usage);
         }
     }
 }
 
 mod output_format {
-    use super::cairn;
+    use super::{Category, assert_error, assert_exit, cairn};
     use std::path::Path;
     use std::process::Output;
 
@@ -3637,11 +3555,9 @@ mod output_format {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
         let o = run(&db, &["--json", "--text", "list"], &[]);
-        assert_eq!(o.status.code(), Some(2));
+        assert_error(&o, Category::Usage);
         let o = run(&db, &["list"], &[("CAIRN_FORMAT", "yaml")]);
-        assert_eq!(o.status.code(), Some(2));
-        let v: serde_json::Value = serde_json::from_slice(&o.stderr).unwrap();
-        assert_eq!(v["error"]["code"], "usage");
+        assert_error(&o, Category::Usage);
         // A flag decides before the env var is looked at.
         let o = run(&db, &["--json", "list"], &[("CAIRN_FORMAT", "yaml")]);
         assert_eq!(o.status.code(), Some(0));
@@ -3652,16 +3568,13 @@ mod output_format {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
         let o = run(&db, &["outline", "nosuch"], &[]);
-        assert_eq!(o.status.code(), Some(3));
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&o.stderr).unwrap()["error"]["code"],
-            "not_found"
-        );
+        assert_error(&o, Category::NotFound);
         for o in [
             run(&db, &["--text", "outline", "nosuch"], &[]),
             run(&db, &["outline", "nosuch"], &[("CAIRN_FORMAT", "text")]),
         ] {
-            assert_eq!(o.status.code(), Some(3));
+            // The text form has no JSON body, so `assert_error` cannot be used.
+            assert_exit(&o, Category::NotFound.exit());
             let e = String::from_utf8(o.stderr).unwrap();
             assert!(e.starts_with("error: ") && !is_json(&e), "{e}");
         }
@@ -3670,12 +3583,12 @@ mod output_format {
             &["--json", "outline", "nosuch"],
             &[("CAIRN_FORMAT", "text")],
         );
-        assert!(is_json(&String::from_utf8(o.stderr).unwrap()));
+        assert_error(&o, Category::NotFound);
     }
 }
 
 mod audio {
-    use super::cairn;
+    use super::{Category, assert_error, cairn};
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
@@ -3702,10 +3615,6 @@ mod audio {
         c.current_dir(std::env::temp_dir());
         c.arg("--db").arg(db).args(args);
         c.output().unwrap()
-    }
-
-    fn code(db: &Path, args: &[&str]) -> Option<i32> {
-        run(db, args).status.code()
     }
 
     fn ok(db: &Path, args: &[&str]) -> serde_json::Value {
@@ -3884,7 +3793,8 @@ mod audio {
         assert_eq!(files[0].0, "x.ogg");
 
         // `get --out` writes the converted file; `get` alone does not print it.
-        assert_eq!(code(&db, &["get", &id]), Some(2));
+        let got = run(&db, &["get", &id]);
+        assert_error(&got, Category::Usage);
         let out = d.path().join("out");
         let l = ok(&db, &["get", &id, "--out", s(&out)]);
         assert_eq!(l["files"][0]["path"], "x.ogg");
@@ -3910,7 +3820,7 @@ mod audio {
         let db = d.path().join("c.db");
         let big = vec![0u8; 100 * 1024 * 1024 + 1];
         let o = stdin_bytes(&db, &["-", "--kind", "audio", "--name", "big"], &big);
-        assert_eq!(o.status.code(), Some(4));
+        assert_error(&o, Category::Invalid);
         let err = String::from_utf8_lossy(&o.stderr);
         // belay's `ByteSource` reports the ceiling without the byte counts
         // (BELAY_FINDINGS.md, "Text arguments", gap 5).
@@ -3929,7 +3839,7 @@ mod audio {
         f.set_len(100 * 1024 * 1024 + 1).unwrap();
         drop(f);
         let o = run(&db, &["submit", s(&p)]);
-        assert_eq!(o.status.code(), Some(4));
+        assert_error(&o, Category::Invalid);
         assert!(
             String::from_utf8_lossy(&o.stderr).contains("100 MiB"),
             "{}",
@@ -4025,7 +3935,7 @@ mod audio {
         let p = d.path().join("big.md");
         std::fs::write(&p, vec![b'a'; 10 * 1024 * 1024 + 1]).unwrap();
         let o = run(&db, &["submit", s(&p)]);
-        assert_eq!(o.status.code(), Some(4));
+        assert_error(&o, Category::Invalid);
         assert!(
             String::from_utf8_lossy(&o.stderr).contains("per-file limit of 10 MiB"),
             "{}",
@@ -4035,7 +3945,7 @@ mod audio {
 }
 
 mod env_vars {
-    use super::cairn;
+    use super::{Category, assert_error, cairn};
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
 
@@ -4066,62 +3976,58 @@ mod env_vars {
     }
 
     /// Run `view` against a database that cannot exist, so only the URL/port
-    /// logic runs. Returns (exit code, stdout, stderr).
-    fn view(args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+    /// logic runs.
+    fn view(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
         let mut c = cairn();
         for (k, v) in env {
             c.env(k, v);
         }
         c.args(["--db", "/nonexistent/dir/x.db", "view"]).args(args);
-        let out = c.output().unwrap();
-        (
-            out.status.code().unwrap(),
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        )
+        c.output().unwrap()
     }
 
-    /// Run `serve` to completion (it must fail fast before binding), returning
-    /// (exit code, stderr).
-    fn serve_exit(env: &[(&str, &str)]) -> (i32, String) {
+    /// Run `serve` to completion (it must fail fast before binding).
+    fn serve_exit(env: &[(&str, &str)]) -> std::process::Output {
         let dir = tempfile::tempdir().unwrap();
         let mut c = cairn();
         for (k, v) in env {
             c.env(k, v);
         }
-        let out = c
-            .arg("--db")
+        c.arg("--db")
             .arg(dir.path().join("c.db"))
             .args(["serve", "--port", "0"])
             .output()
-            .unwrap();
-        (
-            out.status.code().unwrap(),
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        )
+            .unwrap()
+    }
+
+    /// The text a successful run printed on stdout.
+    fn stdout(out: &std::process::Output) -> String {
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).to_string()
     }
 
     #[test]
     fn empty_port_is_unset_for_view() {
-        let (code, stdout, _) = view(&["abc1"], &[("CAIRN_PORT", "")]);
-        assert_eq!(code, 0);
-        assert_eq!(stdout.trim_end(), "http://127.0.0.1:7878/a/abc1");
+        let out = stdout(&view(&["abc1"], &[("CAIRN_PORT", "")]));
+        assert_eq!(out.trim_end(), "http://127.0.0.1:7878/a/abc1");
     }
 
     #[test]
     fn empty_url_is_unset_for_view() {
-        let (code, with_var, _) = view(&["abc1"], &[("CAIRN_URL", "")]);
-        let (_, without_var, _) = view(&["abc1"], &[]);
-        assert_eq!(code, 0);
+        let with_var = stdout(&view(&["abc1"], &[("CAIRN_URL", "")]));
+        let without_var = stdout(&view(&["abc1"], &[]));
         assert_eq!(with_var, without_var);
         assert_eq!(without_var.trim_end(), "http://127.0.0.1:7878/a/abc1");
     }
 
     #[test]
     fn unparsable_port_exits_two_naming_the_variable() {
-        let (code, _, stderr) = view(&["abc1"], &[("CAIRN_PORT", "not-a-port")]);
-        assert_eq!(code, 2, "{stderr}");
-        assert!(stderr.contains("CAIRN_PORT"), "{stderr}");
+        let out = view(&["abc1"], &[("CAIRN_PORT", "not-a-port")]);
+        assert_error(&out, Category::Usage);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("CAIRN_PORT"),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -4157,16 +4063,22 @@ mod env_vars {
 
     #[test]
     fn unparsable_content_port_exits_two_naming_the_variable() {
-        let (code, stderr) = serve_exit(&[("CAIRN_CONTENT_PORT", "not-a-port")]);
-        assert_eq!(code, 2, "{stderr}");
-        assert!(stderr.contains("CAIRN_CONTENT_PORT"), "{stderr}");
+        let out = serve_exit(&[("CAIRN_CONTENT_PORT", "not-a-port")]);
+        assert_error(&out, Category::Usage);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("CAIRN_CONTENT_PORT"),
+            "{out:?}"
+        );
     }
 
     #[test]
     fn unparsable_bind_exits_two_naming_the_variable() {
-        let (code, stderr) = serve_exit(&[("CAIRN_BIND", "not-an-ip")]);
-        assert_eq!(code, 2, "{stderr}");
-        assert!(stderr.contains("CAIRN_BIND"), "{stderr}");
+        let out = serve_exit(&[("CAIRN_BIND", "not-an-ip")]);
+        assert_error(&out, Category::Usage);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("CAIRN_BIND"),
+            "{out:?}"
+        );
     }
 
     // Precedence pins: an explicit empty value stated on the command line still
@@ -4193,7 +4105,7 @@ mod env_vars {
 }
 
 mod usage {
-    use super::cairn;
+    use super::{Category, assert_error, assert_exit, cairn};
 
     /// A nameless call must not touch the database or detect a project, so point
     /// it at an impossible db and clear the rest of the role/env state.
@@ -4225,7 +4137,7 @@ mod usage {
         let out = run(args);
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-        assert_eq!(out.status.code(), Some(2), "args {args:?}: {stderr}");
+        assert_exit(&out, Category::Usage.exit());
         assert!(
             stdout.starts_with(first_line),
             "args {args:?} stdout should start with the about line: {stdout}"
@@ -4289,7 +4201,7 @@ mod usage {
         // line) must not appear in the JSON error body.
         for args in [vec!["submitt"], vec!["comment", "ad"]] {
             let out = run(&args);
-            assert_eq!(out.status.code(), Some(2), "args {args:?}");
+            assert_error(&out, Category::Usage);
             let message = json(&out.stderr)["error"]["message"]
                 .as_str()
                 .unwrap_or_default()
