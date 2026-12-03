@@ -3550,15 +3550,18 @@ mod output_format {
         assert!(is_json(&stdout(&run(&db, &["list"], &[]))));
     }
 
+    // Only the case where a flag decides before the env var is read. The two
+    // exit-2 cases are belay's format resolution, not cairn's: both flags at
+    // once is `ResolveError::BothFormats` (belay-core/src/format.rs:62), tested
+    // by `both_format_flags_are_rejected` (belay-core/tests/contract.rs:367),
+    // and a bad variable is `ResolveError::BadValue` (format.rs:74), tested by
+    // `a_bad_format_variable_is_rejected` (contract.rs:378). The `CAIRN_FORMAT`
+    // prefix itself is proved by `check_binary`'s format-variable runs
+    // (belay-test/src/lib.rs:137-143), which build the name from `cairn::cli::TOOL`.
     #[test]
-    fn both_flags_and_bad_cairn_format_exit_two() {
+    fn format_flag_decides_before_the_variable_is_read() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("c.db");
-        let o = run(&db, &["--json", "--text", "list"], &[]);
-        assert_error(&o, Category::Usage);
-        let o = run(&db, &["list"], &[("CAIRN_FORMAT", "yaml")]);
-        assert_error(&o, Category::Usage);
-        // A flag decides before the env var is looked at.
         let o = run(&db, &["--json", "list"], &[("CAIRN_FORMAT", "yaml")]);
         assert_eq!(o.status.code(), Some(0));
     }

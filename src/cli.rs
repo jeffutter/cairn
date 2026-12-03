@@ -432,24 +432,20 @@ impl Cli {
 mod tests {
     use super::*;
 
-    /// Run `args` through belay's parser with only `vars` in the environment.
-    fn resolve(args: &[&str], vars: &[(&str, &str)]) -> Context {
-        let env = belay_core::Env {
-            vars: vars
-                .iter()
-                .map(|(k, v)| (k.to_string(), (*v).into()))
-                .collect(),
-            ..Default::default()
-        };
-        let args = std::iter::once("cairn")
-            .chain(args.iter().copied())
-            .chain(["get", "x"])
-            .map(Into::into)
-            .collect();
-        let (bc, root) = belay_cli::Cli::parse::<Cli>(&TOOL, args, env.clone()).unwrap();
-        root.resolve(bc.caller().unwrap(), bc.globals(), &env)
-            .unwrap()
-            .0
+    /// Map a hand-built `Caller` through cairn's own `Context` construction.
+    ///
+    /// The caller is given, not resolved: belay owns identity resolution
+    /// (`belay-core/src/identity.rs:126`), so these tests only check what cairn
+    /// does with the answer.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "tests parse a fixed argv, not the process one"
+    )]
+    fn mapped(caller: &Caller) -> Context {
+        let env = belay_core::Env::default();
+        let root = Cli::try_parse_from(["cairn", "--db", "/d", "get", "x"]).unwrap();
+        let globals = root.globals();
+        root.resolve(caller, &globals, &env).unwrap().0
     }
 
     #[test]
@@ -464,34 +460,33 @@ mod tests {
         assert_eq!(err.exit_code(), 8);
     }
 
+    // Which side is acting, and whether the session was named for this tool, are
+    // decided by belay: `author_and_session_prefer_the_flag_then_the_variable`
+    // (belay-core/tests/contract.rs:258) and
+    // `the_claude_session_is_used_only_with_the_fallback` (contract.rs:282).
+    // What is cairn's own is the mapping into `Context` below.
     #[test]
-    fn explicit_author_and_session() {
-        let ctx = resolve(
-            &[
-                "--author",
-                "bot",
-                "--session",
-                "s1",
-                "--project",
-                "p",
-                "--db",
-                "/d",
-            ],
-            &[],
-        );
+    fn context_maps_the_resolved_caller() {
+        let mut caller = Caller {
+            role: belay_core::Role::Human,
+            role_label: "reviewer",
+            role_reason: belay_core::RoleReason::Default,
+            author: "bot".into(),
+            session: Some("s1".into()),
+            session_explicit: true,
+        };
+        let ctx = mapped(&caller);
+        assert_eq!(ctx.role, Role::Reviewer);
         assert_eq!(ctx.author, "bot");
         assert_eq!(ctx.session.as_deref(), Some("s1"));
-        assert_eq!(ctx.project.as_deref(), Some("p"));
-    }
+        assert_eq!(ctx.session_explicit.as_deref(), Some("s1"));
 
-    #[test]
-    fn explicit_session_excludes_fallback() {
-        let vars = [("CLAUDE_CODE_SESSION_ID", "fallback")];
-        let ctx = resolve(&["--db", "/d"], &vars);
-        assert_eq!(ctx.session.as_deref(), Some("fallback"));
+        // A session that came from the fallback stays out of
+        // `session_explicit`, which is what keeps `list` from filtering by it.
+        caller.session_explicit = false;
+        let ctx = mapped(&caller);
+        assert_eq!(ctx.session.as_deref(), Some("s1"));
         assert_eq!(ctx.session_explicit, None);
-        let ctx = resolve(&["--db", "/d", "--session", "s"], &vars);
-        assert_eq!(ctx.session_explicit.as_deref(), Some("s"));
     }
 
     #[test]
