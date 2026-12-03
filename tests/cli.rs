@@ -4087,8 +4087,7 @@ mod audio {
         let o = stdin_bytes(&db, &["-", "--kind", "audio", "--name", "big"], &big);
         assert_error(&o, Category::Invalid);
         let err = String::from_utf8_lossy(&o.stderr);
-        // belay's `ByteSource` reports the ceiling without the byte counts
-        // (BELAY_FINDINGS.md, "Text arguments", gap 5).
+        // belay's `ByteSource` reports the ceiling without the byte counts.
         assert!(err.contains("over the size limit"), "{err}");
         // Refused while reading stdin, before the database is opened.
         assert!(!db.exists());

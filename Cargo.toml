@@ -6,8 +6,7 @@ edition = "2024"
 [dependencies]
 # The tag is the single source of truth for what cairn asks for; the commit it names
 # is fixed by Cargo.lock. The flake input, Cargo.lock and the reusable-workflow refs in
-# .github/workflows must agree on that commit; `belayPinCheck` in flake.nix fails
-# `nix flake check` when they differ.
+# .github/workflows must agree on that commit.
 belay-cli = { git = "https://github.com/jeffutter/belay", tag = "v0.1.1" }
 belay-core = { git = "https://github.com/jeffutter/belay", tag = "v0.1.1" }
 belay-discovery = { git = "https://github.com/jeffutter/belay", tag = "v0.1.1" }

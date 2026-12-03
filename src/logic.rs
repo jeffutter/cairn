@@ -99,8 +99,8 @@ pub fn view(c: &Ctx, target: &str, url: Option<&str>, port: u16) -> Result<Strin
 /// What this call resolved about its own setup, as belay's `Diagnostics`. Reads
 /// only: it neither creates nor migrates the database, and reports a missing one
 /// as `problem: missing`. `scope` is the git scope of the cwd, so `--project`
-/// changes what a call sees without changing that line (`BELAY_FINDINGS.md`
-/// Finding 17); an unreadable cwd leaves the part out entirely.
+/// changes what a call sees without changing that line;
+/// an unreadable cwd leaves the part out entirely.
 pub fn doctor(
     c: &Ctx,
     caller: &Caller,
