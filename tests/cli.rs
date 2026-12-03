@@ -43,8 +43,10 @@ fn cairn() -> Command {
 
 mod roundtrip {
     use super::{Category, assert_error, cairn};
+    use belay_test::{Terminals, run_in_terminals};
     use std::io::Write;
     use std::process::Stdio;
+    use std::time::Duration;
 
     fn base(db: &std::path::Path) -> std::process::Command {
         let mut c = cairn();
@@ -197,6 +199,52 @@ mod roundtrip {
             g.stream_position().unwrap() > 0,
             "control run did not read stdin"
         );
+    }
+
+    /// CAI-53: `cairn submit -` refuses standard input attached to a terminal,
+    /// before reading any of it. The refusal is `TextCause::Terminal`, which
+    /// categorizes as Usage (exit 2); see crates/belay-cli/src/text.rs.
+    ///
+    /// Two failure modes for whoever reads this next:
+    /// - Where no pseudo-terminal can be opened, `run_in_terminals` panics
+    ///   ("cannot open a pseudo-terminal") rather than falling back to a pipe,
+    ///   because a pipe would make the check meaningless. This adds no new demand
+    ///   on the environment: tests/contract.rs already opens pty streams through
+    ///   `belay_test::check_binary`, so the suite needs ptys today.
+    /// - If the refusal ever regressed, cairn would block reading the input
+    ///   terminal until the timeout, `run_in_terminals` would return
+    ///   `ErrorKind::TimedOut`, and the unwrap below fails loudly with the reason.
+    #[test]
+    fn submit_stdin_on_a_terminal_is_refused_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.db");
+        let mut c = base(&db);
+        c.args(["submit", "-", "--kind", "markdown", "--name", "x.md"]);
+        // Only stdin is a terminal; stdout and stderr stay pipes so the JSON
+        // error body is captured verbatim. --kind and --name are required so the
+        // child reaches the terminal branch instead of CAI-52's missing-flag
+        // refusal, which is also Usage and also exits 2.
+        let captured = run_in_terminals(
+            c,
+            Terminals {
+                stdin: true,
+                ..Terminals::default()
+            },
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let out = std::process::Output {
+            status: captured.status,
+            stdout: captured.stdout,
+            stderr: captured.stderr,
+        };
+        assert_error(&out, Category::Usage);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("terminal"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!db.exists(), "a refused submit must not touch the database");
     }
 
     #[test]
