@@ -2936,7 +2936,13 @@ mod serve {
 
         let second = serve_cmd(&db).args(["--port", "0"]).output().unwrap();
         assert_eq!(second.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&second.stderr).contains(&ui));
+        let refusal = String::from_utf8_lossy(&second.stderr);
+        assert!(refusal.contains(&ui), "{refusal}");
+        assert!(
+            refusal.contains(&server.child.id().to_string()),
+            "{refusal}"
+        );
+        assert!(refusal.contains(env!("CARGO_PKG_VERSION")), "{refusal}");
 
         assert!(server.stop("-TERM").success());
         assert!(!socket.exists());

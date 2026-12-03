@@ -181,21 +181,19 @@ pub fn serve(db_path: &Path, options: Options, bc: &belay_cli::Cli) -> Result<()
     let host = url_host(options.bind, options.advertise_host.as_deref())?;
     // Create and migrate the database up front so a bad path fails here.
     db::open(db_path)?;
-    let claim = belay_discovery::Claim::acquire(db_path).map_err(|e| match e {
-        // belay's message does not carry the holder's URL; name it here.
-        belay_discovery::Error::AlreadyServing { db, holder } => {
-            let at = holder
-                .as_ref()
-                .and_then(|h| h.app.get("ui"))
-                .and_then(|u| u.as_str())
-                .map(|u| format!(" at {u}"))
-                .unwrap_or_default();
-            Error::Failure(format!(
-                "a cairn server{at} is already serving {}",
-                db.display()
-            ))
+    let claim = belay_discovery::Claim::acquire(db_path).map_err(|e| {
+        // belay words the refusal; name the server it found holding the lock.
+        let held = match &e {
+            belay_discovery::Error::AlreadyServing {
+                holder: Some(holder),
+                ..
+            } => Some(control::held_by(holder)),
+            _ => None,
+        };
+        match held {
+            Some(held) => Error::Failure(format!("{e}{held}")),
+            None => e.into(),
         }
-        other => other.into(),
     })?;
     let ui_listener = bind(options.bind, options.ui_port)?;
     let content_listener = bind(options.bind, options.content_port)?;
