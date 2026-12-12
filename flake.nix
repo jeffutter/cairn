@@ -13,7 +13,7 @@
     # To bump belay: edit the tag in Cargo.toml, `cargo check` to refresh Cargo.lock,
     # edit this url, `nix flake lock`, point the three workflow refs at the commit the
     # tag names, then `nix flake check`.
-    belay.url = "github:jeffutter/belay/v0.1.1";
+    belay.url = "github:jeffutter/belay/v0.1.3";
     home-manager = {
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";

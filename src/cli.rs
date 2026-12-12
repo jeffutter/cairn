@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use belay_cli::{ByteSource, Globals, Parsed, PositionalText, stated, variable};
+use belay_cli::{ByteSource, Globals, Parsed, PositionalText, Shell, stated, variable};
 use belay_core::{Caller, Specs, ToolInfo};
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -279,6 +279,13 @@ pub enum Command {
         /// Compare this installed copy with the current output; exit 0 if current, 1 if stale
         #[arg(long, value_name = "PATH")]
         check: Option<String>,
+    },
+    /// Print shell completions for cairn to stdout
+    #[belay(local, hidden_from_skill)]
+    Completions {
+        /// The shell to complete for
+        #[arg(value_enum)]
+        shell: Shell,
     },
     /// Delete Artifacts with all their Revisions
     #[belay(writes)]

@@ -75,6 +75,14 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
             Some(path) => Reply::new(skill::skill().check(std::path::Path::new(&path))?),
         });
     }
+    if let Command::Completions { shell } = command {
+        use clap::CommandFactory;
+        return Ok(Reply::new(belay_cli::Completions::new(
+            cli::Cli::command(),
+            shell,
+            cli::TOOL.name,
+        )));
+    }
     if let Command::Status = command {
         let status = belay_discovery::query::<control::Status>(&ctx.db_path)?.ok_or_else(|| {
             Error::NotFound(format!(
@@ -179,6 +187,7 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
         Command::Comment { .. }
         | Command::Serve { .. }
         | Command::Skill { .. }
+        | Command::Completions { .. }
         | Command::Status
         | Command::Doctor => {
             unreachable!("handled above")
