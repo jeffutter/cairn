@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use axum::Extension;
 use axum::Form;
@@ -19,8 +19,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use maud::{DOCTYPE, Markup, PreEscaped, html};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -34,6 +34,7 @@ use crate::error::Error;
 use crate::kind::Kind;
 use crate::scope::{ScopeFilter, Selection};
 use crate::sections;
+use crate::serve::Renderer;
 
 const HTMX_JS: &str = include_str!(env!("HTMX_JS"));
 const APP_CSS: &str = include_str!("ui/style.css");
@@ -53,10 +54,11 @@ static JS_HASH: LazyLock<String> = LazyLock::new(|| short_hash(APP_JS));
 
 /// The UI's own CSP. Script and style only from this origin (no inline), no
 /// framing except by itself, Artifact images, media and frames only from the
-/// content origin.
+/// content origin. `data:` images exist for inline Mermaid diagrams, which are
+/// shown as `<img>` (an image cannot run script or load anything).
 pub(crate) fn csp(content: &str) -> HeaderValue {
     HeaderValue::from_str(&format!(
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src {content}; \
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src {content} data:; \
          media-src {content}; connect-src 'self'; frame-src {content}; form-action 'self'; \
          base-uri 'none'; frame-ancestors 'self'"
     ))
@@ -67,6 +69,7 @@ pub(crate) fn csp(content: &str) -> HeaderValue {
 pub(crate) struct UiState {
     pub db_path: PathBuf,
     pub reviewer: String,
+    pub renderer: Renderer,
 }
 
 /// The two origins as the requesting browser addresses this server: the same
@@ -288,6 +291,114 @@ fn resolve_embeds(conn: &Connection, origin: &str, text: &str) -> Result<Embeds,
         out.insert(dest_url.to_string(), target);
     }
     Ok(out)
+}
+
+/// The Mermaid fences of a markdown text with the outcome of rendering each:
+/// the image as a `data:` URI, or the engine's message. Keyed by source.
+type Diagrams = HashMap<String, Result<String, String>>;
+
+/// Rendered results by SHA-256 of the source. The live region is polled every
+/// 2 s and resends the document, so an unchanged diagram must not be rendered
+/// again. Cleared when full, which bounds memory without eviction bookkeeping.
+static DIAGRAM_CACHE: LazyLock<Mutex<HashMap<String, Result<String, String>>>> =
+    LazyLock::new(Default::default);
+const DIAGRAM_CACHE_MAX: usize = 64;
+
+/// Bytes an SVG `data:` URI keeps literal; everything else is percent-encoded.
+const DATA_URI: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'&')
+    .add(b'\'')
+    .add(b'<')
+    .add(b'>')
+    .add(b'`');
+
+/// The `mermaid` fences of `text`, once each, in document order.
+fn mermaid_sources(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur: Option<String> = None;
+    for ev in Parser::new_ext(text, md_options()) {
+        match ev {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) if is_mermaid(&info) => {
+                cur = Some(String::new());
+            }
+            Event::Text(t) => {
+                if let Some(c) = &mut cur {
+                    c.push_str(&t);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(c) = cur.take()
+                    && !out.contains(&c)
+                {
+                    out.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether a fence's info string names Mermaid (first word, any case).
+fn is_mermaid(info: &str) -> bool {
+    info.split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("mermaid"))
+}
+
+/// Render each Mermaid source through the shared engine, using the cache.
+async fn render_diagrams(renderer: &Renderer, sources: Vec<String>) -> Diagrams {
+    let mut out = Diagrams::new();
+    for src in sources {
+        let key = artifact::hex(&Sha256::digest(src.as_bytes()));
+        let hit = DIAGRAM_CACHE.lock().ok().and_then(|c| c.get(&key).cloned());
+        let res = match hit {
+            Some(r) => r,
+            None => {
+                let r = match renderer.render(src.clone()).await {
+                    Ok(svg) => Ok(format!(
+                        "data:image/svg+xml;charset=utf-8,{}",
+                        utf8_percent_encode(&svg, DATA_URI)
+                    )),
+                    Err(e) => Err(e.to_string()),
+                };
+                if let Ok(mut c) = DIAGRAM_CACHE.lock() {
+                    if c.len() >= DIAGRAM_CACHE_MAX {
+                        c.clear();
+                    }
+                    c.insert(key, r.clone());
+                }
+                r
+            }
+        };
+        out.insert(src, res);
+    }
+    out
+}
+
+/// The rendered Mermaid fences of the viewed Revision, empty for any other
+/// Kind. Runs before the page read so no connection is held across the await.
+async fn page_diagrams(s: &UiState, id: &str, rev: Option<i64>) -> Result<Diagrams, Failure> {
+    let id = id.to_string();
+    let sources = blocking_read(&s.db_path, move |c| {
+        let Some(viewing) = viewing_rev(c, &id, rev)? else {
+            return Ok(None);
+        };
+        let kind: String = c.query_row("SELECT kind FROM artifacts WHERE id = ?1", [&id], |r| {
+            r.get(0)
+        })?;
+        if Kind::parse(&kind)? != Kind::Markdown {
+            return Ok(Some(Vec::new()));
+        }
+        let text = artifact::markdown_text(c, &id, Some(viewing))?;
+        Ok(Some(mermaid_sources(&text)))
+    })
+    .await?;
+    Ok(render_diagrams(&s.renderer, sources).await)
 }
 
 // --- list ---------------------------------------------------------------------
@@ -627,6 +738,7 @@ fn load_page(
     origin: &str,
     id: &str,
     rev: Option<i64>,
+    diagrams: &Diagrams,
 ) -> Result<Option<Page>, Error> {
     type Head = (
         String,
@@ -698,7 +810,7 @@ fn load_page(
             .collect();
         let embeds = resolve_embeds(conn, origin, &text)?;
         Body::Markdown {
-            doc: doc_markup(&text, &base, viewing, &threads, &embeds),
+            doc: doc_markup(&text, &base, viewing, &threads, &embeds, diagrams),
             outline,
         }
     } else {
@@ -782,7 +894,14 @@ async fn artifact_page(
     }
     let ctx = reviewer_ctx(&s.db_path, &s.reviewer);
     let origin = o.content;
-    let page = match blocking_read(&s.db_path, move |c| load_page(&ctx, c, &origin, &id, rev)).await
+    let diagrams = match page_diagrams(&s, &id, rev).await {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    let page = match blocking_read(&s.db_path, move |c| {
+        load_page(&ctx, c, &origin, &id, rev, &diagrams)
+    })
+    .await
     {
         Ok(p) => p,
         Err(r) => return r.into_response(),
@@ -825,14 +944,29 @@ async fn live_fragment(
     };
     let ctx = reviewer_ctx(&s.db_path, &s.reviewer);
     let origin = o.content;
-    let r = blocking_read(&s.db_path, move |c| {
-        let Some(viewing) = viewing_rev(c, &id, rev)? else {
+    let marker = q.m;
+    let (id2, rev2) = (id.clone(), rev);
+    // Nothing to redraw when the marker is current: skip the diagram work too.
+    let current = blocking_read(&s.db_path, move |c| {
+        let Some(viewing) = viewing_rev(c, &id2, rev2)? else {
             return Ok(None);
         };
-        if q.m.as_deref() == Some(comments::change_marker(c, &id)?.as_str()) {
-            return Ok(Some(None));
-        }
-        Ok(load_page(&ctx, c, &origin, &id, Some(viewing))?.map(|p| Some(live_markup(&p))))
+        let same = marker.as_deref() == Some(comments::change_marker(c, &id2)?.as_str());
+        Ok(Some((same, viewing)))
+    })
+    .await;
+    let viewing = match current {
+        Ok((true, _)) => return StatusCode::NO_CONTENT.into_response(),
+        Ok((false, v)) => v,
+        Err(e) => return e.into_response(),
+    };
+    let diagrams = match page_diagrams(&s, &id, Some(viewing)).await {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    let r = blocking_read(&s.db_path, move |c| {
+        Ok(load_page(&ctx, c, &origin, &id, Some(viewing), &diagrams)?
+            .map(|p| Some(live_markup(&p))))
     })
     .await;
     match r {
@@ -880,12 +1014,17 @@ where
     };
     let ctx = reviewer_ctx(&s.db_path, &s.reviewer);
     let origin = o.content.clone();
+    // A Comment write never changes the text, so render the diagrams first.
+    let diagrams = match page_diagrams(s, &id, rev).await {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
     let r = blocking(&s.db_path, move |c| {
         let Some(viewing) = viewing_rev(c, &id, rev)? else {
             return Ok(None);
         };
         act(c, &ctx, &id, viewing)?;
-        Ok(load_page(&ctx, c, &origin, &id, Some(viewing))?.map(|p| live_markup(&p)))
+        Ok(load_page(&ctx, c, &origin, &id, Some(viewing), &diagrams)?.map(|p| live_markup(&p)))
     })
     .await;
     match r {
@@ -1117,8 +1256,9 @@ fn doc_markup(
     viewing: i64,
     threads: &[comments::Thread],
     embeds: &Embeds,
+    diagrams: &Diagrams,
 ) -> Markup {
-    let blocks = render_blocks(text, embeds);
+    let blocks = render_blocks(text, embeds, diagrams);
     let paths: Vec<String> = sections::parse(text)
         .iter()
         .map(|h| h.display_path())
@@ -1318,13 +1458,14 @@ struct Block {
 }
 
 /// Markdown to HTML, safe to embed, split into top-level blocks: raw HTML is
-/// dropped, images become their alt text except `cairn:` embeds, which become
+/// dropped, fenced `mermaid` blocks become an `<img>` of the rendered diagram from
+/// `diagrams` (or an error block with the source), images become their alt text except `cairn:` embeds, which become
 /// an `<img>` or an audio player from the content origin (or a placeholder when
 /// `embeds` has no target for them), links with other than http, https, mailto or relative targets
 /// lose their `href`, and every link gets `rel="noopener noreferrer"`.
 /// Top-level headings get `id="s<n>"` (1-based, in the order
 /// `sections::parse` lists them) for the outline.
-fn render_blocks(src: &str, embeds: &Embeds) -> Vec<Block> {
+fn render_blocks(src: &str, embeds: &Embeds, diagrams: &Diagrams) -> Vec<Block> {
     let mut line_starts = vec![0usize];
     line_starts.extend(src.match_indices('\n').map(|(i, _)| i + 1));
     let line = |off: usize| line_starts.partition_point(|&s| s <= off) as i64;
@@ -1341,6 +1482,8 @@ fn render_blocks(src: &str, embeds: &Embeds) -> Vec<Block> {
     let mut blocks = Vec::new();
     // Inside an embed's alt text: (resolved, alt so far, nested image depth).
     let mut embed: Option<(Option<&EmbedTarget>, String, usize)> = None;
+    // Inside a Mermaid fence: the source so far.
+    let mut mermaid: Option<String> = None;
     // Embeds already rendered per URL, for unique player ids.
     let mut shown: HashMap<&str, usize> = HashMap::new();
     // Inside a plain image: its alt text shows, its tags do not.
@@ -1361,6 +1504,20 @@ fn render_blocks(src: &str, embeds: &Embeds) -> Vec<Block> {
                 None
             }
             Event::Text(_) if in_meta => None,
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) if is_mermaid(&info) => {
+                mermaid = Some(String::new());
+                None
+            }
+            Event::Text(t) if mermaid.is_some() => {
+                if let Some(m) = &mut mermaid {
+                    m.push_str(&t);
+                }
+                None
+            }
+            Event::End(TagEnd::CodeBlock) if mermaid.is_some() => {
+                let src = mermaid.take().unwrap_or_default();
+                Some(Event::Html(mermaid_html(&src, diagrams.get(&src)).into()))
+            }
             Event::Start(Tag::Image { dest_url, .. }) => {
                 match &mut embed {
                     Some((_, _, d)) => *d += 1,
@@ -1453,10 +1610,33 @@ fn render_blocks(src: &str, embeds: &Embeds) -> Vec<Block> {
     blocks
 }
 
+/// A Mermaid fence as an image, or, when it did not render, the engine's
+/// message above the source. Everything is escaped by maud.
+fn mermaid_html(src: &str, rendered: Option<&Result<String, String>>) -> String {
+    match rendered {
+        Some(Ok(uri)) => html! {
+            figure.mermaid { img src=(uri) alt="mermaid diagram"; }
+        },
+        other => {
+            let msg = match other {
+                Some(Err(m)) => m.as_str(),
+                _ => "diagram was not rendered",
+            };
+            html! {
+                div.mermaid-error role="alert" {
+                    strong { "Mermaid error" } " " span { (msg) }
+                    pre { code { (src) } }
+                }
+            }
+        }
+    }
+    .into_string()
+}
+
 /// The markdown of `src` as one HTML string (see [`render_blocks`]).
 #[cfg(test)]
 fn render_markdown(src: &str) -> String {
-    render_blocks(src, &Embeds::new())
+    render_blocks(src, &Embeds::new(), &Diagrams::new())
         .into_iter()
         .map(|b| b.html)
         .collect()
@@ -1465,6 +1645,82 @@ fn render_markdown(src: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn diagrams(src: &str, r: Result<&str, &str>) -> Diagrams {
+        let mut d = Diagrams::new();
+        d.insert(src.into(), r.map(String::from).map_err(String::from));
+        d
+    }
+
+    #[test]
+    fn mermaid_fence_shows_as_an_image_not_source() {
+        let md = "a\n\n```mermaid\nflowchart LR\n A --> B\n```\n\nz\n";
+        let d = diagrams(
+            "flowchart LR\n A --> B\n",
+            Ok("data:image/svg+xml;charset=utf-8,%3Csvg"),
+        );
+        let out: String = render_blocks(md, &Embeds::new(), &d)
+            .into_iter()
+            .map(|b| b.html)
+            .collect();
+        assert!(out.contains("<img src=\"data:image/svg+xml"), "{out}");
+        assert!(!out.contains("flowchart"), "{out}");
+        assert!(
+            out.contains("<p>a</p>") && out.contains("<p>z</p>"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn failed_mermaid_fence_shows_escaped_message_and_source() {
+        let md = "```Mermaid\n<script>x</script>\n```\n\nafter\n";
+        let d = diagrams("<script>x</script>\n", Err("bad <i>input</i>"));
+        let out: String = render_blocks(md, &Embeds::new(), &d)
+            .into_iter()
+            .map(|b| b.html)
+            .collect();
+        assert!(out.contains("mermaid-error"), "{out}");
+        assert!(!out.contains("<script>") && !out.contains("<i>"), "{out}");
+        assert!(
+            out.contains("&lt;script&gt;x") && out.contains("bad &lt;i&gt;"),
+            "{out}"
+        );
+        assert!(out.contains("<p>after</p>"), "{out}");
+        // A missing entry is an error block too, never a panic.
+        let none: String = render_blocks(md, &Embeds::new(), &Diagrams::new())
+            .into_iter()
+            .map(|b| b.html)
+            .collect();
+        assert!(none.contains("not rendered"), "{none}");
+    }
+
+    #[test]
+    fn other_fences_are_untouched_and_sources_are_collected_once() {
+        let md = "```rust\nfn main() {}\n```\n\n```mermaid\nA\n```\n```mermaid\nA\n```\n";
+        assert!(render_markdown(md).contains("<code class=\"language-rust\">fn main"));
+        assert_eq!(mermaid_sources(md), vec!["A\n".to_string()]);
+    }
+
+    #[tokio::test]
+    #[cfg(not(cairn_pele_stub))]
+    async fn render_diagrams_renders_valid_and_reports_invalid() {
+        let r = Renderer::start();
+        let good = "flowchart LR\n A --> B\n".to_string();
+        let bad = "flowchart LR\n A --> \n[[[".to_string();
+        let d = render_diagrams(&r, vec![good.clone(), bad.clone()]).await;
+        assert!(d[&good].as_ref().unwrap().starts_with("data:image/svg+xml"));
+        assert!(!d[&good].as_ref().unwrap().contains('<'));
+        assert!(d[&bad].is_err(), "{:?}", d[&bad]);
+    }
+
+    #[tokio::test]
+    #[cfg(cairn_pele_stub)]
+    async fn stubbed_build_reports_mermaid_unavailable_inline() {
+        let r = Renderer::start();
+        let d = render_diagrams(&r, vec!["flowchart LR\n A --> B\n".into()]).await;
+        let e = d.values().next().unwrap().as_ref().unwrap_err();
+        assert!(e.contains("built without PELE_JS"), "{e}");
+    }
 
     fn page_with(kind: Kind, body: Body) -> Page {
         Page {
@@ -1615,7 +1871,7 @@ mod tests {
             "cairn:a".into(),
             Some((Kind::Image, "http://127.0.0.1:1/a/a/1/p.png".into())),
         );
-        let out = render_blocks("![x & `c`](cairn:a) ![y](cairn:gone)", &e)
+        let out = render_blocks("![x & `c`](cairn:a) ![y](cairn:gone)", &e, &Diagrams::new())
             .into_iter()
             .map(|b| b.html)
             .collect::<String>();
@@ -1659,7 +1915,7 @@ mod tests {
     #[test]
     fn blocks_carry_line_spans_and_heading_indexes() {
         let src = "---\ntitle: x\n---\n\n# A\n\npara one\nline two\n\n```\ncode\n```\n\n## B\n";
-        let b = render_blocks(src, &Embeds::new());
+        let b = render_blocks(src, &Embeds::new(), &Diagrams::new());
         let spans: Vec<_> = b.iter().map(|b| (b.first, b.last, b.heading)).collect();
         assert_eq!(
             spans,

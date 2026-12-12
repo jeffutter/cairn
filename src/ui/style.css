@@ -79,3 +79,25 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 .doc img{max-width:100%;height:auto;background:var(--media)}
 .embed-missing{display:inline-block;border:1px dashed var(--line);border-radius:4px;padding:2px 8px;color:var(--mut);font-size:13px}
 .whole{margin-top:8px}
+
+/* Inline Mermaid fences in markdown. */
+figure.mermaid {
+  margin: 1em 0;
+  max-width: 100%;
+  overflow: auto;
+  background: var(--media);
+}
+figure.mermaid img {
+  max-width: 100%;
+  height: auto;
+}
+.mermaid-error {
+  margin: 1em 0;
+  padding: 0.5em 0.75em;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+}
+.mermaid-error pre {
+  overflow: auto;
+  margin: 0.5em 0 0;
+}

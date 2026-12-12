@@ -109,7 +109,7 @@ impl Renderer {
         Renderer(tx)
     }
 
-    async fn render(&self, src: String) -> Result<String, Error> {
+    pub(crate) async fn render(&self, src: String) -> Result<String, Error> {
         let (tx, rx) = oneshot::channel();
         self.0
             .send(RenderJob::Render(src, tx))
@@ -204,19 +204,23 @@ pub fn serve(db_path: &Path, options: Options, bc: &belay_cli::Cli) -> Result<()
     // the socket file outlives them.
     let bound = claim.bind()?;
     let exposed = !options.bind.is_loopback();
+    // One long-lived engine, shared by the UI's inline diagrams and the
+    // content origin's diagram.svg.
+    let renderer = Renderer::start();
     let ui = ui_router(
         db_path.to_path_buf(),
         &options.reviewer,
         content_port,
         ui_port,
         exposed,
+        renderer.clone(),
     );
     let content = content_router(
         db_path.to_path_buf(),
         ui_port,
         content_port,
         exposed,
-        Renderer::start(),
+        renderer,
     );
     let status = control::Status {
         ui: format!("http://{host}:{ui_port}"),
@@ -362,11 +366,13 @@ pub(crate) fn ui_router(
     content_port: u16,
     ui_port: u16,
     exposed: bool,
+    renderer: Renderer,
 ) -> Router {
     let db_path_api = db_path.clone();
     ui::router(ui::UiState {
         db_path,
         reviewer: reviewer.to_string(),
+        renderer,
     })
     // Before the fallback and the layers, so the API inherits the Host check
     // and the hardening.
@@ -692,7 +698,7 @@ mod tests {
             db::open(&db).unwrap();
             Fixture {
                 content: content_router(db.clone(), 7879, 7878, false, Renderer::start()),
-                ui: ui_router(db.clone(), "rev", 7878, 7879, false),
+                ui: ui_router(db.clone(), "rev", 7878, 7879, false, Renderer::start()),
                 db,
                 _dir: dir,
             }
@@ -1187,6 +1193,39 @@ mod tests {
             );
             assert_eq!(h(&hd, "x-content-type-options"), "nosniff");
         }
+    }
+
+    #[tokio::test]
+    async fn markdown_page_renders_mermaid_fences_inline() {
+        let f = Fixture::new();
+        let id = md(
+            &f,
+            "d",
+            "before\n\n```mermaid\nflowchart LR\n A --> B\n```\n\n```mermaid\nnot a <b>diagram\n```\n\nafter\n",
+        );
+        let (st, hd, body) = get(&f.ui, UI_HOST, &format!("/a/{id}")).await;
+        assert_eq!(st, StatusCode::OK);
+        let page = String::from_utf8(body).unwrap();
+        assert!(page.contains("before") && page.contains("after"), "{page}");
+        #[cfg(not(cairn_pele_stub))]
+        {
+            assert!(page.contains("<img src=\"data:image/svg+xml"), "{page}");
+            assert!(page.contains("mermaid-error"), "{page}");
+            assert!(!page.contains("<b>diagram"), "source must be escaped");
+        }
+        #[cfg(cairn_pele_stub)]
+        assert!(page.contains("built without PELE_JS"), "{page}");
+        let csp = h(&hd, "content-security-policy");
+        assert!(csp.contains("data:;"), "{csp}");
+        assert!(
+            csp.contains("img-src http://127.0.0.1:7878 data:;"),
+            "{csp}"
+        );
+        assert!(!csp.contains("unsafe-inline") && !csp.contains("script-src 'self' data:"));
+        // The live fragment carries the same rendering.
+        let (st, _, body) = get(&f.ui, UI_HOST, &format!("/a/{id}@1/live")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(String::from_utf8(body).unwrap().contains("after"));
     }
 
     #[tokio::test]
@@ -1824,12 +1863,12 @@ mod tests {
     #[tokio::test]
     async fn exposed_router_follows_the_requests_host() {
         let f = Fixture::new();
-        let ui = ui_router(f.db.clone(), "rev", 7878, 7879, true);
+        let ui = ui_router(f.db.clone(), "rev", 7878, 7879, true, Renderer::start());
         let content = content_router(f.db.clone(), 7879, 7878, true, Renderer::start());
         let (st, hd, _) = get(&ui, "nas.lan:7879", "/").await;
         assert_eq!(st, StatusCode::OK);
         assert!(
-            h(&hd, "content-security-policy").contains("img-src http://nas.lan:7878;"),
+            h(&hd, "content-security-policy").contains("img-src http://nas.lan:7878 data:;"),
             "{hd:?}"
         );
         assert_eq!(get(&ui, "nas.lan:7878", "/").await.0, StatusCode::FORBIDDEN);
