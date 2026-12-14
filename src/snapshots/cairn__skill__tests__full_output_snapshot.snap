@@ -5,7 +5,7 @@ expression: text()
 ---
 name: cairn
 description: Submit documents, diagrams, images and html pages to cairn for human review, and read and answer the reviewer's Comments. Use when you want a human to review or comment on something you produced.
-cairn_version: 0.5.0
+cairn_version: 0.6.0
 hash: a539791c0b781996d6d5a9afb21e62f3c12b198c0efca2fe782b44c54a003123
 ---
 
