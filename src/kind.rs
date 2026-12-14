@@ -84,7 +84,7 @@ impl Kind {
                     "diagram media type is decided by its format".into(),
                 ));
             }
-            // An audio Artifact always holds converted Ogg Opus (CAI-4), so
+            // An audio Artifact always holds converted Ogg Opus, so
             // only an Ogg extension describes a stored file. ADR 0010 fixes
             // the Content-Type as `codecs=opus`: naming vorbis breaks Safari.
             Kind::Audio => match ext.as_str() {
@@ -125,7 +125,7 @@ pub fn infer(path: &str, explicit: Option<Kind>) -> Result<Kind, Error> {
         Some("html") => Ok(Kind::Html),
         Some("png" | "jpg" | "jpeg" | "gif" | "webp") => Ok(Kind::Image),
         Some("mmd") => Ok(Kind::Diagram),
-        // Inputs cairn can decode (CAI-4#1, CAI-14). `.m4a` and `.aac` are not
+        // Inputs cairn can decode. `.m4a` and `.aac` are not
         // here on purpose: the ISO-BMFF/AAC demuxer is off in Cargo, so they keep
         // failing inference. An `.opus` file is stored as `.ogg`, never under its
         // own name, so `Kind::Audio::media_type` does not accept `opus`.
@@ -156,7 +156,7 @@ mod tests {
         }
         assert_eq!(infer("x.svg", None).unwrap_err().exit_code(), 4);
         assert_eq!(infer("x.txt", None).unwrap_err().exit_code(), 4);
-        // Refused inputs stay refused (CAI-4 scope call).
+        // Refused inputs stay refused.
         for name in ["x.m4a", "x.aac"] {
             let e = infer(name, None).unwrap_err();
             assert_eq!(e.exit_code(), 4, "{name}");

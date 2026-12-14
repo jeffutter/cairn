@@ -44,7 +44,7 @@ Optionally a per-Artifact "last seen" marker for the web UI ([web-ui.md](web-ui.
 
 ### Limits
 
-Hard-coded constants, not configuration: 10 MiB per file, 25 MiB per Revision, 200 files per Bundle. An over-limit submit is rejected, naming the limit. There is no total cap, no retention and no expiry. The embedded Mermaid engine runs under fixed limits too: 64 MiB heap, 1 MiB stack and 5 s per render; hitting one is a rejection (exit 4), and the engine is rebuilt for the next render. A single submitted file may be at most 100 MiB, which is a transport bound rather than a storage one: it exists so a WAV larger than the per-file cap can arrive and be converted down (CAI-4). For audio the submitted size and the stored size differ; every limit above applies to what is stored. An audio clip is kept as Ogg Opus at 64 kbps under the same 10 MiB per-file cap, which bounds a stored clip to about 21 minutes.
+Hard-coded constants, not configuration: 10 MiB per file, 25 MiB per Revision, 200 files per Bundle. An over-limit submit is rejected, naming the limit. There is no total cap, no retention and no expiry. The embedded Mermaid engine runs under fixed limits too: 64 MiB heap, 1 MiB stack and 5 s per render; hitting one is a rejection (exit 4), and the engine is rebuilt for the next render. A single submitted file may be at most 100 MiB, which is a transport bound rather than a storage one: it exists so a WAV larger than the per-file cap can arrive and be converted down. For audio the submitted size and the stored size differ; every limit above applies to what is stored. An audio clip is kept as Ogg Opus at 64 kbps under the same 10 MiB per-file cap, which bounds a stored clip to about 21 minutes.
 
 ## Markdown embeds
 

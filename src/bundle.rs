@@ -288,7 +288,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(files.len(), 1);
-        // The submitted extension never survives: what is stored is Ogg (CAI-4#8).
+        // The submitted extension never survives: what is stored is Ogg.
         assert_eq!(files[0].path, "recording.ogg");
         assert_eq!(files[0].media_type, "audio/ogg; codecs=opus");
         assert_ne!(files[0].bytes.len(), wav.len());
@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn audio_input_above_the_per_file_limit_is_accepted() {
         // 11 MiB of PCM, over MAX_FILE_BYTES but well inside the input cap.
-        // Before CAI-4 this failed in read_input on the submitted size.
+        // The cap is on the converted size, not the submitted one.
         let secs = 11.0 * 1024.0 * 1024.0 / (48_000.0 * 2.0 * 2.0);
         let wav = crate::audio::sine_wav(48_000, 2, secs);
         assert!(wav.len() as u64 > limits::MAX_FILE_BYTES);
@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn opus_input_is_converted_like_other_inputs() {
-        // cairn's own output can be fed back in (CAI-14): the stored file is one
+        // cairn's own output can be fed back in: the stored file is one
         // Ogg Opus clip under the same name, with cairn's tags rather than the
         // round-tripped stream's.
         let opus = crate::audio::convert(

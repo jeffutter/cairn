@@ -22,7 +22,7 @@ pub const MAX_BUNDLE_FILES: usize = 200;
 /// and re-encoded down before storage, so a 34 MB clip that lands as a 2 MB
 /// Ogg Opus file has to get through the door. Every other Kind is still
 /// bounded by `MAX_FILE_BYTES` once `bundle::prepare` sees its bytes.
-/// Chosen in CAI-4 (decision D-1) as about 9 minutes of 48 kHz stereo PCM.
+/// Chosen as about 9 minutes of 48 kHz stereo PCM.
 pub const MAX_AUDIO_INPUT_BYTES: u64 = 100 * MIB;
 
 /// Maximum channel count for an input audio stream before rejection.
@@ -35,7 +35,7 @@ pub const MAX_AUDIO_SAMPLE_RATE: u32 = 384_000;
 // At 64 kbps that is about 21 minutes; at 96 kbps about 14.5 minutes;
 // at 128 kbps about 10.9 minutes. The bitrate knob sets how long a clip
 // cairn will hold, so there is no separate duration constant.
-// Peak RSS during conversion no longer scales with clip length (CAI-11 streaming
+// Peak RSS during conversion no longer scales with clip length (streaming
 // pipeline), so the 512 MiB ADR 0010 budget holds for any input inside MAX_FILE_BYTES.
 
 /// Reject implausible audio geometry before any allocation from it.

@@ -11,4 +11,4 @@ We chose `utoipa` over `aide` because it adds almost nothing to the dependency t
 
 `aide` wraps the axum `Router` and `MethodRouter` so it can see routes, which ties it to axum's version and replaces the router type used by the Host check and hardening layers that the API shares with the web UI. `utoipa` leaves routing alone; the cost is that each handler carries a `#[utoipa::path]` attribute that repeats its path and parameters, and the snapshot test is what catches a path that drifts from its route (the served-document test lists every path).
 
-The CLI prints the same named serde types (`ArtifactList`, `Outline`, `CommentList`), so one derive covers both outputs. Writes (TASK-17) add their routes to the same `ApiDoc`.
+The CLI prints the same named serde types (`ArtifactList`, `Outline`, `CommentList`), so one derive covers both outputs. Writes add their routes to the same `ApiDoc`.

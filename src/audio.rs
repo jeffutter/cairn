@@ -1,12 +1,12 @@
 //! Audio conversion: decode any accepted input to Ogg Opus within the stored-size limit.
 //!
 //! This module owns every codec crate dependency (symphonia, ropus, rubato, ogg).
-//! No other cairn module names them directly (CAI-3#7).
+//! No other cairn module names them directly.
 //!
 //! Pipeline: decode -> fold channels -> resample to 48 kHz -> encode Opus -> mux Ogg.
 //! Ogg Opus input skips the middle of that: `ropus::Decoder` already hands back
-//! 48 kHz interleaved PCM, so it goes straight to the encoder (CAI-14).
-//! Processing is chunked: peak RSS stays constant regardless of clip length (CAI-11).
+//! 48 kHz interleaved PCM, so it goes straight to the encoder.
+//! Processing is chunked: peak RSS stays constant regardless of clip length.
 //! See ADR 0010 for crate choices and verified parameters.
 
 use std::io::Cursor;
@@ -50,7 +50,7 @@ const MAX_OGG_PACKETS: usize = 1_000_000;
 const MAX_OGG_CONTINUED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Upper bound on total decoded frames (per-channel) seen during the streaming
-/// decode loop. With constant-size chunked buffering (CAI-11), memory usage no
+/// decode loop. With constant-size chunked buffering, memory usage no
 /// longer scales with this count - it guards against corrupt headers requesting
 /// absurd durations that would cause an effectively infinite processing loop.
 /// At 48 kHz stereo this allows roughly 6 hours.
@@ -99,7 +99,7 @@ pub struct Meta {
 ///
 /// Processing is single-pass streaming: each decoded packet is downmixed,
 /// resampled, and encoded before moving to the next, so peak RSS stays under
-/// 512 MiB regardless of the clip's decoded length (CAI-11, ADR 0010 budget).
+/// 512 MiB regardless of the clip's decoded length (ADR 0010 budget).
 pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     if input.is_empty() {
         return Err(Error::Rejected("input is empty".into()));
@@ -131,7 +131,7 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         .ok_or_else(|| Error::Rejected("track is not audio".into()))?;
 
     // Ogg Opus input: symphonia demuxes it but has no Opus decoder, so the bytes
-    // go to the reader that does (CAI-14). Routing on the demuxer's codec id is
+    // go to the reader that does. Routing on the demuxer's codec id is
     // not a Kind sniff - the Kind was already decided by extension.
     if acp.codec == CODEC_ID_OPUS {
         return convert_ogg_opus(input, opts);
@@ -215,7 +215,7 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         None
     };
 
-    // Pre-allocate constant-size working buffers (CAI-11: these do NOT scale
+    // Pre-allocate constant-size working buffers (these do NOT scale
     // with clip length).
     let chunk_in = resampler
         .as_ref()
@@ -249,7 +249,7 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     let mut fed_samples: usize = 0;
     // 48 kHz frames appended to encode_accum from resampler output. Unlike
     // encode_accum.len() this is not reduced by encoding, so it can be compared
-    // against the length the resampled stream should end up having (CAI-12).
+    // against the length the resampled stream should end up having.
     let mut appended_out_frames: usize = 0;
     let mut tmp_buf: Vec<i16> = Vec::new();
     let mut stereo_buf: Vec<i16> = Vec::new();
@@ -257,7 +257,7 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     // How much PCM the encoder is fed in total: the real audio plus pre_skip
     // silent samples per channel, rounded up to whole frames. The silence drains
     // ropus's lookahead delay into the stream -- without it the last 312 samples
-    // never come out of the encoder (CAI-12) -- and the round-up is the same
+    // never come out of the encoder -- and the round-up is the same
     // zero-pad a final partial frame has always gotten. probe_ogg_opus subtracts
     // pre_skip again, which leaves the real length.
     let lookahead = pre_skip as usize;
@@ -329,7 +329,7 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
                         // Append the output frames the real input accounts for,
                         // dropping the resampler's initial delay. The buffer comes
                         // back full every call, so anything past ceil(fed * ratio) is
-                        // filter tail rather than audio (CAI-12).
+                        // filter tail rather than audio.
                         let skip = skip_output_frames.min(chunk_out);
                         skip_output_frames -= skip;
                         let want = scaled_frames_up(total_frames_seen, sample_rate)
@@ -413,7 +413,7 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
         // Process remaining partial input, then pump zeros until the real output
         // length is reached. Each pump yields a full chunk regardless of how much
         // input it was given, so the same gate the main loop uses drops the rest
-        // (CAI-12).
+        //.
         let max_pumps = 200;
         let mut pumps = 0;
         while pumps < max_pumps && appended_out_frames < real_frames {
@@ -542,7 +542,7 @@ pub fn convert(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
 /// running a second mechanism next to the one every other codec goes through.
 /// Re-encode keeps one normalization point, and the stored file stays
 /// byte-stable per ADR 0010. The cost is one extra generation of lossy coding on
-/// a round trip (CAI-14).
+/// a round trip.
 fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     use ropus::DecodeMode;
 
@@ -749,7 +749,7 @@ fn convert_ogg_opus(input: &[u8], opts: &Options) -> Result<Vec<u8>, Error> {
     let real_frames = appended;
 
     // Drain the encoder delay with silence, exactly as the decode-to-PCM path
-    // does, so the last real samples come out of ropus (CAI-12).
+    // does, so the last real samples come out of ropus.
     let padded_total =
         (real_frames + out_pre_skip as usize).div_ceil(FRAME_SAMPLES_PER_CH) * frame_len;
     debug_assert!(padded_total >= fed_samples + encode_accum.len());
@@ -1118,7 +1118,7 @@ fn encode_one_deferred(
 
 /// Check whether accumulated decoded frames exceed the sanity bound.
 /// Called after each chunk in the streaming decode loop. With constant-size
-/// buffering (CAI-11), this prevents runaway loops from corrupt headers but
+/// buffering, this prevents runaway loops from corrupt headers but
 /// does NOT bound memory - that is handled by the streaming architecture itself.
 fn check_decode_bound(total_frames_per_channel: usize) -> Result<(), Error> {
     if total_frames_per_channel > MAX_DECODED_FRAMES {
@@ -1298,7 +1298,7 @@ fn probe_ogg_opus(bytes: &[u8]) -> Option<Meta> {
     // span rather than the decoded content length: probe reads granule positions
     // without decoding, so it has no sample counts to work backwards from. A
     // stream with an initial granule offset above zero will report a duration
-    // longer than the audio it holds. CAI-8 can decide whether the UI shows this
+    // longer than the audio it holds. The UI may or may not show this
     // number or the honest one from convert.
     let duration_secs = total as f64 / TARGET_RATE as f64;
 
@@ -1405,7 +1405,7 @@ mod tests {
 
     /// A quiet sine WAV carrying one 20 ms 3 kHz pip whose LAST sample is the
     /// clip's last sample, shifted back `shift_back` frames. Content landing in
-    /// the encoder's lookahead delay is what CAI-12 lost, so this is the shape
+    /// the encoder's lookahead delay is what once got lost, so this is the shape
     /// that shows it.
     fn pip_wav(rate: u32, channels: usize, secs: f64, shift_back: usize) -> Vec<u8> {
         let frames = (rate as f64 * secs) as usize;
@@ -1572,7 +1572,7 @@ mod tests {
         );
     }
 
-    /// Criterion CAI-11#1(b): the decode-loop bound rejects the worst allowed
+    /// The decode-loop bound rejects the worst allowed
     /// geometry (8 channels x MAX_DECODED_FRAMES) with exit 4 naming the limit,
     /// without allocating from it.
     #[test]
@@ -1670,7 +1670,7 @@ mod tests {
         assert!((d - 2.0).abs() < 0.025);
     }
 
-    // --- CAI-12: end-of-stream length, encoder delay and granule arithmetic ---
+    // --- End-of-stream length, encoder delay and granule arithmetic ---
 
     /// Decode cairn's own Ogg Opus output back to interleaved PCM with the two
     /// crates that made it. Reading Opus means `ogg::PacketReader` plus
@@ -1855,7 +1855,7 @@ mod tests {
         assert_eq!(result.unwrap_err().exit_code(), 4);
     }
 
-    // --- CAI-14: Ogg Opus input ---
+    // --- Ogg Opus input ---
 
     /// A serial number that is not cairn's, for streams built to look foreign.
     const SERIAL_A: u32 = 0xA5A5_0001;
@@ -2674,7 +2674,7 @@ mod tests {
 
     #[test]
     fn cropped_start_audio_on_one_page_keeps_its_audio() {
-        // CAI-17 criterion #1: RFC 7845 section 4.5 with the whole surviving
+        // RFC 7845 section 4.5 with the whole surviving
         // audio on one EOS-flagged page. Build two audio pages, delete the
         // first, and convert. The observation must fire on the remaining
         // single-page stream rather than skipping it because of the EOS flag.
@@ -2890,7 +2890,7 @@ mod tests {
         }
     }
 
-    /// Peak RSS measurement for a 30-minute 8-channel FLAC fixture (CAI-11#1(a)).
+    /// Peak RSS measurement for a 30-minute 8-channel FLAC fixture.
     /// Requires ffmpeg to generate the fixture. Run with:
     ///   cargo test --release audio::measure_peak_rss_30min_8ch -- --ignored --test-threads=1
     /// Fixture command:
@@ -2937,10 +2937,7 @@ mod tests {
                     println!("Peak RSS: {line}");
                     let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
                     let mib = kib as f64 / 1024.0;
-                    assert!(
-                        mib < 512.0,
-                        "peak RSS {mib:.1} MiB exceeds 512 MiB budget (CAI-11)"
-                    );
+                    assert!(mib < 512.0, "peak RSS {mib:.1} MiB exceeds 512 MiB budget");
                     break;
                 }
             }

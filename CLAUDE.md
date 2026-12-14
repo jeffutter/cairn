@@ -2,8 +2,6 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-@AGENTS.md
-
 ## What this is
 
 `cairn` is a single Rust binary: a CLI for agents to submit artifacts (markdown, html bundles, images, mermaid/svg diagrams) that a human reviews and comments on, plus `cairn serve` (review web UI and `/api/v1` JSON API). Terms (Artifact, Revision, Kind, Section, Thread, ...) are defined in `GLOSSARY.md`; use them exactly. `docs/` is the spec (start at `docs/README.md`); ADRs in `docs/adr/` hold the reasoning. When a doc and a `.wayfinder/tickets/` file disagree, the doc wins. `.wayfinder/assets/` is throwaway reference material, not code to promote into `src/`.

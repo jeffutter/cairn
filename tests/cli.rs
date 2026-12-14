@@ -86,7 +86,7 @@ mod roundtrip {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        // CAI-52: invalid args now cause the child to exit before it reads
+        // Invalid args now cause the child to exit before it reads
         // stdin, so the write can race with the exit and fail with a broken
         // pipe. The exit code is what callers assert on, so the write result is
         // intentionally ignored.
@@ -113,7 +113,7 @@ mod roundtrip {
         );
     }
 
-    /// CAI-52: a misused stdin submit refuses before reading, so a producer on
+    /// A misused stdin submit refuses before reading, so a producer on
     /// the pipe is left alone. The child's stdin shares its file offset with this
     /// process, which makes "did it read anything" observable rather than timed.
     #[test]
@@ -175,7 +175,7 @@ mod roundtrip {
         }
     }
 
-    /// CAI-53: `cairn submit -` refuses standard input attached to a terminal,
+    /// `cairn submit -` refuses standard input attached to a terminal,
     /// before reading any of it. The refusal is `TextCause::Terminal`, which
     /// categorizes as Usage (exit 2); see crates/belay-cli/src/text.rs.
     ///
@@ -191,7 +191,7 @@ mod roundtrip {
         c.args(["submit", "-", "--kind", "markdown", "--name", "x.md"]);
         // Only stdin is a terminal; stdout and stderr stay pipes so the JSON
         // error body is captured verbatim. --kind and --name are required so the
-        // child reaches the terminal branch instead of CAI-52's missing-flag
+        // child reaches the terminal branch instead of the missing-flag
         // refusal, which is also Usage and also exits 2.
         let out = in_terminals(
             c,
@@ -209,7 +209,7 @@ mod roundtrip {
         assert!(!db.exists(), "a refused submit must not touch the database");
     }
 
-    /// CAI-54 criterion 1: when stdout is a terminal, cairn renders results in
+    /// When stdout is a terminal, cairn renders results in
     /// text form (the same bytes as `--text`). `check_binary`'s `text-control`
     /// already proves a tty gives non-JSON for `list`; this test asserts cairn's
     /// own bytes match the explicit flag's output. See docs/cli.md:43 rule 4.
@@ -286,7 +286,7 @@ mod roundtrip {
         );
     }
 
-    /// CAI-54 criterion 2: when both stdin and stdout are terminals, belay
+    /// When both stdin and stdout are terminals, belay
     /// resolves the caller to the human role (`reviewer` for cairn), and cairn
     /// stores that role and author in every Revision and Comment row.
     ///
@@ -295,7 +295,7 @@ mod roundtrip {
     /// `check_binary`'s `role_format` covers role against format precedence
     /// (`belay-test/src/lib.rs:133-169`). This test only checks where the
     /// resolved role lands in cairn's stored rows. No flag/env/marker-beats-
-    /// terminal case is added here (CAI-47 boundary).
+    /// terminal case is added here.
     #[test]
     fn both_streams_on_terminals_are_stored_as_the_reviewer_side() {
         let dir = tempfile::tempdir().unwrap();
@@ -3821,7 +3821,7 @@ mod output_format {
 
     // See also: `stdout_on_a_terminal_gives_the_text_form_of_a_result` and
     // `both_streams_on_terminals_are_stored_as_the_reviewer_side` in `mod roundtrip`,
-    // which cover the terminal branch (CAI-54).
+    // which cover the terminal branch.
     #[test]
     fn json_is_the_default_when_stdout_is_captured() {
         let dir = tempfile::tempdir().unwrap();
@@ -3958,7 +3958,7 @@ mod audio {
         (kind, files)
     }
 
-    /// CAI-4#1 and CAI-14: each accepted extension infers Kind audio with no
+    /// Each accepted extension infers Kind audio with no
     /// `--kind`. The four non-wav fixtures were encoded by foreign tools from one
     /// 2 s 48 kHz stereo sine (`tone48.wav`, see
     /// `.wayfinder/assets/audio-spike/fixtures.sh`), so the decoders are exercised
@@ -4011,7 +4011,7 @@ mod audio {
         }
     }
 
-    /// CAI-15: a `.opus` holding two sequential segments stores as one joined
+    /// A `.opus` holding two sequential segments stores as one joined
     /// audio clip, not an exit 4.
     #[test]
     fn submit_joins_chained_opus_segments() {
@@ -4028,7 +4028,7 @@ mod audio {
         assert_eq!(files[0].1, "audio/ogg; codecs=opus", "media type");
     }
 
-    /// CAI-4#1 second half and #4: stdin needs `--kind` and `--name`, and the
+    /// Stdin needs `--kind` and `--name`, and the
     /// name's stem is what the stored Ogg keeps.
     #[test]
     fn submit_from_stdin_and_get_writes_the_ogg() {
@@ -4078,7 +4078,7 @@ mod audio {
     }
 
     /// The transport cap is checked before anything is decoded, and the CLI
-    /// says so with the same message the API returns as a 422 (CAI-4#3).
+    /// says so with the same message the API returns as a 422.
     #[test]
     fn over_cap_stdin_submit_exits_four_naming_the_cap() {
         let d = tempfile::tempdir().unwrap();
@@ -4111,7 +4111,7 @@ mod audio {
         );
     }
 
-    /// CAI-14#1: the file `get --out` writes can be fed straight back in. Each
+    /// The file `get --out` writes can be fed straight back in. Each
     /// round trip costs one generation of lossy coding, but the stored Artifact is
     /// still one Ogg Opus file of the same length.
     #[test]
@@ -4149,7 +4149,7 @@ mod audio {
         );
         // The last page's granule position is the sample count the stream
         // declares, so equal positions mean the round trip kept the length
-        // exactly (CAI-14#2).
+        // exactly.
         assert_eq!(
             last_page_granule(&first_blob),
             last_page_granule(&second_blob),
@@ -4191,7 +4191,7 @@ mod audio {
     }
 
     /// A non-audio Kind still cannot cross the per-file limit, and now says so
-    /// after the read rather than during it (CAI-4 decision 4).
+    /// after the read rather than during it.
     #[test]
     fn oversized_markdown_still_names_the_per_file_limit() {
         let d = tempfile::tempdir().unwrap();
@@ -4433,7 +4433,7 @@ mod usage {
 
     #[test]
     fn bare_group_stdout_matches_help_flag() {
-        // Regression guard for CAI-58: bare `cairn comment` must print the same
+        // Regression guard: bare `cairn comment` must print the same
         // bytes as `cairn comment --help`, including all seven global flags.
         let bare = run(&["comment"]);
         let help = run(&["comment", "--help"]);

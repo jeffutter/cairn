@@ -145,7 +145,7 @@ pub fn doctor(
 }
 
 /// Stdin carries neither a name nor an extension, so a stdin `submit` needs
-/// both flags. The adapter checks this before resolving the source (CAI-52),
+/// both flags. The adapter checks this before resolving the source,
 /// so a live producer on the pipe is never drained; `submit` checks it again
 /// because a `Source::Stdin` can also arrive through a direct call.
 pub(crate) fn check_stdin_args(

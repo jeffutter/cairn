@@ -2225,8 +2225,8 @@ mod tests {
     }
 
     /// A WAV bigger than the old per-file limit has to get in through the
-    /// multipart route (CAI-4#3) and come back out as one Ogg Opus file
-    /// whose stored size is the converted one (CAI-4#8).
+    /// multipart route and come back out as one Ogg Opus file
+    /// whose stored size is the converted one.
     #[tokio::test]
     async fn create_audio_converts_on_post_and_put() {
         let f = Fixture::new();
@@ -2300,7 +2300,7 @@ mod tests {
         assert_eq!(n, 1);
     }
 
-    /// The refusal must read exactly like the CLI's exit 4 (CAI-4#3).
+    /// The refusal must read exactly like the CLI's exit 4.
     #[tokio::test]
     async fn create_audio_over_the_input_cap_reuses_the_cli_message() {
         let f = Fixture::new();

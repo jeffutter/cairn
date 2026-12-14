@@ -470,7 +470,7 @@ mod tests {
         );
     }
 
-    /// Regression test for CAI-62: rustfmt breaks a method chain longer than
+    /// Regression test: rustfmt breaks a method chain longer than
     /// `chain_width` at the dot, splitting every dotted needle from the guard.
     /// Matching must ignore whitespace so those spellings are still reported.
     #[test]
@@ -486,7 +486,7 @@ mod tests {
              naming the opening expression's line"
         );
 
-        // The same needle unwrapped on one line is still caught (CAI-48 behaviour).
+        // The same needle unwrapped on one line is still caught.
         let database_dot_open_inline = "let _c = crate::db::DATABASE.open(&p)?;\n";
         assert_eq!(
             violating_lines(database_dot_open_inline),
