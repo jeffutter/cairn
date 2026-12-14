@@ -16,7 +16,7 @@ belay-sqlite = { git = "https://github.com/jeffutter/belay", tag = "v0.2.0" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "form", "json", "multipart"] }
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4.3"
-maud = { version = "0.27.0", features = ["axum"] }
+maud = { version = "0.28.0", features = ["axum"] }
 # Audio pipeline (ADR 0010): decode symphonia -> resample rubato -> encode ropus -> mux ogg.
 ogg = "0.9.2"
 ropus = "0.12.18"
@@ -25,7 +25,7 @@ symphonia = { version = "0.6.1", default-features = false, features = ["wav", "f
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 roxmltree = "0.21.2"
-rquickjs = "0.14"
+rquickjs = "0.15"
 rusqlite = { version = "0.43", features = ["bundled", "blob"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

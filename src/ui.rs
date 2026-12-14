@@ -18,7 +18,7 @@ use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use maud::{DOCTYPE, Markup, PreEscaped, html};
+use maud::{DOCTYPE, Html, html};
 use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -157,7 +157,7 @@ where
     }
 }
 
-fn html_response(m: Markup) -> Response {
+fn html_response(m: Html) -> Response {
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], m).into_response()
 }
 
@@ -187,7 +187,7 @@ async fn app_js(UrlPath(hash): UrlPath<String>) -> Response {
     asset(&hash, &JS_HASH, "text/javascript; charset=utf-8", APP_JS)
 }
 
-fn layout(s: &UiState, title: &str, header_extra: Markup, body: Markup) -> Markup {
+fn layout(s: &UiState, title: &str, header_extra: Html, body: Html) -> Html {
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -484,7 +484,7 @@ fn short_time(ts: &str) -> String {
     ts.get(..16).unwrap_or(ts).replace('T', " ")
 }
 
-fn table(rows: &[ListRow]) -> Markup {
+fn table(rows: &[ListRow]) -> Html {
     html! {
         // Polled so Open Thread counts follow resolves and replies made elsewhere.
         div #artifacts data-poll hx-get="/" hx-trigger="every 2s" hx-swap="outerHTML"
@@ -640,12 +640,12 @@ struct OutlineItem {
 
 enum Body {
     Markdown {
-        doc: Markup,
+        doc: Html,
         outline: Vec<OutlineItem>,
     },
     /// Every other Kind: the frame (drawn outside the polled region) and the
     /// whole-Revision Threads.
-    Whole { frame: Markup, threads: Markup },
+    Whole { frame: Html, threads: Html },
 }
 
 struct Page {
@@ -1155,7 +1155,7 @@ async fn set_status(
 
 /// The part of the Artifact page that refreshes: the banner, outline, text and
 /// Threads. It polls with its change marker; a 204 means no change.
-fn live_markup(p: &Page) -> Markup {
+fn live_markup(p: &Page) -> Html {
     let here = format!("/a/{}", p.id);
     html! {
         div #live data-poll
@@ -1188,7 +1188,7 @@ fn live_markup(p: &Page) -> Markup {
     }
 }
 
-fn page_markup(p: &Page) -> Markup {
+fn page_markup(p: &Page) -> Html {
     let kind_label = match &p.format {
         Some(f) => format!("{}/{f}", p.kind.as_str()),
         None => p.kind.as_str().to_string(),
@@ -1257,7 +1257,7 @@ fn doc_markup(
     threads: &[comments::Thread],
     embeds: &Embeds,
     diagrams: &Diagrams,
-) -> Markup {
+) -> Html {
     let blocks = render_blocks(text, embeds, diagrams);
     let paths: Vec<String> = sections::parse(text)
         .iter()
@@ -1304,7 +1304,9 @@ fn doc_markup(
                             hx-vals=(serde_json::json!({ "section": paths[h] }).to_string())
                             hx-target={ "#slot-" (i) } hx-swap="innerHTML" { "+ section" }
                     }
-                    (PreEscaped(&b.html))
+                    // XSS-SAFETY: `Block::html` is our own markdown rendering, which drops
+                    // raw HTML from the Artifact.
+                    (Html::from_already_escaped(b.html.clone()))
                 }
                 @if !under[i].is_empty() {
                     div.thr { @for t in &under[i] { (thread_card(t, base, viewing)) } }
@@ -1315,7 +1317,7 @@ fn doc_markup(
     }
 }
 
-fn thread_card(t: &comments::Thread, base: &str, viewing: i64) -> Markup {
+fn thread_card(t: &comments::Thread, base: &str, viewing: i64) -> Html {
     let earlier = t.revision != viewing;
     let resolved = t.status == "resolved";
     let (to, verb) = if resolved {
@@ -1407,7 +1409,7 @@ type EmbedTarget = (Kind, String);
 /// decode Opus, and `app.js` hides it otherwise. `preserve_id` marks a player
 /// inside the polled region, so a swap moves the element instead of replacing
 /// it and playback continues.
-fn audio_player(src: &str, label: &str, preserve_id: Option<&str>) -> Markup {
+fn audio_player(src: &str, label: &str, preserve_id: Option<&str>) -> Html {
     html! {
         audio controls preload="metadata" src=(src) aria-label=(label)
             id=[preserve_id] hx-preserve[preserve_id.is_some()] {

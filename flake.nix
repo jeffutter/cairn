@@ -73,8 +73,8 @@
 
         # htmx, embedded with include_str! (src/ui.rs) and served from the UI port.
         htmxJs = pkgs.fetchurl {
-          url = "https://cdn.jsdelivr.net/npm/htmx.org@2.0.4/dist/htmx.min.js";
-          hash = "sha256-4gndpcgjVHnzFm3vx3UOHbzVpcGAi3eS/C5nM3aPtEc=";
+          url = "https://cdn.jsdelivr.net/npm/htmx.org@2.0.11/dist/htmx.min.js";
+          hash = "sha256-1v3HXyBOa976mbab8ebUrGm4o2T3eSn0XBNHa0AA9xc=";
         };
 
         tool = belay.lib.mkTool {
