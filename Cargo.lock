@@ -165,12 +165,13 @@ dependencies = [
 
 [[package]]
 name = "belay-cli"
-version = "0.1.3"
-source = "git+https://github.com/jeffutter/belay?tag=v0.1.3#82fd48162883d5469058f153749a7a4015bfe407"
+version = "0.2.0"
+source = "git+https://github.com/jeffutter/belay?tag=v0.2.0#f9717f9c422f358115a80bc2965f588a55c543cb"
 dependencies = [
  "belay-core",
  "clap",
  "clap_complete",
+ "indicatif",
  "serde",
  "serde_json",
  "signal-hook",
@@ -182,8 +183,8 @@ dependencies = [
 
 [[package]]
 name = "belay-core"
-version = "0.1.3"
-source = "git+https://github.com/jeffutter/belay?tag=v0.1.3#82fd48162883d5469058f153749a7a4015bfe407"
+version = "0.2.0"
+source = "git+https://github.com/jeffutter/belay?tag=v0.2.0#f9717f9c422f358115a80bc2965f588a55c543cb"
 dependencies = [
  "belay-macros",
  "serde",
@@ -193,8 +194,8 @@ dependencies = [
 
 [[package]]
 name = "belay-discovery"
-version = "0.1.3"
-source = "git+https://github.com/jeffutter/belay?tag=v0.1.3#82fd48162883d5469058f153749a7a4015bfe407"
+version = "0.2.0"
+source = "git+https://github.com/jeffutter/belay?tag=v0.2.0#f9717f9c422f358115a80bc2965f588a55c543cb"
 dependencies = [
  "belay-core",
  "serde",
@@ -205,8 +206,8 @@ dependencies = [
 
 [[package]]
 name = "belay-git"
-version = "0.1.3"
-source = "git+https://github.com/jeffutter/belay?tag=v0.1.3#82fd48162883d5469058f153749a7a4015bfe407"
+version = "0.2.0"
+source = "git+https://github.com/jeffutter/belay?tag=v0.2.0#f9717f9c422f358115a80bc2965f588a55c543cb"
 dependencies = [
  "belay-core",
  "thiserror",
@@ -214,8 +215,8 @@ dependencies = [
 
 [[package]]
 name = "belay-macros"
-version = "0.1.3"
-source = "git+https://github.com/jeffutter/belay?tag=v0.1.3#82fd48162883d5469058f153749a7a4015bfe407"
+version = "0.2.0"
+source = "git+https://github.com/jeffutter/belay?tag=v0.2.0#f9717f9c422f358115a80bc2965f588a55c543cb"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -225,8 +226,8 @@ dependencies = [
 
 [[package]]
 name = "belay-skill"
-version = "0.1.3"
-source = "git+https://github.com/jeffutter/belay?tag=v0.1.3#82fd48162883d5469058f153749a7a4015bfe407"
+version = "0.2.0"
+source = "git+https://github.com/jeffutter/belay?tag=v0.2.0#f9717f9c422f358115a80bc2965f588a55c543cb"
 dependencies = [
  "belay-core",
  "clap",
@@ -239,8 +240,8 @@ dependencies = [
 
 [[package]]
 name = "belay-sqlite"
-version = "0.1.3"
-source = "git+https://github.com/jeffutter/belay?tag=v0.1.3#82fd48162883d5469058f153749a7a4015bfe407"
+version = "0.2.0"
+source = "git+https://github.com/jeffutter/belay?tag=v0.2.0#f9717f9c422f358115a80bc2965f588a55c543cb"
 dependencies = [
  "belay-core",
  "rusqlite",
@@ -250,8 +251,8 @@ dependencies = [
 
 [[package]]
 name = "belay-test"
-version = "0.1.3"
-source = "git+https://github.com/jeffutter/belay?tag=v0.1.3#82fd48162883d5469058f153749a7a4015bfe407"
+version = "0.2.0"
+source = "git+https://github.com/jeffutter/belay?tag=v0.2.0#f9717f9c422f358115a80bc2965f588a55c543cb"
 dependencies = [
  "belay-core",
  "rustix",
@@ -702,6 +703,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "indicatif"
+version = "0.18.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9433806cd6b4ec1aba79c021c7e4c58fb4c3b9977c085062e611ac929998fb0c"
+dependencies = [
+ "console",
+ "portable-atomic",
+ "unit-prefix",
+]
+
+[[package]]
 name = "insta"
 version = "1.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -919,6 +931,12 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
 
 [[package]]
 name = "primal-check"
@@ -1679,6 +1697,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unit-prefix"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81e544489bf3d8ef66c953931f56617f423cd4b5494be343d9b9d3dda037b9a3"
 
 [[package]]
 name = "utf8parse"

@@ -77,10 +77,9 @@ Belay's `EXIT_TABLE` (crate `belay-core`) is the one table. It drives the CLI er
 | 3 | Missing target or no running server (`not_found`), including a write to a deleted Artifact and `status` with no running server |
 | 4 | Content rejected, or a rule forbids the action (`invalid`, `refused`): limits, bad Kind, missing embed target, invalid Mermaid, ambiguous or missing Section; `get --out` through a symlink or a file/directory clash |
 | 5 | Another writer got there first (`conflict`): `edit --base` named a stale Revision |
+| 6 | A program cairn needs is missing or cannot run (`unavailable`): git, for project detection |
 | 7 | Timed out, and a result is printed: `comment list --wait` with nothing new |
 | 8 | Database, schema or file system error (`storage`, `busy`), including a database busy past the 5 s timeout (`busy`) |
-
-Status 6 is retired and never used; belay's table and the generated skill omit it.
 
 `cairn skill --check <path>` is a check, so it exits 1 (a finding, not an error) when the installed skill is `different` or `missing`, and 0 when `current`; in JSON mode it prints `{"path", "state"}`.
 
@@ -140,7 +139,7 @@ Filters: `--kind`, `--session`, `--mine`, `--open` (only Artifacts with an open 
 
 ### doctor
 
-`doctor` reports how this call resolved its own setup, as belay's `Diagnostics`: the caller's role with why it was chosen, the output format with why, the database (path, schema version against the supported version, or a problem such as `missing`), the git scope of the cwd, and the server state. Two flattened tool fields carry the cairn version and the resolved database path. A missing file shows `problem: missing` and stays absent (this is the general read behavior described above). Unlike `status` it exits 0 when no server runs (it reports `not running` instead). The `scope` line is the git scope of the cwd, so `--project` changes what a command sees without changing that line.
+`doctor` reports how this call resolved its own setup, as belay's `Diagnostics`: the caller's role with why it was chosen, the output format with why, the database (path, schema version against the supported version, or a problem such as `missing`), the git scope of the cwd, and the server state. Two flattened tool fields carry the cairn version and the resolved database path. A missing file shows `problem: missing` and stays absent (this is the general read behavior described above). Unlike `status` it exits 0 when no server runs (it reports `not running` instead). Git that cannot run does not fail the report: it is listed under `problems` (`problem:` lines in text), the `scope` part is left out, and the exit is 1. The `scope` line is the git scope of the cwd, so `--project` changes what a command sees without changing that line.
 
 ### skill
 

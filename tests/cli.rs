@@ -2222,14 +2222,30 @@ mod scoping {
             .args(["submit", f.to_str().unwrap()])
             .output()
             .unwrap();
-        // The scope is unknown, which is a storage error, not a silent no-scope.
-        assert_error(&o, Category::Storage);
+        // The scope is unknown, which is an error, not a silent no-scope.
+        assert_error(&o, Category::Unavailable);
         let o = cmd(&db, &root)
             .env("PATH", &empty)
             .arg("list")
             .output()
             .unwrap();
-        assert_error(&o, Category::Storage);
+        assert_error(&o, Category::Unavailable);
+        // `doctor` still reports the rest, with the missing git as a finding.
+        let o = cmd(&db, &root)
+            .env("PATH", &empty)
+            .arg("doctor")
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert!(v["scope"].is_null());
+        assert!(v["database"]["path"].is_string());
+        assert!(
+            v["problems"][0]
+                .as_str()
+                .unwrap()
+                .contains("cannot run git")
+        );
         // `--project none` never runs git.
         let o = cmd(&db, &root)
             .env("PATH", &empty)

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use belay_cli::Source;
-use belay_core::{Caller, Diagnostics, Format, FormatReason, FormatReport, RoleReport};
+use belay_core::{Caller, Diagnostics, ErrorBody, Format, FormatReason, FormatReport, RoleReport};
 
 use crate::cli::Context;
 use crate::error::Error;
@@ -100,7 +100,8 @@ pub fn view(c: &Ctx, target: &str, url: Option<&str>, port: u16) -> Result<Strin
 /// only: it neither creates nor migrates the database, and reports a missing one
 /// as `problem: missing`. `scope` is the git scope of the cwd, so `--project`
 /// changes what a call sees without changing that line;
-/// an unreadable cwd leaves the part out entirely.
+/// an unreadable cwd leaves the part out entirely. Git that cannot run is a
+/// finding (exit 1) beside the rest of the report, not a failed call.
 pub fn doctor(
     c: &Ctx,
     caller: &Caller,
@@ -109,10 +110,18 @@ pub fn doctor(
 ) -> Result<Diagnostics, Error> {
     // The adapter's `cwd` is empty when the cwd could not be read; skip git
     // rather than run it on "", and let belay omit the part from both formats.
+    let mut problems = Vec::new();
     let scope = if c.cwd.as_os_str().is_empty() {
         None
     } else {
-        Some(belay_git::detect(&c.cwd)?.report())
+        match belay_git::detect(&c.cwd) {
+            Ok(scope) => Some(scope.report()),
+            Err(error @ belay_git::Error::Run { .. }) => {
+                problems.push(ErrorBody::new(&error).message);
+                None
+            }
+            Err(error) => return Err(error.into()),
+        }
     };
     // Tool fields beside the five parts; `database` is a reserved key, so the
     // path is shown under `db` too. Values are JSON, so text shows them quoted.
@@ -135,11 +144,15 @@ pub fn doctor(
             reason: format_reason,
         }),
         database: Some(db::DATABASE.report(&c.ctx.db_path)),
+        // cairn has no config file or cache directory.
+        config: None,
+        cache: None,
         scope,
         server: Some(belay_discovery::report::<control::Status>(
             &c.ctx.db_path,
             |s| s.ui.clone(),
         )),
+        problems,
         tool_fields,
     })
 }

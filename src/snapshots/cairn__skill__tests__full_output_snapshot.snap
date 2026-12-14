@@ -6,7 +6,7 @@ expression: text()
 name: cairn
 description: Submit documents, diagrams, images and html pages to cairn for human review, and read and answer the reviewer's Comments. Use when you want a human to review or comment on something you produced.
 cairn_version: 0.5.0
-hash: f06fe79b73cc3ce8ac50c19a99ecdb2d014d5070addc1d6c01c71a1727854065
+hash: a539791c0b781996d6d5a9afb21e62f3c12b198c0efca2fe782b44c54a003123
 ---
 
 # cairn
@@ -237,5 +237,6 @@ Exit codes:
 | 3 | `not_found` | Missing target or no running server | Check the id, or start the server. |
 | 4 | `invalid`, `refused` | Content rejected, or a rule forbids the action | Read the message. Do not retry unchanged. |
 | 5 | `conflict` | Another writer got there first | Read the current state, merge, then retry. Do not drop the check that failed. |
+| 6 | `unavailable` | A program the tool needs is missing or cannot run | Install it or enter the dev shell, run `doctor` if the tool has one, then retry. |
 | 7 |  | Timed out, and a result is printed | Run the command again to keep waiting. |
 | 8 | `storage`, `busy` | Database, schema or file system error | Retry once if the code is busy. Otherwise report it. |

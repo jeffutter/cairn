@@ -141,6 +141,16 @@ mod tests {
             ),
             (Error::Busy("x".into()), "busy", 8, 503),
             (
+                belay_git::Error::Run {
+                    dir: "x".into(),
+                    source: std::io::Error::other("x"),
+                }
+                .into(),
+                "unavailable",
+                6,
+                503,
+            ),
+            (
                 belay_discovery::Error::AlreadyServing {
                     db: "x".into(),
                     holder: None,
