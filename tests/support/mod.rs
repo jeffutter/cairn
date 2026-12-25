@@ -12,24 +12,15 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// What cairn asks belay to remove beyond the list belay keeps.
-///
-/// `GIT_INDEX_FILE` is the one variable of the caller's repo that belay's list
-/// does not name. Cairn's tests build fixtures with `git` in scratch repos, where
-/// an inherited index would point them at the caller's. Proposing it upstream
-/// would leave this empty.
-const SCRUB: &[&str] = &["GIT_INDEX_FILE"];
-
 /// `program` running in `dir`, seeing none of the caller's settings. Every
 /// command this module hands out comes through here, so the scrubbing lives in
 /// one place.
 ///
 /// The tool named is cairn's, which decides the `CAIRN_*` prefix and the
 /// database variable isolation pre-sets. For `git` those are inert: it reads none
-/// of them, and the variables it does read - `GIT_DIR`, `GIT_WORK_TREE`,
-/// `GIT_INDEX_FILE` - are on the remove list.
+/// of them, and belay removes every `GIT_*` variable.
 fn isolated(program: &Path, dir: &Path) -> Command {
-    belay_test::isolated_command(program, &cairn::cli::TOOL, dir, SCRUB)
+    belay_test::isolated_command(program, &cairn::cli::TOOL, dir, &[])
 }
 
 /// The built binary, running in `dir` and seeing none of the caller's settings.

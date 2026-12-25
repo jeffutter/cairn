@@ -2,7 +2,8 @@
 //! Artifact belongs to, and which Artifacts a read shows by default.
 //!
 //! Detection is `belay_git::detect`: no repo or a bare repo is "no scope", but
-//! git that cannot run is an error, because the scope is then unknown.
+//! git that cannot run or that fails (a `safe.directory` refusal, say) is an
+//! error, because the scope is then unknown.
 
 use std::path::Path;
 

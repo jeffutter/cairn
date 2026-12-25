@@ -100,8 +100,8 @@ pub fn view(c: &Ctx, target: &str, url: Option<&str>, port: u16) -> Result<Strin
 /// only: it neither creates nor migrates the database, and reports a missing one
 /// as `problem: missing`. `scope` is the git scope of the cwd, so `--project`
 /// changes what a call sees without changing that line;
-/// an unreadable cwd leaves the part out entirely. Git that cannot run is a
-/// finding (exit 1) beside the rest of the report, not a failed call.
+/// an unreadable cwd leaves the part out entirely. Git that cannot run, or that
+/// fails, is a finding (exit 1) beside the rest of the report, not a failed call.
 pub fn doctor(
     c: &Ctx,
     caller: &Caller,
@@ -116,7 +116,7 @@ pub fn doctor(
     } else {
         match belay_git::detect(&c.cwd) {
             Ok(scope) => Some(scope.report()),
-            Err(error @ belay_git::Error::Run { .. }) => {
+            Err(error @ (belay_git::Error::Run { .. } | belay_git::Error::Git { .. })) => {
                 problems.push(ErrorBody::new(&error).message);
                 None
             }

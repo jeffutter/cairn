@@ -2256,6 +2256,22 @@ mod scoping {
     }
 
     #[test]
+    fn failing_git_is_unavailable_and_a_doctor_finding() {
+        let (_g, t) = tmp();
+        let db = t.join("c.db");
+        let root = repo(&t, "proj");
+        // Git runs, then fails: the repository names a work tree that is not there.
+        git(&root, &["config", "core.worktree", "/no/such/dir"]);
+
+        assert_error(&run(&db, &root, &["list"]), Category::Unavailable);
+        let o = run(&db, &root, &["doctor"]);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert!(v["scope"].is_null());
+        assert!(v["problems"][0].as_str().unwrap().contains("git failed"));
+    }
+
+    #[test]
     fn comment_list_scope() {
         let (_g, t) = tmp();
         let db = t.join("c.db");

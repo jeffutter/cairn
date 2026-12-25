@@ -6,7 +6,7 @@ expression: text()
 name: cairn
 description: Submit documents, diagrams, images and html pages to cairn for human review, and read and answer the reviewer's Comments. Use when you want a human to review or comment on something you produced.
 cairn_version: 0.6.0
-hash: a539791c0b781996d6d5a9afb21e62f3c12b198c0efca2fe782b44c54a003123
+hash: 6ef840e8e05c3986efd243c62f70f5a815ff4e8d9f3f74893d785cd48ba0f87e
 ---
 
 # cairn
@@ -106,6 +106,8 @@ cairn status
 
 It prints the URL of the running server. Exit 3 means no server runs: ask the human to start it with `cairn serve` in a terminal, then run `cairn view` again, because the port can change. Do not run `cairn serve` yourself, because it never returns.
 
+Results and errors are JSON for an agent, and whenever output is not a terminal. `--text` or `CAIRN_FORMAT=text` asks for text.
+
 Global flags, accepted by every command:
 
 - `--db <DB>`: Database file (`CAIRN_DB`)
@@ -116,26 +118,26 @@ Global flags, accepted by every command:
 - `--session <SESSION>`: Session label; falls back to CLAUDE_CODE_SESSION_ID (`CAIRN_SESSION`)
 - `--project <PROJECT>`: Project root path or name, or `none` for no Project (default: detected from the cwd; `CAIRN_PROJECT`, where empty means unset)
 
-### `cairn submit <PATH> [OPTIONS]`
+### `cairn submit [OPTIONS] <PATH>`
 
 Store a new Artifact and print its ref
 
-- `<PATH>`: File, directory (html Bundle) or `-` for stdin (required)
+- `<PATH>`: File, directory or `-` for stdin (required)
 - `--kind <KIND>`: Artifact Kind (inferred from the extension; required for stdin) (values: markdown, html, image, diagram, audio)
 - `--name <NAME>`: Artifact name (default: the file name; required for stdin)
 - `--format <FORMAT>`: Diagram format (`.mmd` implies mermaid; required for svg and stdin) (values: mermaid, svg)
 
-### `cairn edit <ID> <PATH> [OPTIONS]`
+### `cairn edit [OPTIONS] <ID> <PATH>`
 
 Replace an Artifact's content with a new Revision and print its ref
 
 - `<ID>`: Artifact id (no `@revision`) (required)
-- `<PATH>`: File, directory (html Bundle) or `-` for stdin (required)
+- `<PATH>`: File, directory or `-` for stdin (required)
 - `--base <BASE>`: Refuse unless this is still the latest Revision (exit 5)
 - `--section <SECTION>`: Replace only this markdown Section ("A > B"); the file must start with its heading
 - `--addresses <COMMENT_IDS>`: Reply "addressed in `<ref>`" in these Threads (root comment ids, comma-separated); they stay open
 
-### `cairn get <TARGET> [OPTIONS]`
+### `cairn get [OPTIONS] <TARGET>`
 
 Print an Artifact's content: `abc123` or `abc123@2`
 
@@ -144,7 +146,7 @@ Print an Artifact's content: `abc123` or `abc123@2`
 - `--out <OUT>`: Directory to write an image, html or audio Artifact's files into, or a diagram's rendered diagram.svg
 - `--render`: Print a diagram Artifact as SVG (mermaid is rendered; svg is printed as stored)
 
-### `cairn view <TARGET> [OPTIONS]`
+### `cairn view [OPTIONS] <TARGET>`
 
 Print the web UI URL of an Artifact (`abc123` or `abc123@2`), on the running server if there is one
 
@@ -184,7 +186,7 @@ List Artifacts, newest activity first
 - `--all-worktrees`: Also show Artifacts of every linked worktree of the Project
 - `--project-root <PATH>`: Only the Project with this root path (narrows a name shared by several)
 
-### `cairn comment add <TARGET> <BODY|--body-file <PATH>> [OPTIONS]`
+### `cairn comment add [OPTIONS] <TARGET> <BODY|--body-file <PATH>>`
 
 Add a Comment (a new Thread, or a reply with --reply)
 
@@ -207,7 +209,7 @@ Reopen a resolved Thread
 
 - `<THREAD_ID>`: Root Comment id of the Thread (required)
 
-### `cairn comment list [TARGET] [OPTIONS]`
+### `cairn comment list [OPTIONS] [TARGET]`
 
 List Threads (open ones by default, on any Revision, stale included)
 
@@ -220,7 +222,7 @@ List Threads (open ones by default, on any Revision, stale included)
 - `--all-worktrees`: Also show Artifacts of every linked worktree of the Project
 - `--project-root <PATH>`: Only the Project with this root path (narrows a name shared by several)
 
-### `cairn delete <IDS>... [OPTIONS]`
+### `cairn delete [OPTIONS] <IDS>...`
 
 Delete Artifacts with all their Revisions
 

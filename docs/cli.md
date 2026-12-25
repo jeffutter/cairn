@@ -77,7 +77,7 @@ Belay's `EXIT_TABLE` (crate `belay-core`) is the one table. It drives the CLI er
 | 3 | Missing target or no running server (`not_found`), including a write to a deleted Artifact and `status` with no running server |
 | 4 | Content rejected, or a rule forbids the action (`invalid`, `refused`): limits, bad Kind, missing embed target, invalid Mermaid, ambiguous or missing Section; `get --out` through a symlink or a file/directory clash |
 | 5 | Another writer got there first (`conflict`): `edit --base` named a stale Revision |
-| 6 | A program cairn needs is missing or cannot run (`unavailable`): git, for project detection |
+| 6 | A program cairn needs is missing or cannot run (`unavailable`): git, for project detection (including git refusing the repository) |
 | 7 | Timed out, and a result is printed: `comment list --wait` with nothing new |
 | 8 | Database, schema or file system error (`storage`, `busy`), including a database busy past the 5 s timeout (`busy`) |
 
@@ -119,7 +119,7 @@ Filters: `--kind`, `--session`, `--mine`, `--open` (only Artifacts with an open 
 
 ### comment
 
-- `comment add <id>[@rev] <body|->` or `--body-file <path|->` (exactly one of the two) with `--lines a-b` and, for markdown, `--section "A > B"`. `--reply <comment-id>` replies in a Thread and takes no locator. Text read from stdin or `--body-file` loses one trailing newline, and empty text is refused (exit 2); a body over 64 KiB or not UTF-8 exits 4. These stdin errors are reported by belay's text types and do not give byte counts. A body that is really `-` can only be posted with `--body-file`.
+- `comment add <id>[@rev] <body|->` or `--body-file <path|->` (exactly one of the two) with `--lines a-b` and, for markdown, `--section "A > B"`. `--reply <comment-id>` replies in a Thread and takes no locator. Text read from stdin or `--body-file` loses one trailing newline, and empty text is refused (exit 2); a body over 64 KiB or not UTF-8 exits 4. These stdin errors are reported by belay's text types and do not give byte counts. A body that is really `-` can only be posted with `--body-file`. A positional body shaped like a long flag (`--word` or `--word=...`) is a usage error unless it follows `--`: `cairn comment add <id> -- --verbose`.
 - `comment resolve <thread-id>` and `comment reopen <thread-id>`.
 - `comment list [<id>]` shows open Threads, on any Revision, for the caller's Artifacts: with an explicit `--session` it is the Artifacts that Session made any Revision of (project ignored); with none (the env fallback Session does not filter) it falls back to the same scope as `list` and takes the same two widening flags. `--all` includes resolved Threads. `--since <id>` returns only Threads holding a Comment newer than the id (the whole Thread, replies included), the incremental view; the open/`--all` rule still applies on top, so a new reply in a resolved Thread surfaces only with `--all`. With an explicit `<id>` the Session scope is ignored. `--lines` takes `a-b` or a single line; a reply (`--reply <root-comment-id>`) conflicts with both locators. `--wait` blocks until there is something new, `--timeout <secs>` (default 60).
 - Output includes `highest_comment_id`, the highest id ever issued (it does not drop when an Artifact is deleted); every read returns it so the Agent passes it as the next `--since`. Each Thread shows `revision`, `latest_revision`, `stale`, the quoted text and the locator.
@@ -139,7 +139,7 @@ Filters: `--kind`, `--session`, `--mine`, `--open` (only Artifacts with an open 
 
 ### doctor
 
-`doctor` reports how this call resolved its own setup, as belay's `Diagnostics`: the caller's role with why it was chosen, the output format with why, the database (path, schema version against the supported version, or a problem such as `missing`), the git scope of the cwd, and the server state. Two flattened tool fields carry the cairn version and the resolved database path. A missing file shows `problem: missing` and stays absent (this is the general read behavior described above). Unlike `status` it exits 0 when no server runs (it reports `not running` instead). Git that cannot run does not fail the report: it is listed under `problems` (`problem:` lines in text), the `scope` part is left out, and the exit is 1. The `scope` line is the git scope of the cwd, so `--project` changes what a command sees without changing that line.
+`doctor` reports how this call resolved its own setup, as belay's `Diagnostics`: the caller's role with why it was chosen, the output format with why, the database (path, schema version against the supported version, or a problem such as `missing`), the git scope of the cwd, and the server state. Two flattened tool fields carry the cairn version and the resolved database path. A missing file shows `problem: missing` and stays absent (this is the general read behavior described above). Unlike `status` it exits 0 when no server runs (it reports `not running` instead). Git that cannot run, or that fails, does not fail the report: it is listed under `problems` (`problem:` lines in text), the `scope` part is left out, and the exit is 1. The `scope` line is the git scope of the cwd, so `--project` changes what a command sees without changing that line.
 
 ### skill
 

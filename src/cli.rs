@@ -35,7 +35,7 @@ pub const TOOL: ToolInfo = ToolInfo {
 
 // belay declares the shared flags (--db --json --text --role --author
 // --session) and has no way to add more, so `project` sits beside them in `Cli`.
-belay_cli::global_args!("CAIRN", human = "reviewer");
+belay_cli::global_args!(TOOL);
 
 // cairn's own flags that also read an environment variable. Named once here so
 // the lookup (`stated`) and the help text (`variable`) cannot drift apart.
