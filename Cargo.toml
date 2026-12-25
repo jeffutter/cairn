@@ -19,7 +19,7 @@ getrandom = "0.4.3"
 maud = { version = "0.28.0", features = ["axum"] }
 # Audio pipeline (ADR 0010): decode symphonia -> resample rubato -> encode ropus -> mux ogg.
 ogg = "0.9.2"
-ropus = "0.12.18"
+ropus = "0.14.0"
 rubato = "5.1.0"
 symphonia = { version = "0.6.1", default-features = false, features = ["wav", "flac", "ogg", "vorbis", "pcm", "mp3"] }
 percent-encoding = "2"
