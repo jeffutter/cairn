@@ -1,12 +1,13 @@
-//! `cairn serve`: two loopback listeners in one process, plus the control
-//! socket that reports where they are (`belay_discovery`, with `control::Status`
-//! as the app part of its reply).
+//! `cairn serve`: one listener, loopback by default, plus the control socket
+//! that reports where it is (`belay_discovery`, with `control::Status` as the
+//! app part of its reply).
 //!
-//! The UI port serves the review UI (`ui`) and never any Artifact bytes. The
-//! content port serves every Agent-supplied byte at `/a/<id>/<rev>/<path>`,
-//! pinned to a Revision, under a per-Kind CSP, `nosniff` and the stored
-//! allowlisted Content-Type (ADR 0005). Every response from either port,
-//! errors and 405s included, carries nosniff and a CSP.
+//! The UI (`ui`) and API (`api`) never serve Artifact bytes to be rendered.
+//! Every Agent-supplied byte is served at `/content/<id>/<rev>/<path>`, pinned
+//! to a Revision, under a per-Kind CSP whose `sandbox` directive (never with
+//! `allow-same-origin`) gives the response an opaque origin, so it cannot act
+//! as the UI that shares its address (ADR 0005). Every response, errors and
+//! 405s included, carries nosniff and a CSP.
 //!
 //! Mermaid is rendered on demand by ONE dedicated thread that owns the
 //! thread-local engine (see `diagram`), fed through a channel. Pool threads
@@ -14,14 +15,14 @@
 //! each request opens its own inside `spawn_blocking` (WAL makes this safe
 //! alongside CLI writers).
 
-use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use axum::Extension;
 use axum::Router;
 use axum::extract::Request;
 use axum::extract::{Path as UrlPath, State};
+use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{Next, from_fn, map_response};
 use axum::response::{IntoResponse, Response};
@@ -38,34 +39,18 @@ use crate::ui;
 
 const NOSNIFF: HeaderName = HeaderName::from_static("x-content-type-options");
 const SCRIPTLESS_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
+const HTML_CSP: &str = "sandbox allow-scripts; default-src 'none'; \
+    script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; \
+    img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; \
+    frame-ancestors 'self'";
 /// Mermaid is served at this fixed path of its Revision; the source is not.
 const MERMAID_PATH: &str = "diagram.svg";
-
-/// The UI port and the content port, with defaults and clashes resolved. Port 0
-/// asks the OS for a free port.
-pub fn resolve_ports(port: u16, content_port: Option<u16>) -> Result<(u16, u16), Error> {
-    let content = match content_port {
-        Some(p) => p,
-        None if port == 0 => 0,
-        None => port.checked_add(1).ok_or_else(|| {
-            Error::Usage(format!(
-                "no default content port after {port}; pass --content-port"
-            ))
-        })?,
-    };
-    if content == port && port != 0 {
-        return Err(Error::Usage("--port and --content-port must differ".into()));
-    }
-    Ok((port, content))
-}
 
 /// Bind `ip:port`. A bind failure names the port.
 pub(crate) fn bind(ip: IpAddr, port: u16) -> Result<TcpListener, Error> {
     let l = TcpListener::bind(SocketAddr::new(ip, port)).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
-            Error::Failure(format!(
-                "port {port} is already in use; pass --port / --content-port"
-            ))
+            Error::Failure(format!("port {port} is already in use; pass --port"))
         } else {
             Error::Failure(format!("cannot listen on {ip}:{port}: {e}"))
         }
@@ -138,9 +123,7 @@ struct ContentState {
 pub struct Options {
     pub bind: IpAddr,
     /// 0 picks a free port.
-    pub ui_port: u16,
-    /// 0 picks a free port.
-    pub content_port: u16,
+    pub port: u16,
     pub advertise_host: Option<String>,
     pub reviewer: String,
 }
@@ -154,11 +137,13 @@ fn url_host(bind: IpAddr, advertise: Option<&str>) -> Result<String, Error> {
                 "--advertise-host needs a non-loopback --bind".into(),
             ));
         }
-        return host_name(&format!("{host}:1"), 1, true).ok_or_else(|| {
-            Error::Usage(format!(
-                "--advertise-host takes a host name or IP address without a port, got {host:?}"
-            ))
-        });
+        return host_name(host, true)
+            .filter(|name| name.eq_ignore_ascii_case(host))
+            .ok_or_else(|| {
+                Error::Usage(format!(
+                    "--advertise-host takes a host name or IP address without a port, got {host:?}"
+                ))
+            });
     }
     // A wildcard address is not a URL a browser can open; use loopback.
     Ok(match bind {
@@ -174,8 +159,8 @@ fn local_port(l: &TcpListener) -> Result<u16, Error> {
         .map_err(|e| Error::Failure(format!("cannot read the listening port: {e}")))
 }
 
-/// Run both listeners until SIGINT or SIGTERM. Both ports and the control
-/// socket are bound before anything runs, so a taken port or a second server on
+/// Serve until SIGINT or SIGTERM. The port and the control socket are bound
+/// before anything runs, so a taken port or a second server on
 /// the same database fails fast with a non-zero exit.
 pub fn serve(db_path: &Path, options: Options, bc: &belay_cli::Cli) -> Result<(), Error> {
     let host = url_host(options.bind, options.advertise_host.as_deref())?;
@@ -195,38 +180,24 @@ pub fn serve(db_path: &Path, options: Options, bc: &belay_cli::Cli) -> Result<()
             None => e.into(),
         }
     })?;
-    let ui_listener = bind(options.bind, options.ui_port)?;
-    let content_listener = bind(options.bind, options.content_port)?;
-    // Everything below uses the ports actually bound, never the requested 0.
-    let ui_port = local_port(&ui_listener)?;
-    let content_port = local_port(&content_listener)?;
+    let listener = bind(options.bind, options.port)?;
+    // Everything below uses the port actually bound, never a requested 0.
+    let port = local_port(&listener)?;
     // Bound is declared before the runtime, so it drops after the listeners:
-    // the socket file outlives them.
+    // the socket file outlives it.
     let bound = claim.bind()?;
     let exposed = !options.bind.is_loopback();
-    // One long-lived engine, shared by the UI's inline diagrams and the
-    // content origin's diagram.svg.
-    let renderer = Renderer::start();
-    let ui = ui_router(
+    // One long-lived engine, shared by the UI's inline diagrams and
+    // diagram.svg.
+    let app = app_router(
         db_path.to_path_buf(),
         &options.reviewer,
-        content_port,
-        ui_port,
         exposed,
-        renderer.clone(),
-    );
-    let content = content_router(
-        db_path.to_path_buf(),
-        ui_port,
-        content_port,
-        exposed,
-        renderer,
+        Renderer::start(),
     );
     let status = control::Status {
-        ui: format!("http://{host}:{ui_port}"),
-        content: format!("http://{host}:{content_port}"),
-        ui_port,
-        content_port,
+        ui: format!("http://{host}:{port}"),
+        ui_port: port,
     };
     let answerer = bound.answerer(&belay_discovery::ServerStatus::current(
         env!("CARGO_PKG_VERSION"),
@@ -234,7 +205,6 @@ pub fn serve(db_path: &Path, options: Options, bc: &belay_cli::Cli) -> Result<()
     ))?;
     let started = crate::output::ServeStarted {
         ui: status.ui.clone(),
-        content: status.content.clone(),
         reviewer: options.reviewer,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -254,19 +224,16 @@ pub fn serve(db_path: &Path, options: Options, bc: &belay_cli::Cli) -> Result<()
         let shutdown = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
             let _ = rx.wait_for(|stopped| *stopped).await;
         };
-        let ui_l = tokio::net::TcpListener::from_std(ui_listener).map_err(io)?;
-        let content_l = tokio::net::TcpListener::from_std(content_listener).map_err(io)?;
-        // It only ends on a listener failure; the servers do not depend on it.
+        let listener = tokio::net::TcpListener::from_std(listener).map_err(io)?;
+        // It only ends on a listener failure; the server does not depend on it.
         tokio::spawn(answerer.run());
         // Printed once signals are handled and the socket is answering.
         bc.emit(&started)
             .map_err(|e| Error::Failure(format!("cannot write: {e}")))?;
-        let (a, b) = tokio::join!(
-            axum::serve(ui_l, ui).with_graceful_shutdown(shutdown(stop_rx.clone())),
-            axum::serve(content_l, content).with_graceful_shutdown(shutdown(stop_rx)),
-        );
-        a.map_err(io)?;
-        b.map_err(io)?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown(stop_rx))
+            .await
+            .map_err(io)?;
         Ok(())
     })
 }
@@ -287,28 +254,29 @@ async fn harden_content(res: Response) -> Response {
 
 use crate::ui::not_found;
 
-// --- UI port ----------------------------------------------------------------
+// --- routing -----------------------------------------------------------------
 
-/// The hostname part of `host` when it is acceptable for this listener's
-/// own `port`, else None. Loopback binds accept exactly `127.0.0.1`,
-/// `localhost` and `[::1]` (an exact match, so a rebound attacker name or a
-/// lookalike like `localhost.evil.example` never passes). A non-loopback bind
-/// cannot know its names, so it accepts any well-formed hostname or IP
-/// literal; the charset check keeps the value safe to echo into a CSP header
-/// and a URL.
-fn host_name(host: &str, port: u16, exposed: bool) -> Option<String> {
+/// The hostname part of a `Host` value when it is acceptable, else None. Any
+/// port (or none) passes: a forwarded or proxied port is the browser's
+/// business, and the name is what defeats DNS rebinding. Loopback binds accept
+/// exactly `127.0.0.1`, `localhost` and `[::1]` (an exact match, so a rebound
+/// attacker name or a lookalike like `localhost.evil.example` never passes). A
+/// non-loopback bind cannot know its names, so it accepts any well-formed
+/// hostname or IP literal.
+fn host_name(host: &str, exposed: bool) -> Option<String> {
     let host = host.to_ascii_lowercase();
-    let name = host.strip_suffix(&format!(":{port}"))?;
+    let authority: Authority = host.parse().ok()?;
+    let name = authority.host();
+    // `Authority` also allows userinfo and a junk port; a Host header has
+    // neither.
+    let rest = host.strip_prefix(name)?;
+    let port_ok = rest.is_empty()
+        || authority
+            .port_u16()
+            .is_some_and(|p| rest == format!(":{p}"));
     let ok = if exposed {
-        let bare = name
-            .strip_prefix('[')
-            .and_then(|n| n.strip_suffix(']'))
-            .map(|n| {
-                n.chars()
-                    .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-            });
-        match bare {
-            Some(v6) => v6 && name.len() > 2,
+        match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+            Some(v6) => v6.parse::<Ipv6Addr>().is_ok(),
             None => {
                 !name.is_empty()
                     && name
@@ -319,94 +287,55 @@ fn host_name(host: &str, port: u16, exposed: bool) -> Option<String> {
     } else {
         matches!(name, "127.0.0.1" | "localhost" | "[::1]")
     };
-    ok.then(|| name.to_string())
+    (port_ok && ok).then(|| name.to_string())
 }
 
-/// Outermost layer on both listeners. Refuses a Host this listener should not
-/// answer to (403, before routing, reads included; a missing Host too), which
-/// defeats DNS rebinding on a loopback bind. On success it records the
-/// `Origins` the browser used for the handlers and returns the response
-/// hardened with `ui_csp` (the UI port) or the scriptless CSP.
-async fn check_host(
-    ui_port: u16,
-    content_port: u16,
-    own_port: u16,
-    exposed: bool,
-    ui_side: bool,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    let name = req
+/// Outermost layer. Refuses a Host the server should not answer to (403,
+/// before routing, reads included; a missing Host too), and hardens the
+/// response with the UI's CSP unless a content route already set its own.
+async fn check_host(exposed: bool, req: Request, next: Next) -> Response {
+    let allowed = req
         .headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
-        .and_then(|h| host_name(h, own_port, exposed));
-    let Some(name) = name else {
+        .and_then(|h| host_name(h, exposed))
+        .is_some();
+    if !allowed {
         return harden(
             (StatusCode::FORBIDDEN, "forbidden").into_response(),
             HeaderValue::from_static(SCRIPTLESS_CSP),
         );
-    };
-    let origins = ui::Origins {
-        ui: format!("http://{name}:{ui_port}"),
-        content: format!("http://{name}:{content_port}"),
-    };
-    let csp = if ui_side {
-        ui::csp(&origins.content)
-    } else {
-        HeaderValue::from_static(SCRIPTLESS_CSP)
-    };
-    req.extensions_mut().insert(origins);
-    harden(next.run(req).await, csp)
+    }
+    harden(next.run(req).await, ui::csp())
 }
 
-pub(crate) fn ui_router(
+pub(crate) fn app_router(
     db_path: PathBuf,
     reviewer: &str,
-    content_port: u16,
-    ui_port: u16,
     exposed: bool,
     renderer: Renderer,
 ) -> Router {
-    let db_path_api = db_path.clone();
     ui::router(ui::UiState {
-        db_path,
+        db_path: db_path.clone(),
         reviewer: reviewer.to_string(),
-        renderer,
+        renderer: renderer.clone(),
     })
-    // Before the fallback and the layers, so the API inherits the Host check
-    // and the hardening.
-    .merge(crate::api::router(db_path_api))
+    // Before the fallback and the layer, so these inherit the Host check and
+    // the hardening.
+    .merge(crate::api::router(db_path.clone()))
+    .merge(content_router(db_path, renderer))
     .fallback(|| async { not_found() })
-    .layer(from_fn(move |req, next| {
-        check_host(ui_port, content_port, ui_port, exposed, true, req, next)
-    }))
+    .layer(from_fn(move |req, next| check_host(exposed, req, next)))
 }
 
-// --- content port -------------------------------------------------------------
+// --- untrusted content ------------------------------------------------------
 
-pub(crate) fn content_router(
-    db_path: PathBuf,
-    ui_port: u16,
-    content_port: u16,
-    exposed: bool,
-    renderer: Renderer,
-) -> Router {
+/// Its own layer runs inside [`check_host`], so every response of these routes
+/// is sandboxed before the UI's default CSP could apply.
+fn content_router(db_path: PathBuf, renderer: Renderer) -> Router {
     Router::new()
-        .route("/a/{id}/{rev}/{*path}", get(content))
-        .fallback(|| async { not_found() })
+        .route("/content/{id}/{rev}/{*path}", get(content))
         .layer(map_response(harden_content))
-        .layer(from_fn(move |req, next| {
-            check_host(
-                ui_port,
-                content_port,
-                content_port,
-                exposed,
-                false,
-                req,
-                next,
-            )
-        }))
         .with_state(ContentState { db_path, renderer })
 }
 
@@ -454,7 +383,6 @@ fn lookup(db_path: &Path, id: &str, rev: i64, path: &str) -> Result<Option<Found
 
 async fn content(
     State(s): State<ContentState>,
-    Extension(o): Extension<ui::Origins>,
     headers: HeaderMap,
     UrlPath((id, rev, path)): UrlPath<(String, String, String)>,
 ) -> Response {
@@ -464,7 +392,7 @@ async fn content(
 
     // RFC 9110 §14.2: attempt a partial response when a single valid byte
     // range is present on a stored file (not Mermaid, not markdown).
-    if let Some(range_response) = try_range(&s, &o, &headers, &id, rev, &path).await {
+    if let Some(range_response) = try_range(&s, &headers, &id, rev, &path).await {
         return range_response;
     }
 
@@ -478,12 +406,8 @@ async fn content(
     };
     match found {
         Found::File { file, bundle } => {
-            let csp = if bundle {
-                html_csp(&o.ui)
-            } else {
-                SCRIPTLESS_CSP.to_string()
-            };
-            let mut res = typed(&file.media_type, &csp, file.bytes);
+            let csp = if bundle { HTML_CSP } else { SCRIPTLESS_CSP };
+            let mut res = typed(&file.media_type, csp, file.bytes);
             // RFC 9110 §14.3: advertise range support so browsers can seek.
             res.headers_mut()
                 .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -503,7 +427,6 @@ async fn content(
 /// the normal lookup path which returns 404 for markdown/missing).
 async fn try_range(
     s: &ContentState,
-    o: &ui::Origins,
     headers: &HeaderMap,
     id: &str,
     rev: i64,
@@ -591,11 +514,11 @@ async fn try_range(
 
     let content_range = format!("bytes {start}-{end}/{size_u64}");
     let csp = if kind == Kind::Html {
-        html_csp(&o.ui)
+        HTML_CSP
     } else {
-        SCRIPTLESS_CSP.to_string()
+        SCRIPTLESS_CSP
     };
-    Some(partial_typed(&media_type, &csp, bytes, &content_range))
+    Some(partial_typed(&media_type, csp, bytes, &content_range))
 }
 
 /// Build a 206 Partial Content response with the same security headers as
@@ -617,14 +540,6 @@ fn partial_typed(media_type: &str, csp: &str, bytes: Vec<u8>, content_range: &st
     res.headers_mut()
         .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     res
-}
-
-fn html_csp(ui_origin: &str) -> String {
-    format!(
-        "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-inline'; \
-         style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; \
-         connect-src 'none'; frame-ancestors {ui_origin}"
-    )
 }
 
 fn typed(media_type: &str, csp: &str, bytes: Vec<u8>) -> Response {
@@ -663,8 +578,7 @@ mod tests {
     struct Fixture {
         _dir: tempfile::TempDir,
         db: PathBuf,
-        content: Router,
-        ui: Router,
+        app: Router,
     }
 
     fn ctx(db: &Path) -> Context {
@@ -697,8 +611,7 @@ mod tests {
             let db = dir.path().join("c.db");
             db::open(&db).unwrap();
             Fixture {
-                content: content_router(db.clone(), 7879, 7878, false, Renderer::start()),
-                ui: ui_router(db.clone(), "rev", 7878, 7879, false, Renderer::start()),
+                app: app_router(db.clone(), "rev", false, Renderer::start()),
                 db,
                 _dir: dir,
             }
@@ -727,8 +640,7 @@ mod tests {
         }
     }
 
-    const UI_HOST: &str = "127.0.0.1:7879";
-    const CONTENT_HOST: &str = "127.0.0.1:7878";
+    const HOST: &str = "127.0.0.1:7878";
 
     async fn get(
         router: &Router,
@@ -757,17 +669,6 @@ mod tests {
     const PNG: &[u8] =
         b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
     const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"1\"/></svg>";
-
-    #[test]
-    fn ports_resolve() {
-        assert_eq!(resolve_ports(7878, None).unwrap(), (7878, 7879));
-        assert_eq!(resolve_ports(7878, Some(9000)).unwrap(), (7878, 9000));
-        assert!(resolve_ports(65535, None).is_err());
-        assert!(resolve_ports(7878, Some(7878)).is_err());
-        assert_eq!(resolve_ports(0, None).unwrap(), (0, 0));
-        assert_eq!(resolve_ports(0, Some(0)).unwrap(), (0, 0));
-        assert_eq!(resolve_ports(0, Some(9000)).unwrap(), (0, 9000));
-    }
 
     #[test]
     fn url_host_prefers_the_advertised_name() {
@@ -816,14 +717,14 @@ mod tests {
         );
         let expect = "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-inline'; \
             style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; \
-            connect-src 'none'; frame-ancestors http://127.0.0.1:7879";
+            connect-src 'none'; frame-ancestors 'self'";
         for (path, ct) in [
             ("index.html", "text/html"),
             ("style.css", "text/css"),
             ("app.js", "text/javascript"),
             ("p.png", "image/png"),
         ] {
-            let (st, hd, _) = get(&f.content, CONTENT_HOST, &format!("/a/{id}/1/{path}")).await;
+            let (st, hd, _) = get(&f.app, HOST, &format!("/content/{id}/1/{path}")).await;
             assert_eq!(st, StatusCode::OK, "{path}");
             assert_eq!(h(&hd, "content-security-policy"), expect);
             assert_eq!(h(&hd, "x-content-type-options"), "nosniff");
@@ -834,11 +735,11 @@ mod tests {
             &id,
             files(&[("index.html", b"<h1>two</h1>"), ("style.css", b"a{}")]),
         );
-        let (_, _, b1) = get(&f.content, CONTENT_HOST, &format!("/a/{id}/1/index.html")).await;
-        let (_, _, b2) = get(&f.content, CONTENT_HOST, &format!("/a/{id}/2/index.html")).await;
+        let (_, _, b1) = get(&f.app, HOST, &format!("/content/{id}/1/index.html")).await;
+        let (_, _, b2) = get(&f.app, HOST, &format!("/content/{id}/2/index.html")).await;
         assert_eq!(b1, b"<h1>one</h1>");
         assert_eq!(b2, b"<h1>two</h1>");
-        let (st, _, _) = get(&f.content, CONTENT_HOST, &format!("/a/{id}/2/p.png")).await;
+        let (st, _, _) = get(&f.app, HOST, &format!("/content/{id}/2/p.png")).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
     }
 
@@ -853,13 +754,13 @@ mod tests {
             files(&[("d.svg", SVG.as_bytes())]),
         );
         let csp = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
-        let (st, hd, body) = get(&f.content, CONTENT_HOST, &format!("/a/{img}/1/p.png")).await;
+        let (st, hd, body) = get(&f.app, HOST, &format!("/content/{img}/1/p.png")).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(h(&hd, "content-type"), "image/png");
         assert_eq!(h(&hd, "content-security-policy"), csp);
         assert_eq!(h(&hd, "x-content-type-options"), "nosniff");
         assert_eq!(body, PNG);
-        let (st, hd, _) = get(&f.content, CONTENT_HOST, &format!("/a/{svg}/1/d.svg")).await;
+        let (st, hd, _) = get(&f.app, HOST, &format!("/content/{svg}/1/d.svg")).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(h(&hd, "content-type"), "image/svg+xml");
         assert_eq!(h(&hd, "content-security-policy"), csp);
@@ -870,7 +771,7 @@ mod tests {
     async fn mermaid_renders_on_demand_with_one_engine() {
         let f = Fixture::new();
         let renderer = Renderer::start();
-        let content = content_router(f.db.clone(), 7879, 7878, false, renderer.clone());
+        let app = app_router(f.db.clone(), "rev", false, renderer.clone());
         let id = f.submit(
             "m",
             Kind::Diagram,
@@ -878,8 +779,7 @@ mod tests {
             files(&[("m.mmd", b"flowchart LR\n A --> B\n")]),
         );
         for _ in 0..3 {
-            let (st, hd, body) =
-                get(&content, CONTENT_HOST, &format!("/a/{id}/1/diagram.svg")).await;
+            let (st, hd, body) = get(&app, HOST, &format!("/content/{id}/1/diagram.svg")).await;
             assert_eq!(st, StatusCode::OK);
             assert_eq!(h(&hd, "content-type"), "image/svg+xml");
             assert_eq!(
@@ -893,7 +793,7 @@ mod tests {
         }
         assert_eq!(renderer.starts().await, 1);
         // The source is never served.
-        let (st, _, body) = get(&f.content, CONTENT_HOST, &format!("/a/{id}/1/m.mmd")).await;
+        let (st, _, body) = get(&f.app, HOST, &format!("/content/{id}/1/m.mmd")).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
         assert_eq!(body, b"not found");
     }
@@ -914,20 +814,20 @@ mod tests {
             files(&[("index.html", b"SECRET-HTML"), ("x.js", b"1")]),
         );
         let uris = [
-            "/a/nope/1/index.html".to_string(),
-            format!("/a/{id}/9/index.html"),
-            format!("/a/{id}/1/missing.html"),
-            format!("/a/{id}/1/../index.html"),
-            format!("/a/{id}/1/%2e%2e/index.html"),
-            format!("/a/{id}/0/index.html"),
-            format!("/a/{id}/latest/index.html"),
-            format!("/a/{id}/-1/index.html"),
-            format!("/a/{md}/1/n.md"),
-            "/".to_string(),
+            "/content/nope/1/index.html".to_string(),
+            format!("/content/{id}/9/index.html"),
+            format!("/content/{id}/1/missing.html"),
+            format!("/content/{id}/1/../index.html"),
+            format!("/content/{id}/1/%2e%2e/index.html"),
+            format!("/content/{id}/0/index.html"),
+            format!("/content/{id}/latest/index.html"),
+            format!("/content/{id}/-1/index.html"),
+            format!("/content/{md}/1/n.md"),
+            "/content/x".to_string(),
             "/nothing".to_string(),
         ];
         for uri in uris {
-            let (st, hd, body) = get(&f.content, CONTENT_HOST, &uri).await;
+            let (st, hd, body) = get(&f.app, HOST, &uri).await;
             assert_eq!(st, StatusCode::NOT_FOUND, "{uri}");
             assert_eq!(body, b"not found", "{uri}");
             assert_eq!(h(&hd, "x-content-type-options"), "nosniff");
@@ -939,11 +839,11 @@ mod tests {
     async fn other_methods_are_405_with_hardening_headers() {
         let f = Fixture::new();
         let res = f
-            .content
+            .app
             .clone()
             .oneshot(
-                Request::post("/a/x/1/y")
-                    .header("host", CONTENT_HOST)
+                Request::post("/content/x/1/y")
+                    .header("host", HOST)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -955,7 +855,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ui_port_never_serves_artifact_bytes() {
+    async fn ui_routes_never_serve_artifact_bytes() {
         let f = Fixture::new();
         let id = f.submit(
             "b",
@@ -963,11 +863,11 @@ mod tests {
             None,
             files(&[("index.html", b"SECRET-HTML")]),
         );
-        let (st, hd, body) = get(&f.ui, UI_HOST, &format!("/a/{id}/1/index.html")).await;
+        let (st, hd, body) = get(&f.app, HOST, &format!("/a/{id}/1/index.html")).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
         assert!(!String::from_utf8_lossy(&body).contains("SECRET"));
         assert_eq!(h(&hd, "x-content-type-options"), "nosniff");
-        let (st, hd, body) = get(&f.ui, UI_HOST, "/").await;
+        let (st, hd, body) = get(&f.app, HOST, "/").await;
         assert_eq!(st, StatusCode::OK);
         assert!(h(&hd, "content-security-policy").contains("frame-ancestors 'self'"));
         assert!(String::from_utf8(body).unwrap().contains("rev"));
@@ -997,7 +897,7 @@ mod tests {
         let a = md(&f, "plan <b>&\"'", "# T\n");
         let img = f.submit("pic", Kind::Image, None, files(&[("p.png", PNG)]));
         // Newest activity first.
-        let (st, _, body) = get(&f.ui, UI_HOST, "/").await;
+        let (st, _, body) = get(&f.app, HOST, "/").await;
         assert_eq!(st, StatusCode::OK);
         let body = text(&body);
         assert!(body.contains(&format!("href=\"/a/{a}\"")), "{body}");
@@ -1015,23 +915,24 @@ mod tests {
             body.contains("value=\"audio\""),
             "Kind filter missing audio: {body}"
         );
-        let (_, _, body) = get(&f.ui, UI_HOST, "/?kind=image").await;
+        let (_, _, body) = get(&f.app, HOST, "/?kind=image").await;
         let body = text(&body);
         assert!(body.contains(&img) && !body.contains(&format!("/a/{a}\"")));
-        let (_, _, body) = get(&f.ui, UI_HOST, "/?kind=nope").await;
+        let (_, _, body) = get(&f.app, HOST, "/?kind=nope").await;
         assert_eq!(text(&body), "bad kind");
         // htmx asks for the table only.
-        let res =
-            f.ui.clone()
-                .oneshot(
-                    Request::get("/?kind=image")
-                        .header("host", UI_HOST)
-                        .header("hx-target", "artifacts")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+        let res = f
+            .app
+            .clone()
+            .oneshot(
+                Request::get("/?kind=image")
+                    .header("host", HOST)
+                    .header("hx-target", "artifacts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let frag = text(&res.into_body().collect().await.unwrap().to_bytes());
         assert!(
             frag.starts_with("<div id=\"artifacts\"") && !frag.contains("<html"),
@@ -1061,7 +962,7 @@ mod tests {
             )
             .unwrap();
         }
-        let (_, _, body) = get(&f.ui, UI_HOST, "/?project=alpha").await;
+        let (_, _, body) = get(&f.app, HOST, "/?project=alpha").await;
         let body = text(&body);
         assert!(
             body.contains(">one</a>") && !body.contains(">two</a>"),
@@ -1069,7 +970,7 @@ mod tests {
         );
         // The dropdown still offers every project.
         assert!(body.contains("value=\"beta\""));
-        let (_, _, body) = get(&f.ui, UI_HOST, "/").await;
+        let (_, _, body) = get(&f.app, HOST, "/").await;
         let body = text(&body);
         assert!(body.contains(">one</a>") && body.contains(">two</a>"));
     }
@@ -1100,7 +1001,7 @@ mod tests {
                 section: None,
             },
         );
-        let (st, _, latest) = get(&f.ui, UI_HOST, &format!("/a/{id}")).await;
+        let (st, _, latest) = get(&f.app, HOST, &format!("/a/{id}")).await;
         assert_eq!(st, StatusCode::OK);
         let latest = text(&latest);
         assert!(
@@ -1115,9 +1016,9 @@ mod tests {
         // Outline with per-Section open Thread counts.
         assert!(latest.contains("href=\"#s1\"") && latest.contains("href=\"#s2\""));
         assert_eq!(latest.matches("pill open").count(), 2, "{latest}");
-        let (_, _, same) = get(&f.ui, UI_HOST, &format!("/a/{id}@2")).await;
+        let (_, _, same) = get(&f.app, HOST, &format!("/a/{id}@2")).await;
         assert!(text(&same).contains("ONE"));
-        let (_, _, old) = get(&f.ui, UI_HOST, &format!("/a/{id}@1")).await;
+        let (_, _, old) = get(&f.app, HOST, &format!("/a/{id}@1")).await;
         let old = text(&old);
         assert!(old.contains("<p>one</p>") && !old.contains("<p>ONE</p>"));
         assert!(
@@ -1125,7 +1026,7 @@ mod tests {
             "{old}"
         );
         // The no-JS dropdown form redirects to the canonical URL.
-        let (st, hd, _) = get(&f.ui, UI_HOST, &format!("/a/{id}?rev=1")).await;
+        let (st, hd, _) = get(&f.app, HOST, &format!("/a/{id}?rev=1")).await;
         assert_eq!(st, StatusCode::SEE_OTHER);
         assert_eq!(h(&hd, "location"), format!("/a/{id}@1"));
         for bad in [
@@ -1134,7 +1035,7 @@ mod tests {
             "/a/nope".into(),
             format!("/a/{id}?rev=9x"),
         ] {
-            let (st, _, body) = get(&f.ui, UI_HOST, &bad).await;
+            let (st, _, body) = get(&f.app, HOST, &bad).await;
             assert_eq!(st, StatusCode::NOT_FOUND, "{bad}");
             assert_eq!(body, b"not found");
         }
@@ -1154,7 +1055,7 @@ mod tests {
         c.author = "<i>eve</i>".into();
         artifact::edit(&mut conn, &c, &id, files(&[("a.md", b"# x\n")]), None, &[]).unwrap();
         for uri in [format!("/a/{id}@1"), format!("/a/{id}@2"), "/".to_string()] {
-            let (_, _, body) = get(&f.ui, UI_HOST, &uri).await;
+            let (_, _, body) = get(&f.app, HOST, &uri).await;
             let body = text(&body);
             assert!(!body.contains("<script>alert"), "{uri}: {body}");
             assert!(!body.contains("<img") && !body.contains("onerror"), "{uri}");
@@ -1165,7 +1066,7 @@ mod tests {
             assert!(!body.contains("<i>eve"), "{uri}: {body}");
             assert!(!body.contains("<b>h"), "{uri}");
         }
-        let (_, _, body) = get(&f.ui, UI_HOST, &format!("/a/{id}@1")).await;
+        let (_, _, body) = get(&f.app, HOST, &format!("/a/{id}@1")).await;
         let body = text(&body);
         assert!(
             body.contains("&lt;script&gt;alert(&#39;n&#39;)&lt;/script&gt;")
@@ -1180,7 +1081,7 @@ mod tests {
         let f = Fixture::new();
         let id = md(&f, "d", "# x\n");
         for uri in ["/", &format!("/a/{id}"), "/nope", "/static/zzz/app.css"] {
-            let (_, hd, _) = get(&f.ui, UI_HOST, uri).await;
+            let (_, hd, _) = get(&f.app, HOST, uri).await;
             let csp = h(&hd, "content-security-policy");
             assert!(csp.contains("frame-ancestors 'self'"), "{uri}: {csp}");
             assert!(
@@ -1203,7 +1104,7 @@ mod tests {
             "d",
             "before\n\n```mermaid\nflowchart LR\n A --> B\n```\n\n```mermaid\nnot a <b>diagram\n```\n\nafter\n",
         );
-        let (st, hd, body) = get(&f.ui, UI_HOST, &format!("/a/{id}")).await;
+        let (st, hd, body) = get(&f.app, HOST, &format!("/a/{id}")).await;
         assert_eq!(st, StatusCode::OK);
         let page = String::from_utf8(body).unwrap();
         assert!(page.contains("before") && page.contains("after"), "{page}");
@@ -1217,13 +1118,10 @@ mod tests {
         assert!(page.contains("built without PELE_JS"), "{page}");
         let csp = h(&hd, "content-security-policy");
         assert!(csp.contains("data:;"), "{csp}");
-        assert!(
-            csp.contains("img-src http://127.0.0.1:7878 data:;"),
-            "{csp}"
-        );
+        assert!(csp.contains("img-src 'self' data:;"), "{csp}");
         assert!(!csp.contains("unsafe-inline") && !csp.contains("script-src 'self' data:"));
         // The live fragment carries the same rendering.
-        let (st, _, body) = get(&f.ui, UI_HOST, &format!("/a/{id}@1/live")).await;
+        let (st, _, body) = get(&f.app, HOST, &format!("/a/{id}@1/live")).await;
         assert_eq!(st, StatusCode::OK);
         assert!(String::from_utf8(body).unwrap().contains("after"));
     }
@@ -1231,7 +1129,7 @@ mod tests {
     #[tokio::test]
     async fn static_assets_are_versioned_and_cached() {
         let f = Fixture::new();
-        let (_, _, page) = get(&f.ui, UI_HOST, "/").await;
+        let (_, _, page) = get(&f.app, HOST, "/").await;
         let page = text(&page);
         for (ext, ct) in [
             ("htmx.js", "text/javascript"),
@@ -1245,13 +1143,13 @@ mod tests {
                 .find(|p| p.starts_with("/static/") && p.ends_with(ext))
                 .unwrap_or_else(|| panic!("no {ext} in {page}"))
                 .to_string();
-            let (st, hd, body) = get(&f.ui, UI_HOST, &href).await;
+            let (st, hd, body) = get(&f.app, HOST, &href).await;
             assert_eq!(st, StatusCode::OK, "{href}");
             assert!(h(&hd, "content-type").starts_with(ct));
             assert!(h(&hd, "cache-control").contains("immutable"));
             assert!(!body.is_empty());
             let stale = href.replace("/static/", "/static/x");
-            assert_eq!(get(&f.ui, UI_HOST, &stale).await.0, StatusCode::NOT_FOUND);
+            assert_eq!(get(&f.app, HOST, &stale).await.0, StatusCode::NOT_FOUND);
         }
     }
 
@@ -1301,7 +1199,7 @@ mod tests {
         let f = Fixture::new();
         let id = md(&f, "doc", "# Goal\n\none\n\n## Design\n\ntwo\n");
         // Gutter buttons and the per-heading button are on the page.
-        let (_, _, page) = get(&f.ui, UI_HOST, &format!("/a/{id}")).await;
+        let (_, _, page) = get(&f.app, HOST, &format!("/a/{id}")).await;
         let page = text(&page);
         assert!(
             page.contains(&format!("hx-get=\"/a/{id}@1/compose?line=3\"")),
@@ -1311,38 +1209,39 @@ mod tests {
             page.contains("+ section") && page.contains("Goal &gt; Design"),
             "{page}"
         );
-        let (st, _, form) = get(&f.ui, UI_HOST, &format!("/a/{id}@1/compose?line=3")).await;
+        let (st, _, form) = get(&f.app, HOST, &format!("/a/{id}@1/compose?line=3")).await;
         assert_eq!(st, StatusCode::OK);
         assert!(text(&form).contains("name=\"line\" value=\"3\""));
-        let (st, _, _) = get(&f.ui, UI_HOST, &format!("/a/{id}@1/compose")).await;
+        let (st, _, _) = get(&f.app, HOST, &format!("/a/{id}@1/compose")).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
         // Writes need htmx's header, and a same-origin Origin if one is sent.
         let new = format!("/a/{id}@1/threads");
         assert_eq!(
-            post(&f.ui, UI_HOST, &new, "body=x&line=3", false).await.0,
+            post(&f.app, HOST, &new, "body=x&line=3", false).await.0,
             StatusCode::FORBIDDEN
         );
-        let res =
-            f.ui.clone()
-                .oneshot(
-                    Request::post(&new)
-                        .header("content-type", "application/x-www-form-urlencoded")
-                        .header("hx-request", "true")
-                        .header("host", UI_HOST)
-                        .header("origin", "http://evil.example")
-                        .body(Body::from("body=x&line=3"))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+        let res = f
+            .app
+            .clone()
+            .oneshot(
+                Request::post(&new)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("hx-request", "true")
+                    .header("host", HOST)
+                    .header("origin", "http://evil.example")
+                    .body(Body::from("body=x&line=3"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
         assert!(threads(&f, &id).is_empty());
 
         // New Thread on a line: shown under its block, attributed to the reviewer.
         let (st, frag) = post(
-            &f.ui,
-            UI_HOST,
+            &f.app,
+            HOST,
             &new,
             "body=%3Cb%3Ehello%3C%2Fb%3E&line=3",
             true,
@@ -1360,14 +1259,7 @@ mod tests {
         assert_eq!(t[0].locator.line_start, Some(3));
         let tid = t[0].id;
         // Section Thread.
-        let (st, _) = post(
-            &f.ui,
-            UI_HOST,
-            &new,
-            "body=sec&section=Goal+%3E+Design",
-            true,
-        )
-        .await;
+        let (st, _) = post(&f.app, HOST, &new, "body=sec&section=Goal+%3E+Design", true).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(
             threads(&f, &id)[1].locator.section_path.as_deref(),
@@ -1375,15 +1267,15 @@ mod tests {
         );
         // Reply, resolve, reopen.
         let base = format!("/a/{id}@1/threads/{tid}");
-        let (st, _) = post(&f.ui, UI_HOST, &format!("{base}/reply"), "body=again", true).await;
+        let (st, _) = post(&f.app, HOST, &format!("{base}/reply"), "body=again", true).await;
         assert_eq!(st, StatusCode::OK);
         let t = threads(&f, &id);
         assert_eq!(t[0].replies.len(), 1);
         assert_eq!(t[0].replies[0].author, "rev");
         assert_eq!(t[0].replies[0].role, "reviewer");
         let (st, frag) = post(
-            &f.ui,
-            UI_HOST,
+            &f.app,
+            HOST,
             &format!("{base}/status"),
             "status=resolved",
             true,
@@ -1392,14 +1284,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(threads(&f, &id)[0].status, "resolved");
         assert!(frag.contains("Reopen"), "{frag}");
-        let (_, _) = post(
-            &f.ui,
-            UI_HOST,
-            &format!("{base}/status"),
-            "status=open",
-            true,
-        )
-        .await;
+        let (_, _) = post(&f.app, HOST, &format!("{base}/status"), "status=open", true).await;
         assert_eq!(threads(&f, &id)[0].status, "open");
         // Bad input is a fixed 4xx and writes nothing.
         for (uri, form, want) in [
@@ -1421,7 +1306,7 @@ mod tests {
                 StatusCode::NOT_FOUND,
             ),
         ] {
-            let (st, body) = post(&f.ui, UI_HOST, &uri, form, true).await;
+            let (st, body) = post(&f.app, HOST, &uri, form, true).await;
             assert_eq!(st, want, "{uri} {body}");
             assert!(body == "bad request" || body == "not found", "{body}");
         }
@@ -1429,8 +1314,8 @@ mod tests {
         // A Thread of another Artifact cannot be resolved through this one.
         let other = md(&f, "other", "# O\n");
         let (st, _) = post(
-            &f.ui,
-            UI_HOST,
+            &f.app,
+            HOST,
             &format!("/a/{other}/threads/{tid}/status"),
             "status=resolved",
             true,
@@ -1444,7 +1329,7 @@ mod tests {
     async fn live_poll_sees_cli_comments_and_resolves() {
         let f = Fixture::new();
         let id = md(&f, "doc", "# Goal\n\none\n");
-        let (_, _, page) = get(&f.ui, UI_HOST, &format!("/a/{id}")).await;
+        let (_, _, page) = get(&f.app, HOST, &format!("/a/{id}")).await;
         let page = text(&page);
         assert!(page.contains("data-poll") && page.contains("hx-trigger=\"every 2s\""));
         let marker = page
@@ -1454,7 +1339,7 @@ mod tests {
             .unwrap()
             .to_string();
         let live = format!("/a/{id}@1/live?m={marker}");
-        assert_eq!(get(&f.ui, UI_HOST, &live).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(get(&f.app, HOST, &live).await.0, StatusCode::NO_CONTENT);
         // A Comment posted from elsewhere changes the marker and shows up.
         comment(
             &f,
@@ -1465,7 +1350,7 @@ mod tests {
                 section: None,
             },
         );
-        let (st, _, frag) = get(&f.ui, UI_HOST, &live).await;
+        let (st, _, frag) = get(&f.app, HOST, &live).await;
         assert_eq!(st, StatusCode::OK);
         let frag = text(&frag);
         assert!(frag.starts_with("<div id=\"live\"") && frag.contains("from the CLI"));
@@ -1478,14 +1363,14 @@ mod tests {
             .unwrap()
             .to_string();
         let live = format!("/a/{id}@1/live?m={marker}");
-        assert_eq!(get(&f.ui, UI_HOST, &live).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(get(&f.app, HOST, &live).await.0, StatusCode::NO_CONTENT);
         let tid = threads(&f, &id)[0].id;
         crate::comments::set_status(&mut db::open(&f.db).unwrap(), tid, "resolved").unwrap();
-        let (st, _, frag) = get(&f.ui, UI_HOST, &live).await;
+        let (st, _, frag) = get(&f.app, HOST, &live).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(text(&frag).matches("pill open").count(), 0);
         assert_eq!(
-            get(&f.ui, UI_HOST, &format!("/a/{id}@9/live")).await.0,
+            get(&f.app, HOST, &format!("/a/{id}@9/live")).await.0,
             StatusCode::NOT_FOUND
         );
     }
@@ -1515,7 +1400,7 @@ mod tests {
             &id,
             files(&[("a.md", b"# Goal\n\nONE\n\n## Design\n\ntwo\n")]),
         );
-        let (_, _, r2) = get(&f.ui, UI_HOST, &format!("/a/{id}")).await;
+        let (_, _, r2) = get(&f.app, HOST, &format!("/a/{id}")).await;
         let r2 = text(&r2);
         assert!(
             r2.contains("open-on-r1") && r2.contains("line-on-r1"),
@@ -1528,17 +1413,15 @@ mod tests {
         assert!(r2.find("Design</h2>").unwrap() < r2.find("open-on-r1").unwrap());
         assert_eq!(r2.matches("pill open").count(), 1, "{r2}");
         // On its own Revision the resolved Thread shows, not dashed.
-        let (_, _, r1) = get(&f.ui, UI_HOST, &format!("/a/{id}@1")).await;
+        let (_, _, r1) = get(&f.app, HOST, &format!("/a/{id}@1")).await;
         let r1 = text(&r1);
         assert!(r1.contains("resolved-on-r1"), "{r1}");
         assert!(!r1.contains("earlier revision"), "{r1}");
         assert!(r1.contains("class=\"thread resolved\""), "{r1}");
         // The list counts open Threads only.
-        let (_, _, list) = get(&f.ui, UI_HOST, "/").await;
+        let (_, _, list) = get(&f.app, HOST, "/").await;
         assert!(text(&list).contains("<span class=\"pill open\">2</span>"));
     }
-
-    const ORIGIN: &str = "http://127.0.0.1:7878";
 
     #[tokio::test]
     async fn html_page_frames_the_bundle_script_only() {
@@ -1550,13 +1433,13 @@ mod tests {
             files(&[("index.html", b"<h1>one</h1>"), ("a b.js", b"1")]),
         );
         f.edit(&id, files(&[("index.html", b"<h1>two</h1>")]));
-        let (st, _, body) = get(&f.ui, UI_HOST, &format!("/a/{id}@1")).await;
+        let (st, _, body) = get(&f.app, HOST, &format!("/a/{id}@1")).await;
         assert_eq!(st, StatusCode::OK);
         let page = text(&body);
         assert!(page.contains("<iframe"), "{page}");
         assert!(page.contains("sandbox=\"allow-scripts\""), "{page}");
         assert!(
-            page.contains(&format!("src=\"{ORIGIN}/a/{id}/1/index.html\"")),
+            page.contains(&format!("src=\"/content/{id}/1/index.html\"")),
             "{page}"
         );
         assert!(!page.contains("allow-same-origin"), "{page}");
@@ -1564,15 +1447,15 @@ mod tests {
         // The frame sits outside the polled region, so a poll never reloads it.
         let live = page.find("id=\"live\"").unwrap();
         assert!(page.find("<iframe").unwrap() < live, "{page}");
-        let (_, _, frag) = get(&f.ui, UI_HOST, &format!("/a/{id}@1/live")).await;
+        let (_, _, frag) = get(&f.app, HOST, &format!("/a/{id}@1/live")).await;
         assert!(!text(&frag).contains("<iframe"));
         // Latest by default.
-        let (_, _, body) = get(&f.ui, UI_HOST, &format!("/a/{id}")).await;
-        assert!(text(&body).contains(&format!("{ORIGIN}/a/{id}/2/index.html")));
+        let (_, _, body) = get(&f.app, HOST, &format!("/a/{id}")).await;
+        assert!(text(&body).contains(&format!("/content/{id}/2/index.html")));
     }
 
     #[tokio::test]
-    async fn image_and_diagram_pages_use_img_from_the_content_origin() {
+    async fn image_and_diagram_pages_use_img_from_content_routes() {
         let f = Fixture::new();
         let img = f.submit("pic", Kind::Image, None, files(&[("my pic.png", PNG)]));
         let svg = f.submit(
@@ -1592,11 +1475,11 @@ mod tests {
             (&svg, "d.svg"),
             (&mmd, "diagram.svg"),
         ] {
-            let (st, _, body) = get(&f.ui, UI_HOST, &format!("/a/{id}")).await;
+            let (st, _, body) = get(&f.app, HOST, &format!("/a/{id}")).await;
             assert_eq!(st, StatusCode::OK);
             let page = text(&body);
             assert!(
-                page.contains(&format!("<img src=\"{ORIGIN}/a/{id}/1/{path}\"")),
+                page.contains(&format!("<img src=\"/content/{id}/1/{path}\"")),
                 "{page}"
             );
             assert!(!page.contains("<iframe"), "{page}");
@@ -1607,38 +1490,38 @@ mod tests {
     async fn whole_revision_threads_on_an_image() {
         let f = Fixture::new();
         let id = f.submit("pic", Kind::Image, None, files(&[("p.png", PNG)]));
-        let (st, _, page) = get(&f.ui, UI_HOST, &format!("/a/{id}@1")).await;
+        let (st, _, page) = get(&f.app, HOST, &format!("/a/{id}@1")).await;
         assert_eq!(st, StatusCode::OK);
         let page = text(&page);
         assert!(page.contains("id=\"whole-dialog\""), "{page}");
         assert!(page.contains("data-open=\"whole-dialog\""), "{page}");
         assert!(page.contains("name=\"whole\" value=\"1\""), "{page}");
         assert!(!page.contains("slot-whole"), "{page}");
-        let (st, _, _) = get(&f.ui, UI_HOST, &format!("/a/{id}@1/compose?whole=1")).await;
+        let (st, _, _) = get(&f.app, HOST, &format!("/a/{id}@1/compose?whole=1")).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         let new = format!("/a/{id}@1/threads");
-        let (st, frag) = post(&f.ui, UI_HOST, &new, "body=nice&whole=1", true).await;
+        let (st, frag) = post(&f.app, HOST, &new, "body=nice&whole=1", true).await;
         assert_eq!(st, StatusCode::OK, "{frag}");
         assert!(
             frag.contains("Whole revision") && frag.contains("nice"),
             "{frag}"
         );
-        let (st, _) = post(&f.ui, UI_HOST, &new, "body=x&whole=1&line=2", true).await;
+        let (st, _) = post(&f.app, HOST, &new, "body=x&whole=1&line=2", true).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         let t = threads(&f, &id);
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].locator.line_start, None);
         assert_eq!(t[0].locator.section_path, None);
-        let (_, _, list) = get(&f.ui, UI_HOST, "/").await;
+        let (_, _, list) = get(&f.app, HOST, "/").await;
         assert!(text(&list).contains("<span class=\"pill open\">1</span>"));
         // Reply and resolve.
         let base = format!("/a/{id}@1/threads/{}", t[0].id);
-        let (st, _) = post(&f.ui, UI_HOST, &format!("{base}/reply"), "body=r", true).await;
+        let (st, _) = post(&f.app, HOST, &format!("{base}/reply"), "body=r", true).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(threads(&f, &id)[0].replies.len(), 1);
         let (st, _) = post(
-            &f.ui,
-            UI_HOST,
+            &f.app,
+            HOST,
             &format!("{base}/status"),
             "status=resolved",
             true,
@@ -1647,17 +1530,10 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(threads(&f, &id)[0].status, "resolved");
         // An open Thread from r1 shows on r2, labelled as earlier.
-        let (st, _) = post(
-            &f.ui,
-            UI_HOST,
-            &format!("{base}/status"),
-            "status=open",
-            true,
-        )
-        .await;
+        let (st, _) = post(&f.app, HOST, &format!("{base}/status"), "status=open", true).await;
         assert_eq!(st, StatusCode::OK);
         f.edit(&id, files(&[("p.png", PNG)]));
-        let (_, _, body) = get(&f.ui, UI_HOST, &format!("/a/{id}@2")).await;
+        let (_, _, body) = get(&f.app, HOST, &format!("/a/{id}@2")).await;
         let page = text(&body);
         assert!(
             page.contains("earlier revision") && page.contains("nice"),
@@ -1678,17 +1554,17 @@ mod tests {
             ),
         );
         f.edit(&img, files(&[("p.png", PNG)]));
-        let (_, _, body) = get(&f.ui, UI_HOST, &format!("/a/{doc}")).await;
+        let (_, _, body) = get(&f.app, HOST, &format!("/a/{doc}")).await;
         let page = text(&body);
         assert!(
             page.contains(&format!(
-                "<img src=\"{ORIGIN}/a/{img}/2/p.png\" alt=\"latest &amp; x\">"
+                "<img src=\"/content/{img}/2/p.png\" alt=\"latest &amp; x\">"
             )),
             "{page}"
         );
         assert!(
             page.contains(&format!(
-                "<img src=\"{ORIGIN}/a/{img}/1/p.png\" alt=\"pinned\">"
+                "<img src=\"/content/{img}/1/p.png\" alt=\"pinned\">"
             )),
             "{page}"
         );
@@ -1696,9 +1572,9 @@ mod tests {
         assert!(page.contains("web") && page.contains("data") && page.contains("rel"));
         assert!(!page.contains("evil.example") && !page.contains("embed-missing"));
         // Delete the target: both show the placeholder.
-        let (st, _) = post(&f.ui, UI_HOST, &format!("/a/{img}/delete"), "", true).await;
+        let (st, _) = post(&f.app, HOST, &format!("/a/{img}/delete"), "", true).await;
         assert_eq!(st, StatusCode::OK);
-        let (_, _, body) = get(&f.ui, UI_HOST, &format!("/a/{doc}")).await;
+        let (_, _, body) = get(&f.app, HOST, &format!("/a/{doc}")).await;
         let page = text(&body);
         assert_eq!(page.matches("class=\"embed-missing\"").count(), 2, "{page}");
         assert!(!page.contains("<img"), "{page}");
@@ -1717,14 +1593,14 @@ mod tests {
                  <audio src=\"https://evil.example/x.ogg\"></audio>\n"
             ),
         );
-        let (_, _, body) = get(&f.ui, UI_HOST, &format!("/a/{doc}")).await;
+        let (_, _, body) = get(&f.app, HOST, &format!("/a/{doc}")).await;
         let page = text(&body);
         let tags: Vec<&str> = page
             .match_indices("<audio")
             .map(|(i, _)| &page[i..i + page[i..].find('>').unwrap()])
             .collect();
         assert_eq!(tags.len(), 2, "{page}");
-        let src = format!("src=\"{ORIGIN}/a/{clip}/1/memo.ogg\"");
+        let src = format!("src=\"/content/{clip}/1/memo.ogg\"");
         for t in &tags {
             for want in [
                 "controls",
@@ -1748,14 +1624,14 @@ mod tests {
         assert!(page.contains("Download the clip") && !page.contains("<img"));
         assert!(!page.contains("evil.example"), "{page}");
         // The polled fragment carries the same ids, so htmx keeps the elements.
-        let (_, _, body) = get(&f.ui, UI_HOST, &format!("/a/{doc}@1/live")).await;
+        let (_, _, body) = get(&f.app, HOST, &format!("/a/{doc}@1/live")).await;
         let live = text(&body);
         for t in &tags {
             assert!(live.contains(&format!("id=\"{}\"", id(t))), "{t}: {live}");
         }
-        let (st, _) = post(&f.ui, UI_HOST, &format!("/a/{clip}/delete"), "", true).await;
+        let (st, _) = post(&f.app, HOST, &format!("/a/{clip}/delete"), "", true).await;
         assert_eq!(st, StatusCode::OK);
-        let (_, _, body) = get(&f.ui, UI_HOST, &format!("/a/{doc}")).await;
+        let (_, _, body) = get(&f.app, HOST, &format!("/a/{doc}")).await;
         let page = text(&body);
         assert_eq!(page.matches("class=\"embed-missing\"").count(), 2, "{page}");
         assert!(page.contains("(missing embed)"), "{page}");
@@ -1769,23 +1645,23 @@ mod tests {
         let b = f.submit("gone", Kind::Image, None, files(&[("p.png", PNG)]));
         let uri = format!("/a/{b}/delete");
         assert_eq!(
-            post(&f.ui, UI_HOST, &uri, "", false).await.0,
+            post(&f.app, HOST, &uri, "", false).await.0,
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            get(&f.ui, UI_HOST, &format!("/a/{b}")).await.0,
+            get(&f.app, HOST, &format!("/a/{b}")).await.0,
             StatusCode::OK
         );
         // The kind filter rides along; the response is the table under it.
-        let (st, frag) = post(&f.ui, UI_HOST, &uri, "project=&kind=image", true).await;
+        let (st, frag) = post(&f.app, HOST, &uri, "project=&kind=image", true).await;
         assert_eq!(st, StatusCode::OK);
         assert!(frag.contains("No Artifacts."), "{frag}");
         assert_eq!(
-            get(&f.ui, UI_HOST, &format!("/a/{b}")).await.0,
+            get(&f.app, HOST, &format!("/a/{b}")).await.0,
             StatusCode::NOT_FOUND
         );
         // Already gone is fine; the other Artifact is untouched.
-        let (st, frag) = post(&f.ui, UI_HOST, &uri, "kind=", true).await;
+        let (st, frag) = post(&f.app, HOST, &uri, "kind=", true).await;
         assert_eq!(st, StatusCode::OK);
         assert!(
             frag.contains(&format!("href=\"/a/{a}\"")) && !frag.contains(&b),
@@ -1796,105 +1672,112 @@ mod tests {
             "{frag}"
         );
         assert_eq!(
-            post(&f.ui, UI_HOST, &uri, "kind=bogus", true).await.0,
+            post(&f.app, HOST, &uri, "kind=bogus", true).await.0,
             StatusCode::BAD_REQUEST
         );
     }
 
     #[tokio::test]
-    async fn host_allowlist_on_both_routers() {
+    async fn host_allowlist_covers_every_route() {
         let f = Fixture::new();
-        for (router, port, path) in [(&f.ui, 7879, "/"), (&f.content, 7878, "/a/x/1/y")] {
-            for ok in [
-                format!("127.0.0.1:{port}"),
-                format!("localhost:{port}"),
-                format!("LocalHost:{port}"),
-                format!("[::1]:{port}"),
-            ] {
-                let (st, _, _) = get(router, &ok, path).await;
-                assert_ne!(st, StatusCode::FORBIDDEN, "{ok}");
+        for path in ["/", "/content/x/1/y"] {
+            // Any port passes: a forwarded one differs from the listening one.
+            for ok in ["127.0.0.1:7878", "localhost:9999", "[::1]:1", "localhost"] {
+                let (st, _, _) = get(&f.app, ok, path).await;
+                assert_ne!(st, StatusCode::FORBIDDEN, "{ok} {path}");
             }
             for bad in [
-                format!("evil.example:{port}"),
-                "evil.example".to_string(),
-                "127.0.0.1:1".to_string(),
-                format!("localhost.evil.example:{port}"),
-                format!("127.0.0.1:{port}.evil.example"),
+                "evil.example:7878",
+                "localhost.evil.example",
+                "evil@localhost:7878",
+                "localhost:abc",
+                "",
             ] {
-                let (st, hd, _) = get(router, &bad, path).await;
-                assert_eq!(st, StatusCode::FORBIDDEN, "{bad}");
-                assert_eq!(h(&hd, "x-content-type-options"), "nosniff");
+                let (st, hd, _) = get(&f.app, bad, path).await;
+                assert_eq!(st, StatusCode::FORBIDDEN, "{bad:?} {path}");
+                assert!(hd.contains_key("content-security-policy"));
             }
-            let res = router
-                .clone()
-                .oneshot(Request::get(path).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(res.status(), StatusCode::FORBIDDEN, "missing host");
         }
     }
 
     #[test]
-    fn exposed_host_names_are_well_formed_and_port_bound() {
-        for ok in [
-            "nas.lan:7878",
-            "192.168.1.5:7878",
-            "[fd00::1]:7878",
-            "A-b.c:7878",
-        ] {
-            assert!(host_name(ok, 7878, true).is_some(), "{ok}");
+    fn exposed_host_names_are_well_formed() {
+        for ok in ["nas.lan:7878", "nas.lan", "10.0.0.2:1", "[fe80::1]:7878"] {
+            assert!(host_name(ok, true).is_some(), "{ok}");
         }
         for bad in [
-            "nas.lan:7879",
-            "nas.lan",
-            ":7878",
-            "[]:7878",
-            "a b:7878",
-            "a;b:7878",
-            "a\"b:7878",
-            "a,b:7878",
-            "a/b:7878",
+            "a b:1",
+            "a;b",
+            "x@nas.lan",
+            "nas.lan:",
+            "nas.lan:x",
+            "[zz]:1",
+            "",
         ] {
-            assert!(host_name(bad, 7878, true).is_none(), "{bad}");
+            assert!(host_name(bad, true).is_none(), "{bad}");
         }
-        assert!(host_name("nas.lan:7878", 7878, false).is_none());
+        assert!(host_name("nas.lan:7878", false).is_none());
     }
 
+    /// The invariant that lets content share the UI's address: every response
+    /// under `/content/` is sandboxed into an opaque origin.
     #[tokio::test]
-    async fn exposed_router_follows_the_requests_host() {
+    async fn every_content_response_is_sandboxed() {
         let f = Fixture::new();
-        let ui = ui_router(f.db.clone(), "rev", 7878, 7879, true, Renderer::start());
-        let content = content_router(f.db.clone(), 7879, 7878, true, Renderer::start());
-        let (st, hd, _) = get(&ui, "nas.lan:7879", "/").await;
-        assert_eq!(st, StatusCode::OK);
-        assert!(
-            h(&hd, "content-security-policy").contains("img-src http://nas.lan:7878 data:;"),
-            "{hd:?}"
+        let html = f.submit(
+            "b",
+            Kind::Html,
+            None,
+            files(&[("index.html", b"<h1>x</h1>")]),
         );
-        assert_eq!(get(&ui, "nas.lan:7878", "/").await.0, StatusCode::FORBIDDEN);
-        assert_eq!(
-            get(&content, "nas.lan:7878", "/a/x/1/y").await.0,
-            StatusCode::NOT_FOUND
-        );
+        let img = f.submit("i", Kind::Image, None, files(&[("p.png", PNG)]));
+        let ok = format!("/content/{html}/1/index.html");
+        for (method, uri, range) in [
+            ("GET", ok.clone(), None),
+            ("HEAD", ok.clone(), None),
+            ("GET", ok.clone(), Some("bytes=0-1")),
+            ("GET", ok.clone(), Some("bytes=999-")),
+            ("POST", ok.clone(), None),
+            ("GET", format!("/content/{img}/1/p.png"), None),
+            ("GET", format!("/content/{img}/1/missing"), None),
+        ] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(&uri)
+                .header("host", HOST);
+            if let Some(range) = range {
+                req = req.header("range", range);
+            }
+            let res = f
+                .app
+                .clone()
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let csp = h(res.headers(), "content-security-policy");
+            assert!(csp.starts_with("sandbox"), "{method} {uri}: {csp}");
+            assert!(!csp.contains("allow-same-origin"), "{csp}");
+        }
     }
 
     #[tokio::test]
     async fn dns_rebinding_post_is_refused_and_writes_nothing() {
         let f = Fixture::new();
         let id = md(&f, "doc", "one\n\ntwo\n");
-        let res =
-            f.ui.clone()
-                .oneshot(
-                    Request::post(format!("/a/{id}@1/threads"))
-                        .header("content-type", "application/x-www-form-urlencoded")
-                        .header("hx-request", "true")
-                        .header("host", "evil.example:7879")
-                        .header("origin", "http://evil.example:7879")
-                        .body(Body::from("body=x&line=1"))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+        let res = f
+            .app
+            .clone()
+            .oneshot(
+                Request::post(format!("/a/{id}@1/threads"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("hx-request", "true")
+                    .header("host", "evil.example:7879")
+                    .header("origin", "http://evil.example:7879")
+                    .body(Body::from("body=x&line=1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
         assert!(threads(&f, &id).is_empty());
     }
@@ -1931,9 +1814,9 @@ mod tests {
         let f = Fixture::new();
         let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
         let (st, hd, body) = get_with_range(
-            &f.content,
-            CONTENT_HOST,
-            &format!("/a/{id}/1/p.png"),
+            &f.app,
+            HOST,
+            &format!("/content/{id}/1/p.png"),
             "bytes=10-19",
         )
         .await;
@@ -1950,13 +1833,8 @@ mod tests {
     async fn range_open_ended() {
         let f = Fixture::new();
         let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
-        let (st, hd, body) = get_with_range(
-            &f.content,
-            CONTENT_HOST,
-            &format!("/a/{id}/1/p.png"),
-            "bytes=5-",
-        )
-        .await;
+        let (st, hd, body) =
+            get_with_range(&f.app, HOST, &format!("/content/{id}/1/p.png"), "bytes=5-").await;
         assert_eq!(st, StatusCode::PARTIAL_CONTENT);
         assert_eq!(body, b"56789abcdefghij");
         assert_eq!(h(&hd, "content-range"), "bytes 5-19/20");
@@ -1966,13 +1844,8 @@ mod tests {
     async fn range_suffix() {
         let f = Fixture::new();
         let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
-        let (st, hd, body) = get_with_range(
-            &f.content,
-            CONTENT_HOST,
-            &format!("/a/{id}/1/p.png"),
-            "bytes=-3",
-        )
-        .await;
+        let (st, hd, body) =
+            get_with_range(&f.app, HOST, &format!("/content/{id}/1/p.png"), "bytes=-3").await;
         assert_eq!(st, StatusCode::PARTIAL_CONTENT);
         assert_eq!(body, b"hij");
         assert_eq!(h(&hd, "content-range"), "bytes 17-19/20");
@@ -1983,9 +1856,9 @@ mod tests {
         let f = Fixture::new();
         let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
         let (st, hd, _) = get_with_range(
-            &f.content,
-            CONTENT_HOST,
-            &format!("/a/{id}/1/p.png"),
+            &f.app,
+            HOST,
+            &format!("/content/{id}/1/p.png"),
             "bytes=1000-2000",
         )
         .await;
@@ -2000,7 +1873,7 @@ mod tests {
         let f = Fixture::new();
         let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
         let (st, _, body) =
-            get_with_range(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png"), "abc").await;
+            get_with_range(&f.app, HOST, &format!("/content/{id}/1/p.png"), "abc").await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body, BLOB20);
     }
@@ -2010,9 +1883,9 @@ mod tests {
         let f = Fixture::new();
         let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
         let (st, _, body) = get_with_range(
-            &f.content,
-            CONTENT_HOST,
-            &format!("/a/{id}/1/p.png"),
+            &f.app,
+            HOST,
+            &format!("/content/{id}/1/p.png"),
             "bytes=0-4,10-14",
         )
         .await;
@@ -2030,9 +1903,9 @@ mod tests {
         let f = Fixture::new();
         let id = f.submit("big", Kind::Image, None, files(&[("d.png", &big)]));
         let (st, hd, body) = get_with_range(
-            &f.content,
-            CONTENT_HOST,
-            &format!("/a/{id}/1/d.png"),
+            &f.app,
+            HOST,
+            &format!("/content/{id}/1/d.png"),
             "bytes=0-1023",
         )
         .await;
@@ -2046,7 +1919,7 @@ mod tests {
     async fn full_200_advertises_accept_ranges() {
         let f = Fixture::new();
         let id = f.submit("img", Kind::Image, None, files(&[("p.png", BLOB20)]));
-        let (st, hd, _) = get(&f.content, CONTENT_HOST, &format!("/a/{id}/1/p.png")).await;
+        let (st, hd, _) = get(&f.app, HOST, &format!("/content/{id}/1/p.png")).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(h(&hd, "accept-ranges"), "bytes");
     }
@@ -2057,8 +1930,8 @@ mod tests {
         let f = Fixture::new();
         let id = f.submit("tone", Kind::Audio, None, files(&[("tone.wav", &wav)]));
 
-        // Content port: GET the stored .ogg.
-        let (st, hd, _body) = get(&f.content, CONTENT_HOST, &format!("/a/{id}/1/tone.ogg")).await;
+        // Content route: GET the stored .ogg.
+        let (st, hd, _body) = get(&f.app, HOST, &format!("/content/{id}/1/tone.ogg")).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(h(&hd, "content-type"), "audio/ogg; codecs=opus");
         assert_eq!(h(&hd, "x-content-type-options"), "nosniff");
@@ -2068,14 +1941,14 @@ mod tests {
         );
         assert_eq!(h(&hd, "accept-ranges"), "bytes");
 
-        // UI port: the page renders an <audio> element outside #live.
-        let (_, _, body) = get(&f.ui, UI_HOST, &format!("/a/{id}")).await;
+        // UI: the page renders an <audio> element outside #live.
+        let (_, _, body) = get(&f.app, HOST, &format!("/a/{id}")).await;
         let page = text(&body);
         assert!(page.contains("<audio"), "no <audio> tag: {page}");
         assert!(page.contains("controls"), "missing controls attr");
         assert!(page.contains(r#"preload="metadata""#), "missing preload");
         assert!(
-            page.contains(&format!("/a/{id}/1/tone.ogg")),
+            page.contains(&format!("/content/{id}/1/tone.ogg")),
             "src not pointing at content URL"
         );
         // The duration pill shows 1 second → "0:01".
@@ -2084,7 +1957,7 @@ mod tests {
         let audio_pos = page.find("<audio").unwrap();
         let live_pos = page.find("id=\"live\"").expect("no #live region");
         assert!(audio_pos < live_pos, "<audio> inside #live");
-        // CSP carries media-src for the content origin.
+        // CSP carries media-src.
         assert!(
             page.contains("media-src") || true,
             // (CSP is in headers, not body – checked separately below)
@@ -2096,7 +1969,7 @@ mod tests {
         let wav = crate::audio::sine_wav(48_000, 2, 1.0);
         let f = Fixture::new();
         let id = f.submit("tone", Kind::Audio, None, files(&[("tone.wav", &wav)]));
-        let (_, hd, _) = get(&f.ui, UI_HOST, &format!("/a/{id}")).await;
+        let (_, hd, _) = get(&f.app, HOST, &format!("/a/{id}")).await;
         let csp_val = h(&hd, "content-security-policy");
         assert!(
             csp_val.contains("media-src"),
@@ -2109,11 +1982,11 @@ mod tests {
         let f = Fixture::new();
         let id = f.submit("x", Kind::Image, None, files(&[("p.png", BLOB20)]));
         let res = f
-            .content
+            .app
             .clone()
             .oneshot(
-                Request::head(format!("/a/{id}/1/p.png"))
-                    .header("host", CONTENT_HOST)
+                Request::head(format!("/content/{id}/1/p.png"))
+                    .header("host", HOST)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2140,7 +2013,7 @@ mod tests {
     async fn mermaid_range_ignored() {
         let f = Fixture::new();
         let renderer = Renderer::start();
-        let content = content_router(f.db.clone(), 7879, 7878, false, renderer);
+        let app = app_router(f.db.clone(), "rev", false, renderer);
         let id = f.submit(
             "m",
             Kind::Diagram,
@@ -2148,9 +2021,9 @@ mod tests {
             files(&[("m.mmd", b"flowchart LR\n A --> B\n")]),
         );
         let (st, _, body) = get_with_range(
-            &content,
-            CONTENT_HOST,
-            &format!("/a/{id}/1/diagram.svg"),
+            &app,
+            HOST,
+            &format!("/content/{id}/1/diagram.svg"),
             "bytes=0-9",
         )
         .await;

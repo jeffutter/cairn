@@ -2929,37 +2929,12 @@ mod serve {
     }
 
     #[test]
-    fn taken_ui_port_exits_nonzero_naming_the_port() {
+    fn taken_port_exits_nonzero_naming_the_port() {
         let dir = tempfile::tempdir().unwrap();
         let held = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = held.local_addr().unwrap().port();
-        let content = free_port();
         let out = serve_cmd(&dir.path().join("c.db"))
-            .args([
-                "--port",
-                &port.to_string(),
-                "--content-port",
-                &content.to_string(),
-            ])
-            .output()
-            .unwrap();
-        assert_error(&out, Category::Failure);
-        assert!(String::from_utf8_lossy(&out.stderr).contains(&port.to_string()));
-    }
-
-    #[test]
-    fn taken_content_port_exits_nonzero_naming_the_port() {
-        let dir = tempfile::tempdir().unwrap();
-        let held = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = held.local_addr().unwrap().port();
-        let ui = free_port();
-        let out = serve_cmd(&dir.path().join("c.db"))
-            .args([
-                "--port",
-                &ui.to_string(),
-                "--content-port",
-                &port.to_string(),
-            ])
+            .args(["--port", &port.to_string()])
             .output()
             .unwrap();
         assert_error(&out, Category::Failure);
@@ -3021,22 +2996,16 @@ mod serve {
         assert!(out.status.success(), "{out:?}");
         let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         let ui_port = status["ui_port"].as_u64().unwrap();
-        let content_port = status["content_port"].as_u64().unwrap();
-        assert!(ui_port > 0 && content_port > 0 && ui_port != content_port);
+        assert!(ui_port > 0);
         let ui = format!("http://127.0.0.1:{ui_port}");
         assert_eq!(status["ui"], ui);
         assert_eq!(server.startup["ui"], ui);
-        assert_eq!(server.startup["content"], status["content"]);
-        assert_eq!(
-            status["content"],
-            format!("http://127.0.0.1:{content_port}")
-        );
         assert!(status["pid"].as_u64().unwrap() > 0, "{status}");
         assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
         let text = client(&db, &["status", "--text"]);
         assert_eq!(
             String::from_utf8_lossy(&text.stdout),
-            format!("ui       {ui}\ncontent  http://127.0.0.1:{content_port}\n")
+            format!("ui       {ui}\n")
         );
 
         // The reported port answers, so the Host check knows the real port.
@@ -3104,18 +3073,13 @@ mod serve {
             .unwrap()
             .to_string();
 
-        let (ui, content) = (free_port(), free_port());
+        let port = free_port();
         let mut child = serve_cmd(&db)
-            .args([
-                "--port",
-                &ui.to_string(),
-                "--content-port",
-                &content.to_string(),
-            ])
+            .args(["--port", &port.to_string()])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        // The startup line means both listeners are bound.
+        // The startup line means the port is bound.
         let mut line = Vec::new();
         let mut b = [0u8; 1];
         let out = child.stdout.as_mut().unwrap();
@@ -3123,7 +3087,7 @@ mod serve {
             line.push(b[0]);
         }
         let startup: serde_json::Value = serde_json::from_slice(&line).unwrap();
-        assert_eq!(startup["content"], format!("http://127.0.0.1:{content}"));
+        assert_eq!(startup["ui"], format!("http://127.0.0.1:{port}"));
 
         let fetch = |port: u16, path: &str| {
             let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -3136,18 +3100,15 @@ mod serve {
             s.read_to_string(&mut r).unwrap();
             r.to_ascii_lowercase()
         };
-        let r = fetch(content, &format!("/a/{id}/1/index.html"));
-        let ui_r = fetch(ui, &format!("/a/{id}/1/index.html"));
+        let r = fetch(port, &format!("/content/{id}/1/index.html"));
         child.kill().ok();
         assert!(r.starts_with("http/1.1 200"), "{r}");
         assert!(r.contains("x-content-type-options: nosniff"), "{r}");
         assert!(r.contains("content-type: text/html"), "{r}");
         assert!(
-            r.contains(&format!("frame-ancestors http://127.0.0.1:{ui}")),
+            r.contains("content-security-policy: sandbox allow-scripts;"),
             "{r}"
         );
-        assert!(ui_r.starts_with("http/1.1 404"), "{ui_r}");
-        assert!(!ui_r.contains("<h1>hi</h1>"), "{ui_r}");
         child.wait().ok();
     }
 
@@ -4246,7 +4207,7 @@ mod env_vars {
     use std::process::Stdio;
 
     use super::support;
-    /// Start `serve` on a free UI port with `env` set, read its startup line,
+    /// Start `serve` on a free port with `env` set, read its startup line,
     /// then kill it. Panics if `serve` does not reach the point of printing.
     fn serve_startup(env: &[(&str, &str)]) -> serde_json::Value {
         let dir = tempfile::tempdir().unwrap();
@@ -4329,17 +4290,6 @@ mod env_vars {
     }
 
     #[test]
-    fn empty_content_port_is_unset_for_serve() {
-        // An empty CAIRN_CONTENT_PORT used to exit 2 ("invalid value ''"). Now it
-        // is unset, so the default rule gives a second free port beside --port 0.
-        let s = serve_startup(&[("CAIRN_CONTENT_PORT", "")]);
-        let ui = s["ui"].as_str().unwrap();
-        let content = s["content"].as_str().unwrap();
-        assert!(ui.starts_with("http://127.0.0.1:") && content.starts_with("http://127.0.0.1:"));
-        assert_ne!(ui, content);
-    }
-
-    #[test]
     fn empty_bind_is_unset_and_defaults_to_loopback() {
         let s = serve_startup(&[("CAIRN_BIND", "")]);
         assert!(s["ui"].as_str().unwrap().starts_with("http://127.0.0.1:"));
@@ -4357,16 +4307,6 @@ mod env_vars {
     fn empty_reviewer_is_unset_and_uses_the_default_name() {
         let s = serve_startup(&[("CAIRN_REVIEWER", "")]);
         assert_eq!(s["reviewer"], "reviewer");
-    }
-
-    #[test]
-    fn unparsable_content_port_exits_two_naming_the_variable() {
-        let out = serve_exit(&[("CAIRN_CONTENT_PORT", "not-a-port")]);
-        assert_error(&out, Category::Usage);
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("CAIRN_CONTENT_PORT"),
-            "{out:?}"
-        );
     }
 
     #[test]

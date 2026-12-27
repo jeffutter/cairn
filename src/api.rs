@@ -1261,11 +1261,9 @@ mod tests {
             let db = dir.path().join("c.db");
             db::open(&db).unwrap();
             Fixture {
-                app: crate::serve::ui_router(
+                app: crate::serve::app_router(
                     db.clone(),
                     "rev",
-                    7879,
-                    7878,
                     false,
                     crate::serve::Renderer::start(),
                 ),
@@ -1787,14 +1785,7 @@ mod tests {
         // A directory where the database file should be: open fails.
         let bad = f._dir.path().join("dir");
         std::fs::create_dir(&bad).unwrap();
-        let app = crate::serve::ui_router(
-            bad,
-            "rev",
-            7879,
-            7878,
-            false,
-            crate::serve::Renderer::start(),
-        );
+        let app = crate::serve::app_router(bad, "rev", false, crate::serve::Renderer::start());
         let res = app
             .oneshot(
                 Request::get("/api/v1/artifacts")

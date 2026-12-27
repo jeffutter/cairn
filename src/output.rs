@@ -76,13 +76,12 @@ pub struct Files {
     pub files: Vec<FileEntry>,
 }
 
-/// What `serve` prints once both ports are bound.
+/// What `serve` prints once the port is bound.
 #[derive(belay_core::Report)]
 #[report(done)]
 #[derive(Serialize)]
 pub struct ServeStarted {
     pub ui: String,
-    pub content: String,
     pub reviewer: String,
 }
 
@@ -219,10 +218,7 @@ impl Render for ServeStarted {
     }
 
     fn text(&self, _: &Style) -> String {
-        format!(
-            "ui       {}\ncontent  {}\nreviewer {}\n",
-            self.ui, self.content, self.reviewer
-        )
+        format!("ui       {}\nreviewer {}\n", self.ui, self.reviewer)
     }
 }
 
@@ -368,12 +364,11 @@ mod tests {
     }
 
     #[test]
-    fn serve_started_text_has_three_lines() {
+    fn serve_started_text_has_two_lines() {
         let s = ServeStarted {
             ui: "http://127.0.0.1:1".into(),
-            content: "http://127.0.0.1:2".into(),
             reviewer: "me".into(),
         };
-        assert_eq!(s.text(&STYLE).lines().count(), 3);
+        assert_eq!(s.text(&STYLE).lines().count(), 2);
     }
 }

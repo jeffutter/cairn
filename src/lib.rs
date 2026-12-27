@@ -44,25 +44,21 @@ pub fn run(command: Command, ctx: &Context, bc: &belay_cli::Cli) -> Result<Reply
     }
     if let Command::Serve {
         port,
-        content_port,
         bind,
         advertise_host,
         reviewer_name,
     } = command
     {
-        use cli::{AdvertiseHost, Bind, ContentPort, Port, ReviewerName};
+        use cli::{AdvertiseHost, Bind, Port, ReviewerName};
         let port = stated::<Port, u16>(port, &cli::TOOL, bc.env())?.unwrap_or(cli::DEFAULT_UI_PORT);
-        let content_port = stated::<ContentPort, u16>(content_port, &cli::TOOL, bc.env())?;
         let bind = stated::<Bind, std::net::IpAddr>(bind, &cli::TOOL, bc.env())?
             .unwrap_or(cli::DEFAULT_BIND);
         let advertise_host = stated::<AdvertiseHost, String>(advertise_host, &cli::TOOL, bc.env())?;
         let reviewer_name = stated::<ReviewerName, String>(reviewer_name, &cli::TOOL, bc.env())?
             .unwrap_or_else(|| cli::DEFAULT_REVIEWER.to_string());
-        let (ui_port, content_port) = serve::resolve_ports(port, content_port)?;
         let options = serve::Options {
             bind,
-            ui_port,
-            content_port,
+            port,
             advertise_host,
             reviewer: reviewer_name,
         };

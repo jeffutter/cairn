@@ -1,6 +1,6 @@
 # JSON API
 
-A REST API for tools other than the CLI and the web UI. It mirrors the CLI and calls the same core. Served by `cairn serve` on the UI port (default 7878), `127.0.0.1` only, no auth, no CORS headers in v1.
+A REST API for tools other than the CLI and the web UI. It mirrors the CLI and calls the same core. Served by `cairn serve` on `--port` (default 7878), `127.0.0.1` by default, no auth, no CORS headers in v1.
 
 ## Schema-driven
 
@@ -55,7 +55,7 @@ A write carrying an `Origin` header other than the request's own `Host` is a 403
 - Lists use the same filters as the CLI list (`kind`, `session`, `author`, `open`, `older_than`, `limit`) plus `project` (a name), `project_root` and `worktree` (absolute paths; `worktree` shows the root's Artifacts plus that Worktree's, as the CLI does from inside one; `worktree` without `project` or `project_root` is a 400, since a Worktree belongs to a Project). An unknown `kind` is a 400. Unscoped by default, since there is no cwd to detect from. There is no `mine`; use `session`.
 - Response shape `{ "items": [...] }`. Default limit 50, maximum 200 (a limit outside 1 to 200 is a 422, not clamped), no cursor in v1. A single Artifact (`GET /artifacts/{id}`) is its list row plus `format` and `created_at`; the CLI `list` prints the same rows under `{ "artifacts": [...] }`.
 - Each Artifact in a list carries stored bytes and last-updated time.
-- File bytes are served from the UI port only as downloads, with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`. Rendering untrusted html and svg inline is the content origin's job ([web-ui.md](web-ui.md#untrusted-content)), not this route's.
+- File bytes are served by the API only as downloads, with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`. Rendering untrusted html and svg inline is the `/content/` routes' job ([web-ui.md](web-ui.md#untrusted-content)), not this route's.
 
 ## Long poll
 

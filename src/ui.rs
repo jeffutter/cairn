@@ -1,4 +1,4 @@
-//! The review UI on the UI port: server-rendered with maud, enhanced by htmx.
+//! The review UI: server-rendered with maud, enhanced by htmx.
 //!
 //! Handlers call core in-process. SQLite connections are not `Sync`, so each
 //! request opens its own inside `spawn_blocking`. Everything an Agent supplied
@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-use axum::Extension;
 use axum::Form;
 use axum::Router;
 use axum::extract::{Path as UrlPath, Query, State};
@@ -52,17 +51,17 @@ static HTMX_HASH: LazyLock<String> = LazyLock::new(|| short_hash(HTMX_JS));
 static CSS_HASH: LazyLock<String> = LazyLock::new(|| short_hash(APP_CSS));
 static JS_HASH: LazyLock<String> = LazyLock::new(|| short_hash(APP_JS));
 
-/// The UI's own CSP. Script and style only from this origin (no inline), no
-/// framing except by itself, Artifact images, media and frames only from the
-/// content origin. `data:` images exist for inline Mermaid diagrams, which are
-/// shown as `<img>` (an image cannot run script or load anything).
-pub(crate) fn csp(content: &str) -> HeaderValue {
-    HeaderValue::from_str(&format!(
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src {content} data:; \
-         media-src {content}; connect-src 'self'; frame-src {content}; form-action 'self'; \
-         base-uri 'none'; frame-ancestors 'self'"
-    ))
-    .expect("CSP is ASCII")
+/// The UI's own CSP. Script and style only from this server (no inline), no
+/// framing except by itself. Artifact images, media and frames are the
+/// sandboxed `/content/` routes of the same server (ADR 0005). `data:` images
+/// exist for inline Mermaid diagrams, which are shown as `<img>` (an image
+/// cannot run script or load anything).
+pub(crate) fn csp() -> HeaderValue {
+    HeaderValue::from_static(
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+         media-src 'self'; connect-src 'self'; frame-src 'self'; form-action 'self'; \
+         base-uri 'none'; frame-ancestors 'self'",
+    )
 }
 
 #[derive(Clone)]
@@ -70,15 +69,6 @@ pub(crate) struct UiState {
     pub db_path: PathBuf,
     pub reviewer: String,
     pub renderer: Renderer,
-}
-
-/// The two origins as the requesting browser addresses this server: the same
-/// hostname it used for the UI, on each listener's port. Set per request by
-/// the Host check in `serve`.
-#[derive(Clone)]
-pub(crate) struct Origins {
-    pub ui: String,
-    pub content: String,
 }
 
 pub(crate) fn router(state: UiState) -> Router {
@@ -224,13 +214,13 @@ const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-fn content_url(origin: &str, id: &str, rev: i64, path: &str) -> String {
+fn content_url(id: &str, rev: i64, path: &str) -> String {
     let enc = |s: &str| utf8_percent_encode(s, PATH_SEGMENT).to_string();
     let path: Vec<String> = path.split('/').map(enc).collect();
-    format!("{origin}/a/{}/{rev}/{}", enc(id), path.join("/"))
+    format!("/content/{}/{rev}/{}", enc(id), path.join("/"))
 }
 
-/// The Kind and the content-port path that shows Revision `rev`: the entry
+/// The Kind and the content path that shows Revision `rev`: the entry
 /// page of a Bundle, the rendered SVG of a Mermaid diagram, else the one file.
 fn content_path(conn: &Connection, id: &str, rev: i64) -> Result<Option<(Kind, String)>, Error> {
     let head: Option<(String, Option<String>)> = conn
@@ -267,7 +257,7 @@ fn clip_seconds(conn: &Connection, id: &str, rev: i64, path: &str) -> Option<f64
 
 /// Resolve each `cairn:` embed of `text`: `id@n` to that Revision, `id` to the
 /// target's current latest. The target must exist and be of an embeddable Kind.
-fn resolve_embeds(conn: &Connection, origin: &str, text: &str) -> Result<Embeds, Error> {
+fn resolve_embeds(conn: &Connection, text: &str) -> Result<Embeds, Error> {
     let mut out = Embeds::new();
     for ev in Parser::new_ext(text, md_options()) {
         let Event::Start(Tag::Image { dest_url, .. }) = ev else {
@@ -283,7 +273,7 @@ fn resolve_embeds(conn: &Connection, origin: &str, text: &str) -> Result<Embeds,
             Ok((id, rev)) => match viewing_rev(conn, &id, rev)? {
                 Some(n) => content_path(conn, &id, n)?
                     .filter(|(kind, _)| kind.embeddable())
-                    .map(|(kind, path)| (kind, content_url(origin, &id, n, &path))),
+                    .map(|(kind, path)| (kind, content_url(&id, n, &path))),
                 None => None,
             },
             Err(_) => None,
@@ -735,7 +725,6 @@ fn viewing_rev(conn: &Connection, id: &str, rev: Option<i64>) -> Result<Option<i
 fn load_page(
     ctx: &Context,
     conn: &Connection,
-    origin: &str,
     id: &str,
     rev: Option<i64>,
     diagrams: &Diagrams,
@@ -808,21 +797,18 @@ fn load_page(
                 open_threads,
             })
             .collect();
-        let embeds = resolve_embeds(conn, origin, &text)?;
+        let embeds = resolve_embeds(conn, &text)?;
         Body::Markdown {
             doc: doc_markup(&text, &base, viewing, &threads, &embeds, diagrams),
             outline,
         }
     } else {
         let file_path = content_path(conn, id, viewing)?.map(|(_, p)| p);
-        let src = file_path
-            .as_ref()
-            .map(|p| content_url(origin, id, viewing, p));
+        let src = file_path.as_ref().map(|p| content_url(id, viewing, p));
         let frame = match (kind, src) {
             (Kind::Html, Some(src)) => html! {
                 // Script only: never allow-same-origin, so the Bundle cannot
-                // reach this origin even though the content port is on the
-                // same host.
+                // reach the UI even though both come from this server.
                 iframe.frame src=(src) sandbox="allow-scripts" title=(name)
                     referrerpolicy="no-referrer" {}
             },
@@ -876,7 +862,6 @@ struct PageParams {
 
 async fn artifact_page(
     State(s): State<UiState>,
-    Extension(o): Extension<Origins>,
     UrlPath(idrev): UrlPath<String>,
     Query(q): Query<PageParams>,
 ) -> Response {
@@ -893,19 +878,15 @@ async fn artifact_page(
         };
     }
     let ctx = reviewer_ctx(&s.db_path, &s.reviewer);
-    let origin = o.content;
     let diagrams = match page_diagrams(&s, &id, rev).await {
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
-    let page = match blocking_read(&s.db_path, move |c| {
-        load_page(&ctx, c, &origin, &id, rev, &diagrams)
-    })
-    .await
-    {
-        Ok(p) => p,
-        Err(r) => return r.into_response(),
-    };
+    let page =
+        match blocking_read(&s.db_path, move |c| load_page(&ctx, c, &id, rev, &diagrams)).await {
+            Ok(p) => p,
+            Err(r) => return r.into_response(),
+        };
     // Only the Kinds without a text body have a whole-Revision Comment; it
     // opens the dialog that page_markup draws.
     let header_extra = match page.body {
@@ -934,7 +915,6 @@ struct LiveParams {
 /// redraw: 204, which htmx does not swap.
 async fn live_fragment(
     State(s): State<UiState>,
-    Extension(o): Extension<Origins>,
     UrlPath(idrev): UrlPath<String>,
     Query(q): Query<LiveParams>,
 ) -> Response {
@@ -943,7 +923,6 @@ async fn live_fragment(
         Err(e) => return e.into_response(),
     };
     let ctx = reviewer_ctx(&s.db_path, &s.reviewer);
-    let origin = o.content;
     let marker = q.m;
     let (id2, rev2) = (id.clone(), rev);
     // Nothing to redraw when the marker is current: skip the diagram work too.
@@ -965,8 +944,7 @@ async fn live_fragment(
         Err(r) => return r.into_response(),
     };
     let r = blocking_read(&s.db_path, move |c| {
-        Ok(load_page(&ctx, c, &origin, &id, Some(viewing), &diagrams)?
-            .map(|p| Some(live_markup(&p))))
+        Ok(load_page(&ctx, c, &id, Some(viewing), &diagrams)?.map(|p| Some(live_markup(&p))))
     })
     .await;
     match r {
@@ -1001,7 +979,7 @@ fn check_post(headers: &HeaderMap) -> Result<(), Failure> {
 /// Run a write on the viewed Revision of an Artifact, then answer with the
 /// redrawn live region. `act` gets the connection, the Reviewer's context, the
 /// Artifact id and the viewed Revision.
-async fn mutate<F>(s: &UiState, o: &Origins, headers: &HeaderMap, idrev: &str, act: F) -> Response
+async fn mutate<F>(s: &UiState, headers: &HeaderMap, idrev: &str, act: F) -> Response
 where
     F: FnOnce(&mut Connection, &Context, &str, i64) -> Result<(), Error> + Send + 'static,
 {
@@ -1013,7 +991,6 @@ where
         Err(e) => return e.into_response(),
     };
     let ctx = reviewer_ctx(&s.db_path, &s.reviewer);
-    let origin = o.content.clone();
     // A Comment write never changes the text, so render the diagrams first.
     let diagrams = match page_diagrams(s, &id, rev).await {
         Ok(d) => d,
@@ -1024,7 +1001,7 @@ where
             return Ok(None);
         };
         act(c, &ctx, &id, viewing)?;
-        Ok(load_page(&ctx, c, &origin, &id, Some(viewing), &diagrams)?.map(|p| live_markup(&p)))
+        Ok(load_page(&ctx, c, &id, Some(viewing), &diagrams)?.map(|p| live_markup(&p)))
     })
     .await;
     match r {
@@ -1083,12 +1060,11 @@ struct NewThread {
 
 async fn new_thread(
     State(s): State<UiState>,
-    Extension(o): Extension<Origins>,
     UrlPath(idrev): UrlPath<String>,
     headers: HeaderMap,
     Form(f): Form<NewThread>,
 ) -> Response {
-    mutate(&s, &o, &headers, &idrev, move |c, ctx, id, viewing| {
+    mutate(&s, &headers, &idrev, move |c, ctx, id, viewing| {
         if f.whole.is_some() && (f.line.is_some() || f.section.is_some()) {
             return Err(Error::Usage("whole excludes line and section".into()));
         }
@@ -1108,12 +1084,11 @@ struct ReplyForm {
 
 async fn reply(
     State(s): State<UiState>,
-    Extension(o): Extension<Origins>,
     UrlPath((idrev, thread)): UrlPath<(String, i64)>,
     headers: HeaderMap,
     Form(f): Form<ReplyForm>,
 ) -> Response {
-    mutate(&s, &o, &headers, &idrev, move |c, ctx, id, _| {
+    mutate(&s, &headers, &idrev, move |c, ctx, id, _| {
         // A reply stays on its Thread's Revision, so name the Artifact only.
         comments::add(
             c,
@@ -1135,12 +1110,11 @@ struct StatusForm {
 
 async fn set_status(
     State(s): State<UiState>,
-    Extension(o): Extension<Origins>,
     UrlPath((idrev, thread)): UrlPath<(String, i64)>,
     headers: HeaderMap,
     Form(f): Form<StatusForm>,
 ) -> Response {
-    mutate(&s, &o, &headers, &idrev, move |c, _, id, _| {
+    mutate(&s, &headers, &idrev, move |c, _, id, _| {
         if !matches!(f.status.as_str(), "open" | "resolved") {
             return Err(Error::Usage("bad status".into()));
         }
@@ -1462,7 +1436,7 @@ struct Block {
 /// Markdown to HTML, safe to embed, split into top-level blocks: raw HTML is
 /// dropped, fenced `mermaid` blocks become an `<img>` of the rendered diagram from
 /// `diagrams` (or an error block with the source), images become their alt text except `cairn:` embeds, which become
-/// an `<img>` or an audio player from the content origin (or a placeholder when
+/// an `<img>` or an audio player from `/content/` (or a placeholder when
 /// `embeds` has no target for them), links with other than http, https, mailto or relative targets
 /// lose their `href`, and every link gets `rel="noopener noreferrer"`.
 /// Top-level headings get `id="s<n>"` (1-based, in the order
@@ -1890,8 +1864,8 @@ mod tests {
     #[test]
     fn content_urls_escape_paths() {
         assert_eq!(
-            content_url("http://o", "id", 2, "d/a b?#.png"),
-            "http://o/a/id/2/d/a%20b%3F%23.png"
+            content_url("id", 2, "d/a b?#.png"),
+            "/content/id/2/d/a%20b%3F%23.png"
         );
     }
 

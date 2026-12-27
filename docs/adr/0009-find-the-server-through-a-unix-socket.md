@@ -10,4 +10,4 @@ Consequences: a second `serve` on the same database exits 1, even on other ports
 
 ## Update
 
-The socket protocol (path, lock, one-line `status` request, flat JSON reply) is now implemented by the `belay-discovery` crate rather than `src/control.rs`, which keeps only cairn's app fields (`ui`, `content`, `ui_port`, `content_port`). The reply gains `version` and `pid`; old and new binaries still read each other's replies. A failed ask is now exit 8 (storage) instead of 1.
+The socket protocol (path, lock, one-line `status` request, flat JSON reply) is now implemented by the `belay-discovery` crate rather than `src/control.rs`, which keeps only cairn's app fields (`ui`, `ui_port`; `content` and `content_port` went away with the second port, so a binary from before that cannot read a newer server's reply). The reply gains `version` and `pid`. A failed ask is now exit 8 (storage) instead of 1.

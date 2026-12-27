@@ -1,8 +1,7 @@
 //! What `cairn serve` tells a CLI about itself (ADR 0009).
 //!
 //! The socket, the lock and the one-line protocol belong to `belay_discovery`.
-//! This module is only the app part of its `ServerStatus`: where the two
-//! listeners are.
+//! This module is only the app part of its `ServerStatus`: where it listens.
 
 use belay_discovery::StatusText;
 use serde::{Deserialize, Serialize};
@@ -12,15 +11,12 @@ use serde::{Deserialize, Serialize};
 pub struct Status {
     /// Base URL of the review UI and API
     pub ui: String,
-    /// Base URL of the untrusted-content origin
-    pub content: String,
     pub ui_port: u16,
-    pub content_port: u16,
 }
 
 impl StatusText for Status {
     fn text(&self) -> String {
-        format!("ui       {}\ncontent  {}\n", self.ui, self.content)
+        format!("ui       {}\n", self.ui)
     }
 }
 
@@ -53,18 +49,15 @@ fn or_unknown(value: Option<impl ToString>) -> String {
 mod tests {
     use super::*;
 
-    const OLD: &str = r#"{"ui":"http://127.0.0.1:1","content":"http://127.0.0.1:2","ui_port":1,"content_port":2}"#;
+    const REPLY: &str = r#"{"ui":"http://127.0.0.1:1","ui_port":1}"#;
 
     fn status() -> Status {
-        serde_json::from_str(OLD).unwrap()
+        serde_json::from_str(REPLY).unwrap()
     }
 
     #[test]
-    fn text_is_the_two_line_form() {
-        assert_eq!(
-            status().text(),
-            "ui       http://127.0.0.1:1\ncontent  http://127.0.0.1:2\n"
-        );
+    fn text_is_one_line() {
+        assert_eq!(status().text(), "ui       http://127.0.0.1:1\n");
     }
 
     type Holder = belay_discovery::ServerStatus<serde_json::Map<String, serde_json::Value>>;
@@ -79,7 +72,6 @@ mod tests {
             "version": "9.9.9",
             "pid": 4242,
             "ui": "http://127.0.0.1:34241",
-            "content": "http://127.0.0.1:34242",
         }));
         assert_eq!(
             held_by(&holder),

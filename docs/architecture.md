@@ -35,7 +35,7 @@ The core is the only code that opens the database, so CLI and server cannot conf
 | Process | What it does |
 | --- | --- |
 | `cairn <command>` | Opens the database, does one thing, prints JSON, exits. `comment list --wait` polls the database every 500 ms (a constant in core). |
-| `cairn serve` | Two axum listeners in one process (`tokio::try_join!`), both on `127.0.0.1` unless `--bind <ip>` (env `CAIRN_BIND`) says otherwise: the UI and `/api/v1` on `--port` (default 7878), untrusted content on `--content-port` (default port + 1). A non-loopback bind (e.g. `0.0.0.0`) accepts any well-formed `Host` on the listener's port and builds the content origin and CSPs from the requesting `Host`, so the loopback DNS-rebinding guard no longer applies and there is no authentication: anyone who can reach the ports can read and comment; 5xx problem details carry the error's cause chain. A taken port is a clear non-zero exit, never a silent fallback to another port. `--port 0` asks for free ports; the origins and CSP `frame-ancestors` are built from the ports actually bound. An empty `CAIRN_PORT`, `CAIRN_CONTENT_PORT`, `CAIRN_BIND`, `CAIRN_ADVERTISE_HOST` or `CAIRN_REVIEWER` counts as unset (like `CAIRN_DB` and `CAIRN_PROJECT`); a value the flag would not take is a usage error (exit 2). `serve` also listens on a unix socket, `<database path>.sock`, that reports those URLs to the CLI ([ADR 0009](adr/0009-find-the-server-through-a-unix-socket.md)). |
+| `cairn serve` | One axum listener on `--port` (default 7878), on `127.0.0.1` unless `--bind <ip>` (env `CAIRN_BIND`) says otherwise: the UI, `/api/v1`, and untrusted content under `/content/`, sandboxed into its own origin ([ADR 0005](adr/0005-serve-untrusted-content-from-a-separate-origin.md)). A non-loopback bind (e.g. `0.0.0.0`) accepts any well-formed `Host`, so the loopback DNS-rebinding guard no longer applies and there is no authentication: anyone who can reach the port can read and comment; 5xx problem details carry the error's cause chain. A taken port is a clear non-zero exit, never a silent fallback to another port. `--port 0` asks for a free port. An empty `CAIRN_PORT`, `CAIRN_BIND`, `CAIRN_ADVERTISE_HOST` or `CAIRN_REVIEWER` counts as unset (like `CAIRN_DB` and `CAIRN_PROJECT`); a value the flag would not take is a usage error (exit 2). `serve` also listens on a unix socket, `<database path>.sock`, that reports its URL to the CLI ([ADR 0009](adr/0009-find-the-server-through-a-unix-socket.md)). |
 
 CLI and server write the same database concurrently. WAL mode makes that safe; writes wait up to a 5 s busy timeout ([ADR 0007](adr/0007-immediate-write-transactions-and-optional-base-check.md)).
 
@@ -55,7 +55,7 @@ Rust with clap, rusqlite, axum, maud, pulldown-cmark and rquickjs. The nix flake
 - `formatter`: nixpkgs-fmt.
 - `checks`: build, clippy, fmt, and nextest. The nextest run includes the OpenAPI snapshot test and the skill drift tests, so nix CI catches both kinds of drift.
 
-Every dependency comes from nix. Hand-written CSS and the pinned htmx are embedded with `include_str!` / `include_bytes!` and served from the UI port at a versioned URL; there is no `rust-embed`.
+Every dependency comes from nix. Hand-written CSS and the pinned htmx are embedded with `include_str!` / `include_bytes!` and served at a versioned URL; there is no `rust-embed`.
 
 ## Suggested build order
 
@@ -63,7 +63,7 @@ Every dependency comes from nix. Hand-written CSS and the pinned htmx are embedd
 2. CLI for markdown: `submit`, `get`, `edit`, `outline`, `embeds`, `list`, `delete`, then the `comment` group and `--wait`.
 3. Other Kinds: html Bundles, images, svg and Mermaid diagrams (engine spike code is in `.wayfinder/assets/mermaid-engine-spike/`), markdown embeds.
 4. Scoping: git detection and the `--project` family of flags.
-5. `serve`: the content port first (`.wayfinder/assets/web-safety-spike/`), then the UI (`.wayfinder/assets/web-ui-prototype/index.html` is the look to match), then `/api/v1` and the OpenAPI snapshot.
+5. `serve`: the content routes first (`.wayfinder/assets/web-safety-spike/`), then the UI (`.wayfinder/assets/web-ui-prototype/index.html` is the look to match), then `/api/v1` and the OpenAPI snapshot.
 6. `cairn skill` and its drift tests, last, because it walks the finished clap tree.
 
 The spike and prototype assets are throwaway reference material, not code to promote into `src/`.

@@ -40,7 +40,6 @@ belay_cli::global_args!(TOOL);
 // cairn's own flags that also read an environment variable. Named once here so
 // the lookup (`stated`) and the help text (`variable`) cannot drift apart.
 belay_cli::env_flag!(Port, "port", "PORT");
-belay_cli::env_flag!(ContentPort, "content-port", "CONTENT_PORT");
 belay_cli::env_flag!(Bind, "bind", "BIND");
 belay_cli::env_flag!(AdvertiseHost, "advertise-host", "ADVERTISE_HOST");
 belay_cli::env_flag!(ReviewerName, "reviewer-name", "REVIEWER");
@@ -110,32 +109,23 @@ belay_cli::text_name!(
 
 #[derive(Debug, Subcommand, Specs)]
 pub enum Command {
-    /// Serve the web UI and the untrusted-content port (loopback unless --bind)
+    /// Serve the web UI and API (loopback unless --bind)
     #[belay(local, hidden_from_skill)]
     Serve {
         #[arg(
             long,
             value_name = "PORT",
             help = format!(
-                "UI port; 0 picks a free port (default {DEFAULT_UI_PORT}; `{}`)",
+                "Port; 0 picks a free port (default {DEFAULT_UI_PORT}; `{}`)",
                 variable::<Port>(&TOOL)
             )
         )]
         port: Option<u16>,
         #[arg(
             long,
-            value_name = "PORT",
-            help = format!(
-                "Untrusted-content port; 0 picks a free port (default: the UI port + 1, or a free port when --port is 0; `{}`)",
-                variable::<ContentPort>(&TOOL)
-            )
-        )]
-        content_port: Option<u16>,
-        #[arg(
-            long,
             value_name = "IP",
             help = format!(
-                "Address to listen on; 0.0.0.0 exposes the UI to the network, and then anyone who can reach the ports can read and comment (default 127.0.0.1; `{}`)",
+                "Address to listen on; 0.0.0.0 exposes the UI to the network, and then anyone who can reach the port can read and comment (default 127.0.0.1; `{}`)",
                 variable::<Bind>(&TOOL)
             )
         )]
